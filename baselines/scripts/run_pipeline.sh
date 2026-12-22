@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+set -euo pipefail
+REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$REPO_DIR"
+export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0
+export NVIDIA_TF32_OVERRIDE=0 CUBLAS_WORKSPACE_CONFIG=:4096:8
+export HF_XET_HIGH_PERFORMANCE=1 TOKENIZERS_PARALLELISM=false
+export WANDB_MODE="${WANDB_MODE:-online}"
+export AS_BASELINE_NAS_PREFIXES="${AS_BASELINE_NAS_PREFIXES:-/mnt/bn/}"
+export AS_BASELINE_REQUIRE_NASTK="${AS_BASELINE_REQUIRE_NASTK:-1}"
+export AS_BASELINE_STAGE_CKPT="${AS_BASELINE_STAGE_CKPT:-auto}"
+export AS_BASELINE_LOCAL_CKPT_DIR="${AS_BASELINE_LOCAL_CKPT_DIR:-/tmp/as_baseline_ckpt_cache}"
+export AS_BASELINE_LOCAL_CKPT_MAX_GB="${AS_BASELINE_LOCAL_CKPT_MAX_GB:-250}"
+export STARVLA_ROOT="$REPO_DIR/third_party/starVLA"
+export AS_BASELINE_TORCH_CUDA="${AS_BASELINE_TORCH_CUDA:-cu129}"
+if [[ -z "${AS_BASELINE_RUA_SERVER_PYTHON:-}" && -x "$REPO_DIR/.venv_rua/bin/python" ]]; then
+    export AS_BASELINE_RUA_SERVER_PYTHON="$REPO_DIR/.venv_rua/bin/python"
+fi
+CHECK_ENV_ONLY=0
+TRAIN_ONLY=0
+required=(train mg rc)
+for arg in "$@"; do
+    case "$arg" in
+        --mg-only) required=(train mg) ;;
+        --track-c) required+=(rua) ;;
+        --train-only) TRAIN_ONLY=1 ;;
+        --check-env) CHECK_ENV_ONLY=1 ;;
+    esac
+done
+if [[ "${TRAIN_ONLY}" == "1" ]]; then
+    required=(train)
+    export AS_BASELINE_SKIP_EGL_ENV=1
+else
+    if [[ -n "${__EGL_VENDOR_LIBRARY_FILENAMES:-}" ]]; then
+        _all_egl_ok=1
+        _egl_cnt=0
+        IFS=':' read -r -a _egl_parts <<< "${__EGL_VENDOR_LIBRARY_FILENAMES}"
+        for _ep in "${_egl_parts[@]}"; do
+            if [[ -n "${_ep}" ]]; then
+                _egl_cnt=$((_egl_cnt + 1))
+                if [[ ! -f "${_ep}" ]]; then
+                    _all_egl_ok=0
+                    break
+                fi
+            fi
+        done
+        if [[ "${_all_egl_ok}" != "1" || "${_egl_cnt}" -eq 0 ]]; then
+            unset __EGL_VENDOR_LIBRARY_FILENAMES
+        fi
+    fi
+    if [[ -x "$REPO_DIR/.venv_train/bin/python" ]]; then
+        _egl_probe="$("$REPO_DIR/.venv_train/bin/python" -c "import os, pathlib; from scripts.cluster import resolve_egl_vendor_info; p, b = resolve_egl_vendor_info(); ok = bool(p) and all(pathlib.Path(x).is_file() for x in p.split(os.pathsep) if x); print(b + '|' + (p if ok else ''))" 2>/dev/null || true)"
+        if [[ -n "$_egl_probe" ]]; then
+            _egl_backend="${_egl_probe%%|*}"
+            _egl_vendor="${_egl_probe#*|}"
+            if [[ -n "$_egl_vendor" ]]; then
+                export __EGL_VENDOR_LIBRARY_FILENAMES="$_egl_vendor"
+                if [[ "$_egl_backend" == "mesa" ]]; then
+                    export EGL_PLATFORM="surfaceless"
+                    export LIBGL_ALWAYS_SOFTWARE="1"
+                    export LP_NUM_THREADS="${LP_NUM_THREADS:-4}"
+                fi
+            fi
+        fi
+    fi
+fi
+if [[ "${AS_BASELINE_PRUNE_ARCHIVED_SLOW:-0}" == 1 ]]; then
+    if [[ " $* " != *" --prune-archived-slow "* && " $* " != *" --local-only "* && " $* " != *" --check-env "* ]]; then
+        set -- "$@" --prune-archived-slow
+    fi
+fi
+unset PYTHONPATH
+if [[ "${TRAIN_ONLY}" != "1" && "${LIBGL_ALWAYS_SOFTWARE:-0}" == "1" && -d "$REPO_DIR/scripts/_mesa_compat" ]]; then
+    export PYTHONPATH="$REPO_DIR/scripts/_mesa_compat"
+fi
+if [[ -L DATA/ActionSketch && ! -e DATA/ActionSketch ]]; then
+    echo "Broken DATA/ActionSketch symlink. Repair the mount before launch." >&2
+    exit 1
+fi
+for env in "${required[@]}"; do
+    dir="$REPO_DIR/.venv_$env"
+    [[ -f "$dir/.baseline_uv_ready.json" ]] || { echo "Run bash scripts/setup_uv.sh for $env" >&2; exit 1; }
+    "$dir/bin/python" - "$dir/.baseline_uv_ready.json" <<'PY'
+import hashlib, importlib.metadata, json, os, pathlib, subprocess, sys
+from scripts.egl_preflight import installed_git_commits
+stamp = json.loads(pathlib.Path(sys.argv[1]).read_text())
+if stamp.get("git_packages") != installed_git_commits(stamp["environment"]):
+    raise SystemExit("Installed Git packages differ from setup")
+if stamp.get("cuda_tag") != os.environ["AS_BASELINE_TORCH_CUDA"]:
+    raise SystemExit("CUDA build differs from setup")
+if stamp.get("packages") != {d.metadata["Name"]: d.version for d in importlib.metadata.distributions()}:
+    raise SystemExit("Installed packages differ from setup")
+for path, head in stamp["git_heads"].items():
+    if subprocess.check_output(["git", "-C", path, "rev-parse", "HEAD"], text=True).strip() != head:
+        raise SystemExit("Third-party source differs from setup")
+for key in ("pyproject.toml", "scripts/setup_uv.sh", "scripts/egl_preflight.py"):
+    if stamp.get(key) != hashlib.sha256(pathlib.Path(key).read_bytes()).hexdigest():
+        raise SystemExit("Environment stamp is outdated. Run bash scripts/setup_uv.sh")
+PY
+done
+if [[ "${CHECK_ENV_ONLY}" == "1" ]]; then
+    exit 0
+fi
+exec "$REPO_DIR/.venv_train/bin/python" -Bu -m scripts.run_pipeline "$@"

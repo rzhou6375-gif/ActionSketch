@@ -1,0 +1,833 @@
+from __future__ import annotations
+
+import atexit
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+import uuid
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
+DEFAULT_NAS_PREFIXES: Tuple[str, ...] = ("/mnt/bn/",)
+DEFAULT_LOCAL_CKPT_DIR = "/tmp/actionsketch_ckpt_cache"
+DEFAULT_LOCAL_CKPT_MAX_GB = 250.0
+DEFAULT_NASTK_TIMEOUT_S = 1800.0
+DEFAULT_LOCK_TIMEOUT_S = 3600.0
+DEFAULT_EVICT_GRACE_S = 300.0
+_INTERNAL_NAMES = frozenset({".stage_ready.json", ".last_used"})
+_ACTIVE_PIN_FILES: set[Path] = set()
+
+
+def _cleanup_active_pins() -> None:
+    for p in list(_ACTIVE_PIN_FILES):
+        try:
+            p.unlink(missing_ok=True)
+        except OSError:
+            pass
+    _ACTIVE_PIN_FILES.clear()
+
+
+atexit.register(_cleanup_active_pins)
+
+
+def _pid_is_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+    return pid == os.getpid()
+
+
+def _pin_entry_for_pid(meta_root: Path, key: str) -> None:
+    tmp_p = None
+    try:
+        meta_root.mkdir(parents=True, exist_ok=True)
+        pin_p = meta_root / f"{key}.in_use.{os.getpid()}"
+        tmp_p = meta_root / f".{key}.in_use.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        tmp_p.write_text(f"{os.getpid()}\n", encoding="utf-8")
+        os.replace(str(tmp_p), str(pin_p))
+        _ACTIVE_PIN_FILES.add(pin_p)
+    except OSError as exc:
+        raise CkptStageError(f"Failed to pin local cache entry {key}: {exc}") from exc
+    finally:
+        if tmp_p is not None:
+            try:
+                tmp_p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _has_live_pin(meta_root: Path, key: str) -> bool:
+    if not meta_root.is_dir():
+        return False
+    prefix = f"{key}.in_use."
+    for p in meta_root.glob(f"{prefix}*"):
+        suf = p.name[len(prefix) :]
+        if suf.isdigit():
+            pid_v = int(suf)
+            if _pid_is_alive(pid_v):
+                return True
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return False
+
+
+class CkptStageError(RuntimeError):
+    pass
+
+
+def _nas_prefixes() -> Tuple[str, ...]:
+    raw = os.environ.get("ACTIONSKETCH_NAS_PREFIXES", "").strip()
+    override = os.environ.get("ACTIONSKETCH_OVERRIDE_DEFAULT_NAS", "0").strip() == "1"
+    out: List[str] = []
+    if not override:
+        out.extend(DEFAULT_NAS_PREFIXES)
+    if raw:
+        for p in raw.split(","):
+            s = p.strip()
+            if not s:
+                continue
+            norm = os.path.normpath(s)
+            if not norm.endswith(os.sep):
+                norm = norm + os.sep
+            if norm not in out:
+                out.append(norm)
+    return tuple(out) if out else DEFAULT_NAS_PREFIXES
+
+
+def is_nas_path(path: Union[str, Path]) -> bool:
+    try:
+        real = os.path.realpath(str(Path(path).expanduser()))
+    except OSError:
+        real = str(Path(path).expanduser())
+    real_norm = os.path.normpath(real)
+    real_slash = real_norm.replace("\\", "/")
+    if os.name == "nt":
+        real_slash = real_slash.lower()
+    for pref in _nas_prefixes():
+        pref_slash = os.path.normpath(pref).replace("\\", "/").rstrip("/")
+        if os.name == "nt":
+            pref_slash = pref_slash.lower()
+        if not pref_slash:
+            continue
+        if real_slash == pref_slash or real_slash.startswith(pref_slash + "/"):
+            return True
+    return False
+
+
+def resolve_nastk_bin() -> Optional[str]:
+    env_bin = os.environ.get("NASTK_BIN", "").strip()
+    if env_bin:
+        p = Path(env_bin).expanduser()
+        if p.is_file() and os.access(str(p), os.X_OK):
+            return str(p)
+        found = shutil.which(env_bin)
+        if found:
+            return found
+    found = shutil.which("nastk")
+    if found:
+        return found
+    for cand in (
+        "/usr/local/bin/nastk",
+        "/usr/bin/nastk",
+    ):
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _local_cache_root() -> Path:
+    raw = os.environ.get("ACTIONSKETCH_LOCAL_CKPT_DIR", "").strip() or DEFAULT_LOCAL_CKPT_DIR
+    cand = Path(raw).expanduser()
+    if cand.is_symlink():
+        raise CkptStageError(f"ACTIONSKETCH_LOCAL_CKPT_DIR must not be a symlink: {cand}")
+    root = cand.resolve()
+    if is_nas_path(cand) or is_nas_path(root):
+        raise CkptStageError(f"ACTIONSKETCH_LOCAL_CKPT_DIR must be on local disk, not NAS: {root}")
+    return root
+
+
+def _collect_files(src: Path) -> Tuple[bool, List[Tuple[str, Path, int, int, int, int, int]]]:
+    if src.is_file():
+        real_f = Path(os.path.realpath(str(src)))
+        st = real_f.stat()
+        return False, [(src.name, real_f, int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns), int(st.st_ctime_ns))]
+    if not src.is_dir():
+        raise FileNotFoundError(f"Checkpoint path does not exist: {src}")
+
+    entries: List[Tuple[str, Path, int, int, int, int, int]] = []
+    visited_dirs: set[Tuple[int, int]] = set()
+    root_st = src.stat()
+    visited_dirs.add((int(root_st.st_dev), int(root_st.st_ino)))
+
+    def _on_walk_err(err: OSError) -> None:
+        raise CkptStageError(f"Error scanning checkpoint directory {src}: {err}") from err
+
+    for root_s, dirnames, filenames in os.walk(str(src), followlinks=True, onerror=_on_walk_err):
+        root_p = Path(root_s)
+        kept_dirs: List[str] = []
+        for d in sorted(dirnames):
+            if d in (".cache", "__pycache__") or d.startswith(".nastk_tmp_"):
+                continue
+            dp = root_p / d
+            if dp.is_symlink() and not dp.exists():
+                raise FileNotFoundError(f"Broken directory symlink inside checkpoint: {dp}")
+            try:
+                dst_st = dp.stat()
+            except OSError as exc:
+                raise CkptStageError(f"Cannot stat checkpoint subdirectory {dp}: {exc}") from exc
+            sig = (int(dst_st.st_dev), int(dst_st.st_ino))
+            if sig in visited_dirs:
+                continue
+            visited_dirs.add(sig)
+            kept_dirs.append(d)
+        dirnames[:] = kept_dirs
+
+        for fn in sorted(filenames):
+            if fn in _INTERNAL_NAMES or fn.startswith(".nastk_tmp_"):
+                continue
+            fp = root_p / fn
+            if fp.is_symlink() and not fp.exists():
+                raise FileNotFoundError(f"Broken file symlink inside checkpoint: {fp}")
+            real_f = Path(os.path.realpath(str(fp)))
+            if not real_f.is_file():
+                continue
+            rel = fp.relative_to(src).as_posix()
+            st = real_f.stat()
+            entries.append(
+                (rel, real_f, int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns), int(st.st_ctime_ns))
+            )
+    entries.sort(key=lambda x: x[0])
+    return True, entries
+
+
+def _lock_timeout_s() -> float:
+    try:
+        return max(10.0, float(os.environ.get("ACTIONSKETCH_LOCK_TIMEOUT_S", str(DEFAULT_LOCK_TIMEOUT_S))))
+    except ValueError:
+        return DEFAULT_LOCK_TIMEOUT_S
+
+
+@contextmanager
+def _key_lock(lock_path: Path, *, nonblocking: bool = False) -> Iterator[bool]:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    if fcntl is not None:
+        fh = lock_path.open("a+", encoding="utf-8")
+        acquired = False
+        try:
+            if nonblocking:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                except OSError:
+                    acquired = False
+                yield acquired
+                return
+            t0 = time.monotonic()
+            timeout_s = _lock_timeout_s()
+            while True:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except OSError:
+                    if time.monotonic() - t0 > timeout_s:
+                        raise CkptStageError(f"Timed out after {timeout_s:.0f}s waiting for local staging lock {lock_path}")
+                    time.sleep(0.05)
+            yield True
+        finally:
+            try:
+                if acquired:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            finally:
+                fh.close()
+        return
+
+    lock_dir = lock_path.with_suffix(".lockdir")
+    acquired = False
+    if nonblocking:
+        try:
+            os.mkdir(str(lock_dir))
+            acquired = True
+        except FileExistsError:
+            acquired = False
+        try:
+            yield acquired
+        finally:
+            if acquired:
+                try:
+                    os.rmdir(str(lock_dir))
+                except OSError:
+                    pass
+        return
+
+    t0 = time.monotonic()
+    timeout_s = _lock_timeout_s()
+    while True:
+        try:
+            os.mkdir(str(lock_dir))
+            acquired = True
+            break
+        except FileExistsError:
+            if time.monotonic() - t0 > timeout_s:
+                raise CkptStageError(f"Timed out after {timeout_s:.0f}s waiting for local staging lock {lock_dir}")
+            time.sleep(0.05)
+    try:
+        yield True
+    finally:
+        if acquired:
+            try:
+                os.rmdir(str(lock_dir))
+            except OSError:
+                pass
+
+
+def _dir_size_bytes(p: Path) -> int:
+    total = 0
+    if not p.is_dir():
+        return 0
+    for root_s, _dirs, files in os.walk(str(p)):
+        for fn in files:
+            try:
+                total += (Path(root_s) / fn).stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def _entry_source_intact(meta_root: Path, key: str, entry_name: str) -> bool:
+    ready_p = meta_root / f"{key}.ready.json"
+    if not ready_p.is_file() or ready_p.is_symlink():
+        return False
+    try:
+        ready_doc = json.loads(ready_p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(ready_doc, dict):
+        return False
+    src_str = str(ready_doc.get("src", "") or "")
+    is_dir = ready_doc.get("is_dir")
+    manifest_rows = ready_doc.get("files")
+    if (
+        ready_doc.get("key") != key
+        or ready_doc.get("entry_name") != entry_name
+        or not isinstance(is_dir, bool)
+        or not src_str
+        or not isinstance(manifest_rows, list)
+        or not manifest_rows
+    ):
+        return False
+    try:
+        expected_key = hashlib.sha256(
+            json.dumps(
+                {"src": src_str, "is_dir": is_dir, "files": manifest_rows},
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()[:20]
+    except (TypeError, ValueError):
+        return False
+    if expected_key != key:
+        return False
+    src_p = Path(src_str)
+    try:
+        if not src_p.exists() or src_p.is_dir() != is_dir:
+            return False
+    except OSError:
+        return False
+    for row in manifest_rows:
+        if not isinstance(row, dict) or not row.get("src"):
+            return False
+        sp = Path(str(row["src"]))
+        try:
+            if not sp.is_file():
+                return False
+            expected_sig = (
+                int(row["dev"]),
+                int(row["ino"]),
+                int(row["size"]),
+                int(row["mtime_ns"]),
+                int(row["ctime_ns"]),
+            )
+            if _stat_sig(sp) != expected_sig:
+                return False
+        except (OSError, ValueError, TypeError, KeyError):
+            return False
+    if is_dir:
+        try:
+            live_is_dir, live_files = _collect_files(src_p)
+            if not live_is_dir or len(live_files) != len(manifest_rows):
+                return False
+            live_rows = [
+                {"rel": rel, "src": str(f_real), "dev": dev, "ino": ino, "size": sz, "mtime_ns": mt, "ctime_ns": ct}
+                for rel, f_real, dev, ino, sz, mt, ct in live_files
+            ]
+            if live_rows != manifest_rows:
+                return False
+        except (OSError, CkptStageError):
+            return False
+    return True
+
+
+def _evict_lru_if_needed(cache_root: Path, needed_bytes: int, active_key: str) -> None:
+    entries_root = cache_root / "entries"
+    meta_root = cache_root / "meta"
+    locks_root = cache_root / ".locks"
+    try:
+        max_gb = float(os.environ.get("ACTIONSKETCH_LOCAL_CKPT_MAX_GB", str(DEFAULT_LOCAL_CKPT_MAX_GB)))
+    except ValueError:
+        max_gb = DEFAULT_LOCAL_CKPT_MAX_GB
+    max_bytes = max(1 << 30, int(max_gb * (1024 ** 3)))
+    min_free_bytes = int(needed_bytes) + (2 << 30)
+
+    if entries_root.is_dir() and not entries_root.is_symlink():
+        now_s = time.time()
+        all_cands: List[Tuple[float, int, str, Path]] = []
+        total_cache = 0
+        for d in entries_root.iterdir():
+            if d.is_symlink() or not d.is_dir():
+                continue
+            sz = _dir_size_bytes(d)
+            total_cache += sz
+            if not re.fullmatch(r".+_[0-9a-f]{20}", d.name):
+                continue
+            key = d.name.rsplit("_", 1)[-1]
+            if key == active_key:
+                continue
+            lu = meta_root / f"{key}.last_used"
+            try:
+                mtime = lu.stat().st_mtime if lu.exists() else d.stat().st_mtime
+            except OSError:
+                mtime = 0.0
+            all_cands.append((mtime, sz, key, d))
+        all_cands.sort(key=lambda x: x[0])
+
+        for enforce_grace in (True, False):
+            for _mtime, sz, key, d in all_cands:
+                if not d.exists():
+                    continue
+                if enforce_grace and (now_s - _mtime) < DEFAULT_EVICT_GRACE_S:
+                    continue
+                try:
+                    free_b = shutil.disk_usage(str(cache_root)).free
+                except OSError:
+                    free_b = min_free_bytes
+                if enforce_grace and total_cache + int(needed_bytes) <= max_bytes and free_b >= min_free_bytes:
+                    break
+                if (not enforce_grace) and free_b >= min_free_bytes:
+                    break
+                lp = locks_root / f"{key}.lock"
+                with _key_lock(lp, nonblocking=True) as got_lock:
+                    if not got_lock:
+                        continue
+                    if _has_live_pin(meta_root, key):
+                        continue
+                    if not _entry_source_intact(meta_root, key, d.name):
+                        continue
+                    lu = meta_root / f"{key}.last_used"
+                    if enforce_grace:
+                        try:
+                            cur_mtime = lu.stat().st_mtime if lu.exists() else d.stat().st_mtime
+                        except OSError:
+                            cur_mtime = 0.0
+                        if (time.time() - cur_mtime) < DEFAULT_EVICT_GRACE_S:
+                            continue
+                    try:
+                        shutil.rmtree(d)
+                    except OSError:
+                        continue
+                    if not d.exists():
+                        (meta_root / f"{key}.ready.json").unlink(missing_ok=True)
+                        lu.unlink(missing_ok=True)
+                        total_cache = max(0, total_cache - sz)
+
+    if needed_bytes > 0:
+        try:
+            free_after = shutil.disk_usage(str(cache_root)).free
+        except OSError:
+            free_after = min_free_bytes
+        if free_after < int(needed_bytes) + (1 << 30):
+            raise CkptStageError(
+                f"Insufficient local disk space under {cache_root}: free={free_after / (1024 ** 3):.2f} GiB, "
+                f"need>={(int(needed_bytes) + (1 << 30)) / (1024 ** 3):.2f} GiB (checkpoint={needed_bytes / (1024 ** 3):.2f} GiB; "
+                f"override target via ACTIONSKETCH_LOCAL_CKPT_DIR)."
+            )
+
+
+def prune_unpinned_cache(cache_dir: Optional[Union[str, Path]] = None) -> Tuple[int, int]:
+    if cache_dir is not None:
+        cand = Path(cache_dir).expanduser()
+        if cand.is_symlink():
+            raise CkptStageError(f"Refusing symlink cache_dir: {cand}")
+        cache_root = cand.resolve()
+        if is_nas_path(cand) or is_nas_path(cache_root):
+            raise CkptStageError(f"Refusing NAS cache_dir in prune_unpinned_cache: {cache_root}")
+    else:
+        cache_root = _local_cache_root()
+    entries_root = cache_root / "entries"
+    meta_root = cache_root / "meta"
+    locks_root = cache_root / ".locks"
+    if (
+        not entries_root.is_dir()
+        or entries_root.is_symlink()
+        or not meta_root.is_dir()
+        or meta_root.is_symlink()
+        or not entries_root.resolve().is_relative_to(cache_root.resolve())
+        or not meta_root.resolve().is_relative_to(cache_root.resolve())
+    ):
+        return (0, 0)
+    entries_resolved = entries_root.resolve()
+    removed_n = 0
+    removed_b = 0
+    for d in list(entries_root.iterdir()):
+        if d.is_symlink() or not d.is_dir():
+            continue
+        if not d.resolve().is_relative_to(entries_resolved):
+            continue
+        if not re.fullmatch(r".+_[0-9a-f]{20}", d.name):
+            continue
+        key = d.name.rsplit("_", 1)[-1]
+        lp = locks_root / f"{key}.lock"
+        with _key_lock(lp, nonblocking=True) as got_lock:
+            if not got_lock:
+                continue
+            if _has_live_pin(meta_root, key):
+                continue
+            if not _entry_source_intact(meta_root, key, d.name):
+                continue
+            sz = _dir_size_bytes(d)
+            try:
+                shutil.rmtree(d)
+            except OSError:
+                continue
+            if not d.exists():
+                (meta_root / f"{key}.ready.json").unlink(missing_ok=True)
+                (meta_root / f"{key}.last_used").unlink(missing_ok=True)
+                removed_n += 1
+                removed_b += sz
+    return (removed_n, removed_b)
+
+
+def _stat_sig(p: Path) -> Tuple[int, int, int, int, int]:
+    st = p.stat()
+    return (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns), int(st.st_ctime_ns))
+
+
+def _copy_one_file(
+    src_real: Path,
+    dst_file: Path,
+    expected_sig: Tuple[int, int, int, int, int],
+    nastk_bin: Optional[str],
+) -> str:
+    expected_size = int(expected_sig[2])
+    dst_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = dst_file.parent / f".nastk_tmp_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    tmp_target = tmp_dir / src_real.name
+    try:
+        timeout_s = max(30.0, float(os.environ.get("ACTIONSKETCH_NASTK_TIMEOUT_S", str(DEFAULT_NASTK_TIMEOUT_S))))
+    except ValueError:
+        timeout_s = DEFAULT_NASTK_TIMEOUT_S
+    try:
+        if nastk_bin is not None:
+            last_err = ""
+            for attempt in range(1, 4):
+                if tmp_target.is_dir():
+                    shutil.rmtree(tmp_target, ignore_errors=True)
+                elif tmp_target.exists():
+                    tmp_target.unlink(missing_ok=True)
+                if _stat_sig(src_real) != expected_sig:
+                    raise CkptStageError(f"Source checkpoint file mutated before nastk cp: {src_real}")
+                try:
+                    proc = subprocess.run(
+                        [nastk_bin, "cp", str(src_real), str(tmp_target)],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        timeout=timeout_s,
+                    )
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    last_err = f"{type(exc).__name__}: {exc}"
+                    if attempt < 3:
+                        time.sleep(float(attempt) * 1.5)
+                    continue
+                if proc.returncode == 0:
+                    copied: Optional[Path] = None
+                    if tmp_target.is_file() and (not tmp_target.is_symlink()):
+                        copied = tmp_target
+                    elif tmp_target.is_dir() and (tmp_target / src_real.name).is_file() and (not (tmp_target / src_real.name).is_symlink()):
+                        copied = tmp_target / src_real.name
+                    if copied is not None and copied.stat().st_size == expected_size:
+                        if _stat_sig(src_real) != expected_sig:
+                            raise CkptStageError(f"Source checkpoint file mutated during nastk cp: {src_real}")
+                        os.replace(str(copied), str(dst_file))
+                        return "nastk cp"
+                    last_err = (
+                        f"size mismatch or missing target after nastk cp: "
+                        f"expected={expected_size}, copied={copied}"
+                    )
+                else:
+                    last_err = (
+                        f"rc={proc.returncode} stderr={(proc.stderr or '').strip()[:400]} "
+                        f"stdout={(proc.stdout or '').strip()[:200]}"
+                    )
+                if attempt < 3:
+                    time.sleep(float(attempt) * 1.5)
+            raise CkptStageError(
+                f"nastk cp failed after 3 attempts for {src_real} -> {tmp_target}: {last_err}"
+            )
+        if os.environ.get("ACTIONSKETCH_REQUIRE_NASTK", "1").strip() == "1" and is_nas_path(src_real):
+            raise CkptStageError(f"ACTIONSKETCH_REQUIRE_NASTK=1 but nastk binary not found for {src_real}")
+        if _stat_sig(src_real) != expected_sig:
+            raise CkptStageError(f"Source checkpoint file mutated before local copy: {src_real}")
+        shutil.copy2(str(src_real), str(tmp_target))
+        if (not tmp_target.is_file()) or tmp_target.stat().st_size != expected_size:
+            raise CkptStageError(f"Local copy size mismatch for {src_real} -> {tmp_target}")
+        if _stat_sig(src_real) != expected_sig:
+            raise CkptStageError(f"Source checkpoint file mutated during local copy: {src_real}")
+        os.replace(str(tmp_target), str(dst_file))
+        return "local copy"
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def _touch_last_used(meta_root: Path, key: str) -> None:
+    try:
+        meta_root.mkdir(parents=True, exist_ok=True)
+        lu = meta_root / f"{key}.last_used"
+        lu.write_text(f"{time.time():.3f}\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _stage_ckpt_for_load_impl(path: Union[str, Path], *, force: bool = False) -> Path:
+    src_in = Path(path).expanduser()
+    if not src_in.exists():
+        raise FileNotFoundError(f"Checkpoint path does not exist: {src_in}")
+    src_real = Path(os.path.realpath(str(src_in)))
+
+    is_dir, files = _collect_files(src_in)
+    on_nas = (
+        is_nas_path(src_in)
+        or is_nas_path(src_real)
+        or any(is_nas_path(f_real) for _rel, f_real, _d, _i, _sz, _mt, _ct in files)
+    )
+    require_nastk = os.environ.get("ACTIONSKETCH_REQUIRE_NASTK", "1").strip() == "1"
+    mode = os.environ.get("ACTIONSKETCH_STAGE_CKPT", "auto").strip().lower()
+    if (not force) and mode in ("0", "off", "false", "no"):
+        if require_nastk and on_nas:
+            raise CkptStageError(f"Refusing ACTIONSKETCH_STAGE_CKPT={mode!r} while ACTIONSKETCH_REQUIRE_NASTK=1 on NAS path {src_real}")
+        return src_real
+
+    cache_root = _local_cache_root()
+    entries_root = cache_root / "entries"
+    if (not force) and (not on_nas):
+        try:
+            rel_cached = src_real.relative_to(entries_root)
+        except ValueError:
+            rel_cached = None
+        if rel_cached is not None and rel_cached.parts and re.fullmatch(r".+_[0-9a-f]{20}", rel_cached.parts[0]):
+            cached_key = rel_cached.parts[0].rsplit("_", 1)[-1]
+            cached_meta = cache_root / "meta"
+            with _key_lock(cache_root / ".locks" / f"{cached_key}.lock"):
+                if not src_real.exists() or not (cached_meta / f"{cached_key}.ready.json").is_file():
+                    raise CkptStageError(f"Incomplete local checkpoint entry: {src_real}")
+                _touch_last_used(cached_meta, cached_key)
+                _pin_entry_for_pid(cached_meta, cached_key)
+            return src_real
+
+    needs_stage = bool(force) or mode in ("1", "always", "true", "yes") or on_nas
+    if not needs_stage:
+        return src_real
+
+    if (not force) and (not on_nas):
+        try:
+            src_real.relative_to(cache_root)
+            return src_real
+        except ValueError:
+            pass
+    meta_root = cache_root / "meta"
+    cache_root.mkdir(parents=True, exist_ok=True)
+    meta_root.mkdir(parents=True, exist_ok=True)
+    entries_root.mkdir(parents=True, exist_ok=True)
+    manifest_rows = [
+        {"rel": rel, "src": str(f_real), "dev": dev, "ino": ino, "size": sz, "mtime_ns": mt, "ctime_ns": ct}
+        for rel, f_real, dev, ino, sz, mt, ct in files
+    ]
+    key_payload = json.dumps(
+        {"src": str(src_real), "is_dir": is_dir, "files": manifest_rows},
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    key = hashlib.sha256(key_payload).hexdigest()[:20]
+    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", src_in.name)[:48] or "ckpt"
+    target_dir = entries_root / f"{safe_name}_{key}"
+    result_path = target_dir if is_dir else (target_dir / src_in.name)
+    ready_p = meta_root / f"{key}.ready.json"
+    lock_p = cache_root / ".locks" / f"{key}.lock"
+
+    lock_ctx = _key_lock(lock_p)
+    lock_ctx.__enter__()
+    try:
+        files_ok = False
+        if ready_p.is_file():
+            try:
+                ready_doc = json.loads(ready_p.read_text(encoding="utf-8"))
+                method_ok = (not require_nastk) or bool(ready_doc.get("used_nastk", False))
+                files_ok = (
+                    isinstance(ready_doc, dict)
+                    and ready_doc.get("key") == key
+                    and ready_doc.get("entry_name") == target_dir.name
+                    and ready_doc.get("files") == manifest_rows
+                    and method_ok
+                    and all(
+                        (target_dir / r["rel"]).is_file()
+                        and (not (target_dir / r["rel"]).is_symlink())
+                        and (not is_nas_path(target_dir / r["rel"]))
+                        and (target_dir / r["rel"]).stat().st_size == int(r["size"])
+                        for r in manifest_rows
+                    )
+                )
+            except Exception:
+                files_ok = False
+        if files_ok:
+            _touch_last_used(meta_root, key)
+            _pin_entry_for_pid(meta_root, key)
+            return result_path
+        if _has_live_pin(meta_root, key):
+            raise CkptStageError(f"Refusing to rebuild live-pinned cache entry: {target_dir}")
+        total_bytes = sum(sz for _rel, _f_real, _d, _i, sz, _mt, _ct in files)
+        _evict_lru_if_needed(cache_root, total_bytes, active_key=key)
+        stage_tmp = entries_root / f".stage_tmp_{key}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        backup_dir = entries_root / f".stage_old_{key}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+        stage_tmp.mkdir(parents=True, exist_ok=False)
+        swapped = False
+        try:
+            nastk_bin = resolve_nastk_bin()
+            methods: set[str] = set()
+            t0 = time.monotonic()
+            for rel, f_real, dev, ino, sz, mt, ct in files:
+                dst_f = stage_tmp / rel
+                file_bin = nastk_bin if is_nas_path(f_real) else None
+                methods.add(_copy_one_file(f_real, dst_f, (dev, ino, sz, mt, ct), file_bin))
+
+            nas_files = [f_real for _rel, f_real, _d, _i, _sz, _mt, _ct in files if is_nas_path(f_real)]
+            used_nastk = (len(nas_files) == 0) or ("nastk cp" in methods and (not any(is_nas_path(f) and nastk_bin is None for f in nas_files)))
+            ready_tmp = meta_root / f".nastk_tmp_ready_{key}_{os.getpid()}.json"
+            ready_tmp.write_text(
+                json.dumps(
+                    {
+                        "key": key,
+                        "entry_name": target_dir.name,
+                        "src": str(src_real),
+                        "is_dir": is_dir,
+                        "used_nastk": bool(used_nastk),
+                        "files": manifest_rows,
+                        "staged_ts": time.time(),
+                    },
+                    sort_keys=True,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            pin_p = meta_root / f"{key}.in_use.{os.getpid()}"
+            had_own_pin = pin_p.is_file()
+            ready_backup = meta_root / f".ready_old_{key}_{os.getpid()}_{uuid.uuid4().hex[:8]}.json"
+            old_ready_existed = ready_p.is_file() and not ready_p.is_symlink()
+            ready_backed_up = False
+            old_dir_moved = False
+            new_dir_installed = False
+            try:
+                _pin_entry_for_pid(meta_root, key)
+                if old_ready_existed:
+                    shutil.copy2(str(ready_p), str(ready_backup))
+                    ready_backed_up = True
+                if target_dir.is_symlink():
+                    target_dir.unlink(missing_ok=True)
+                elif target_dir.exists():
+                    os.replace(str(target_dir), str(backup_dir))
+                    old_dir_moved = True
+                os.replace(str(stage_tmp), str(target_dir))
+                new_dir_installed = True
+                os.replace(str(ready_tmp), str(ready_p))
+                swapped = True
+            except BaseException:
+                if not had_own_pin:
+                    try:
+                        pin_p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    _ACTIVE_PIN_FILES.discard(pin_p)
+                if ready_backed_up and ready_backup.is_file():
+                    try:
+                        os.replace(str(ready_backup), str(ready_p))
+                    except OSError:
+                        pass
+                elif (not old_ready_existed) and new_dir_installed:
+                    ready_p.unlink(missing_ok=True)
+                if old_dir_moved and backup_dir.exists():
+                    if new_dir_installed and target_dir.exists():
+                        try:
+                            os.replace(str(target_dir), str(stage_tmp))
+                        except OSError:
+                            shutil.rmtree(target_dir, ignore_errors=True)
+                    if not target_dir.exists():
+                        try:
+                            os.replace(str(backup_dir), str(target_dir))
+                        except OSError:
+                            pass
+                elif (not old_dir_moved) and new_dir_installed and target_dir.exists():
+                    shutil.rmtree(target_dir, ignore_errors=True)
+                raise
+            finally:
+                ready_tmp.unlink(missing_ok=True)
+                if swapped or (not ready_backed_up):
+                    ready_backup.unlink(missing_ok=True)
+            if backup_dir.exists():
+                shutil.rmtree(backup_dir, ignore_errors=True)
+        finally:
+            if not swapped and stage_tmp.exists():
+                shutil.rmtree(stage_tmp, ignore_errors=True)
+        _touch_last_used(meta_root, key)
+        dt = time.monotonic() - t0
+        m_str = "+".join(sorted(methods)) if methods else "cached"
+        print(
+            f"[CKPT_STAGE] {m_str}: {src_real} -> {result_path} "
+            f"({len(files)} file(s), {total_bytes / (1024 ** 2):.1f} MiB, {dt:.2f}s)",
+            flush=True,
+        )
+        return result_path
+    finally:
+        try:
+            lock_ctx.__exit__(None, None, None)
+        except OSError:
+            pass
+
+
+def stage_ckpt_for_load(path: Union[str, Path], *, force: bool = False) -> Path:
+    try:
+        return _stage_ckpt_for_load_impl(path, force=force)
+    except (FileNotFoundError, CkptStageError):
+        raise
+    except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
+        raise CkptStageError(f"Checkpoint staging failed for {path}: {type(exc).__name__}: {exc}") from exc

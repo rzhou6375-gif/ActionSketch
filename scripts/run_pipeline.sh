@@ -1,0 +1,872 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+LAUNCH_PWD="$(pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+CLI_RUN_MODE=""
+if [ "$#" -gt 0 ] && { [ "$1" = "global" ] || [ "$1" = "local" ]; }; then
+    CLI_RUN_MODE="$1"
+    shift
+fi
+
+abs_path_from_launch() {
+    local p="$1"
+    if [ -z "${p}" ]; then
+        printf ''
+        return 0
+    fi
+    case "${p}" in
+        /*|[A-Za-z]:/*) printf '%s' "${p}" ;;
+        *) printf '%s/%s' "${LAUNCH_PWD}" "${p}" ;;
+    esac
+}
+
+if [ -n "${HOME:-}" ]; then
+    for p in "${HOME}/.local/bin" "${HOME}/.cargo/bin"; do
+        if [ -d "${p}" ]; then
+            case ":${PATH}:" in
+                *":${p}:"*) ;;
+                *) export PATH="${p}:${PATH}" ;;
+            esac
+        fi
+    done
+fi
+
+parse_env_val() {
+    local val="$1"
+    val="${val#"${val%%[![:space:]]*}"}"
+    if [ ${#val} -ge 2 ] && [ "${val:0:1}" = '"' ]; then
+        val="${val#\"}"
+        val="${val%%\"*}"
+    elif [ ${#val} -ge 2 ] && [ "${val:0:1}" = "'" ]; then
+        val="${val#\'}"
+        val="${val%%\'*}"
+    else
+        val="${val%%[[:space:]]#*}"
+        val="${val%"${val##*[![:space:]]}"}"
+    fi
+    printf '%s' "${val}"
+}
+
+peek_env_key() {
+    local env_path="$1"
+    local target_key="$2"
+    [ -n "${env_path}" ] && [ -f "${env_path}" ] || return 0
+    local found=""
+    while IFS= read -r raw_line || [ -n "${raw_line}" ]; do
+        local line="${raw_line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        case "${line}" in
+            ""|\#*) continue ;;
+        esac
+        if [[ "${line}" == export\ * ]]; then
+            line="${line#export }"
+            line="${line#"${line%%[![:space:]]*}"}"
+        fi
+        if [[ "${line}" != *=* ]]; then
+            continue
+        fi
+        local key="${line%%=*}"
+        key="${key%"${key##*[![:space:]]}"}"
+        if [ "${key}" = "${target_key}" ]; then
+            found="$(parse_env_val "${line#*=}")"
+        fi
+    done < "${env_path}"
+    printf '%s' "${found}"
+}
+
+load_env_defaults() {
+    local env_path="$1"
+    [ -n "${env_path}" ] && [ -f "${env_path}" ] || return 0
+    while IFS= read -r raw_line || [ -n "${raw_line}" ]; do
+        local line="${raw_line%$'\r'}"
+        line="${line#"${line%%[![:space:]]*}"}"
+        case "${line}" in
+            ""|\#*) continue ;;
+        esac
+        if [[ "${line}" == export\ * ]]; then
+            line="${line#export }"
+            line="${line#"${line%%[![:space:]]*}"}"
+        fi
+        if [[ "${line}" != *=* ]]; then
+            continue
+        fi
+        local key="${line%%=*}"
+        key="${key%"${key##*[![:space:]]}"}"
+        if [[ ! "${key}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]]; then
+            continue
+        fi
+        local val
+        val="$(parse_env_val "${line#*=}")"
+        if [ -z "${!key+x}" ]; then
+            export "${key}=${val}"
+        fi
+    done < "${env_path}"
+}
+
+EFFECTIVE_WORK_ROOT="${WORK_ROOT:-}"
+if [ -z "${EFFECTIVE_WORK_ROOT}" ] && [ -f "${REPO_DIR}/.env" ]; then
+    EFFECTIVE_WORK_ROOT="$(peek_env_key "${REPO_DIR}/.env" "WORK_ROOT")"
+fi
+if [ -z "${EFFECTIVE_WORK_ROOT}" ]; then
+    if [ -L "${REPO_DIR}/DATA/ActionSketch" ] && [ -e "${REPO_DIR}/DATA/ActionSketch" ]; then
+        _AS_LINK_PARENT="$(dirname "$(readlink -f "${REPO_DIR}/DATA/ActionSketch")")"
+        if [ -d "${_AS_LINK_PARENT}" ] && [ -w "${_AS_LINK_PARENT}" ]; then
+            EFFECTIVE_WORK_ROOT="${_AS_LINK_PARENT}/work_h100"
+        else
+            EFFECTIVE_WORK_ROOT="${REPO_DIR}/work_h100"
+        fi
+    else
+        EFFECTIVE_WORK_ROOT="${REPO_DIR}/work_h100"
+    fi
+else
+    EFFECTIVE_WORK_ROOT="$(abs_path_from_launch "${EFFECTIVE_WORK_ROOT}")"
+fi
+if [ -f "${EFFECTIVE_WORK_ROOT}/.env" ] && [ "${EFFECTIVE_WORK_ROOT}/.env" != "${REPO_DIR}/.env" ]; then
+    load_env_defaults "${EFFECTIVE_WORK_ROOT}/.env"
+fi
+if [ -f "${REPO_DIR}/.env" ]; then
+    load_env_defaults "${REPO_DIR}/.env"
+fi
+
+WORK_ROOT="$(abs_path_from_launch "${WORK_ROOT:-${EFFECTIVE_WORK_ROOT}}")"
+
+RUN_MODE="${CLI_RUN_MODE:-${RUN_MODE:-global}}"
+case "${RUN_MODE}" in
+    global|local) ;;
+    *)
+        echo "[ERROR] Unsupported RUN_MODE='${RUN_MODE}'; expected global or local." >&2
+        exit 2
+        ;;
+esac
+
+CLUSTER_SETUP_ENV="${CLUSTER_SETUP_ENV:-${REPO_DIR}/build/setup_env.sh}"
+CLUSTER_SETUP_SOURCED="no"
+if [ -f "${CLUSTER_SETUP_ENV}" ]; then
+    _setup_env_rc=0
+    set +u
+    source "${CLUSTER_SETUP_ENV}" "${RUN_MODE}" || _setup_env_rc=$?
+    set -u
+    if [ "${_setup_env_rc}" -ne 0 ]; then
+        echo "[ERROR] Failed sourcing ${CLUSTER_SETUP_ENV} ${RUN_MODE} (rc=${_setup_env_rc})." >&2
+        exit "${_setup_env_rc}"
+    fi
+    CLUSTER_SETUP_SOURCED="${CLUSTER_SETUP_ENV}"
+fi
+
+OFFLINE_CLUSTER="${OFFLINE_CLUSTER:-1}"
+if [ "${RUN_MODE}" = "local" ]; then
+    CLUSTER_ROLE="${CLUSTER_ROLE:-primary}"
+    unset ARNOLD_ID ARNOLD_WORKER_NUM MLP_ROLE_INDEX MLP_WORKER_NUM BYTED_NODE_RANK BYTED_NUM_NODES PET_NODE_RANK PET_NNODES SLURM_NODEID SLURM_NNODES GROUP_RANK GROUP_WORLD_SIZE
+    export NNODES="1"
+    export NODE_RANK="0"
+fi
+
+_USER_WANDB_DIR="${WANDB_DIR:-}"
+export WANDB_MODE="${WANDB_MODE:-${ACTIONSKETCH_WANDB_MODE:-online}}"
+if [ "${OFFLINE_CLUSTER}" = "1" ]; then
+    export HF_HUB_OFFLINE="1"
+    export TRANSFORMERS_OFFLINE="1"
+    export HF_DATASETS_OFFLINE="1"
+    export WANDB_DIR="${WANDB_DIR:-${WORK_ROOT}/wandb}"
+fi
+
+VENV_DIR="${VENV_DIR:-${REPO_DIR}/.venv}"
+case "${VENV_DIR}" in
+    /*) ;;
+    *) VENV_DIR="${LAUNCH_PWD}/${VENV_DIR}" ;;
+esac
+if [ -d "${VENV_DIR}/bin" ]; then
+    case ":${PATH}:" in
+        *":${VENV_DIR}/bin:"*) ;;
+        *) export PATH="${VENV_DIR}/bin:${PATH}" ;;
+    esac
+fi
+
+export UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-${REPO_DIR}/.uv_python}"
+export UV_CACHE_DIR="${UV_CACHE_DIR:-${REPO_DIR}/.uv_cache}"
+export ACTIONSKETCH_LOCAL_CKPT_DIR="${ACTIONSKETCH_LOCAL_CKPT_DIR:-/tmp/actionsketch_ckpt_cache}"
+export ACTIONSKETCH_NAS_PREFIXES="${ACTIONSKETCH_NAS_PREFIXES:-/mnt/bn/}"
+export ACTIONSKETCH_STAGE_CKPT="${ACTIONSKETCH_STAGE_CKPT:-auto}"
+export ACTIONSKETCH_REQUIRE_NASTK="${ACTIONSKETCH_REQUIRE_NASTK:-1}"
+
+PYTHON_BIN="${PYTHON_BIN:-${VENV_DIR}/bin/python}"
+HF_REPO_ID="${HF_REPO_ID:-ZHOURU1/ActionSketch}"
+HF_REVISION="${HF_REVISION:-main}"
+HF_MAX_WORKERS="${HF_MAX_WORKERS:-12}"
+if [ "${OFFLINE_CLUSTER}" = "1" ]; then
+    RESULTS_HF_REPO=""
+    MS_REPO_ID=""
+    FALLBACK_MS_PATH=""
+    FALLBACK_HF_REPO=""
+    FALLBACK_HF_PATH=""
+    ALLOW_FALLBACK_OUTSIDE_GATE="${ALLOW_FALLBACK_OUTSIDE_GATE:-1}"
+else
+    RESULTS_HF_REPO="${RESULTS_HF_REPO:-}"
+    MS_REPO_ID="${MS_REPO_ID:-}"
+    FALLBACK_MS_PATH="${FALLBACK_MS_PATH:-}"
+    FALLBACK_HF_REPO="${FALLBACK_HF_REPO:-}"
+    FALLBACK_HF_PATH="${FALLBACK_HF_PATH:-}"
+    ALLOW_FALLBACK_OUTSIDE_GATE="${ALLOW_FALLBACK_OUTSIDE_GATE:-0}"
+fi
+RUN_TAG="${RUN_TAG:-h100_main_run}"
+CLEANUP_RAW_PARTS="${CLEANUP_RAW_PARTS:-1}"
+if [ "${OFFLINE_CLUSTER}" = "1" ]; then
+    PRUNE_AF_INTERMEDIATE="${PRUNE_AF_INTERMEDIATE:-0}"
+else
+    PRUNE_AF_INTERMEDIATE="${PRUNE_AF_INTERMEDIATE:-1}"
+fi
+ALLOW_STAGE3_BEST_ON_MISS="${ALLOW_STAGE3_BEST_ON_MISS:-1}"
+ALLOW_P5ONLY_FALLBACK="${ALLOW_P5ONLY_FALLBACK:-1}"
+ALLOW_NON_8GPU="${ALLOW_NON_8GPU:-0}"
+CLUSTER_ROLE="${CLUSTER_ROLE:-auto}"
+AUTO_SETUP_UV="${AUTO_SETUP_UV:-0}"
+ALLOW_UNVERIFIED_VENV="${ALLOW_UNVERIFIED_VENV:-0}"
+STRICT_GIT_SHA="${STRICT_GIT_SHA:-1}"
+UPLOAD_PLANNER_WEIGHTS="${UPLOAD_PLANNER_WEIGHTS:-0}"
+_RUN_BASELINES_EXPLICIT=0
+if [ -n "${RUN_BASELINES+x}" ]; then
+    _RUN_BASELINES_EXPLICIT=1
+fi
+_RUN_ACTIONSKETCH_EXPLICIT=0
+if [ -n "${RUN_ACTIONSKETCH+x}" ]; then
+    _RUN_ACTIONSKETCH_EXPLICIT=1
+fi
+_AS_TRAIN_ONLY_EXPLICIT=0
+if [ -n "${ACTIONSKETCH_TRAIN_ONLY_NO_EGL+x}" ]; then
+    _AS_TRAIN_ONLY_EXPLICIT=1
+fi
+RUN_BASELINES="${RUN_BASELINES:-1}"
+RUN_ACTIONSKETCH="${RUN_ACTIONSKETCH:-1}"
+PIPELINE_ORDER="${PIPELINE_ORDER:-baselines_first}"
+case "${PIPELINE_ORDER}" in
+    baselines_first|actionsketch_first) ;;
+    *) echo "[ERROR] Invalid PIPELINE_ORDER=${PIPELINE_ORDER} (expected baselines_first or actionsketch_first)" >&2; exit 2 ;;
+esac
+BASELINE_RC_MODE="${BASELINE_RC_MODE:-rc24}"
+BASELINE_RC_ACTION_MODE="${BASELINE_RC_ACTION_MODE:-12d}"
+case "${BASELINE_RC_ACTION_MODE}" in
+    7d|12d) ;;
+    *) echo "[ERROR] Invalid BASELINE_RC_ACTION_MODE=${BASELINE_RC_ACTION_MODE} (expected 7d or 12d)" >&2; exit 2 ;;
+esac
+BASELINE_PRUNE_SLOW="${BASELINE_PRUNE_SLOW:-1}"
+BASELINE_TRAIN_ONLY="${BASELINE_TRAIN_ONLY:-auto}"
+BASELINE_CANDIDATE="${BASELINE_CANDIDATE:-V5}"
+BASELINE_OFFLINE_CALIB="${BASELINE_OFFLINE_CALIB:-1}"
+BASELINE_EVAL_DEFERRED="${BASELINE_EVAL_DEFERRED:-0}"
+BASELINE_PACKS_DIR="${BASELINE_PACKS_DIR:-}"
+ACTIONSKETCH_TRAIN_ONLY_NO_EGL="${ACTIONSKETCH_TRAIN_ONLY_NO_EGL:-0}"
+ACTIONSKETCH_AUTO_NO_EGL_FALLBACK="${ACTIONSKETCH_AUTO_NO_EGL_FALLBACK:-1}"
+ACTIONSKETCH_EVAL_DEFERRED="${ACTIONSKETCH_EVAL_DEFERRED:-0}"
+AF_DETERMINISTIC_TRAIN="${AF_DETERMINISTIC_TRAIN:-1}"
+
+HOST_TAG="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo host)"
+HOST_TAG="$(printf '%s' "${HOST_TAG}" | tr -c 'A-Za-z0-9._-' '_')"
+_NODE_RANK_TAG="${ARNOLD_ID:-${MLP_ROLE_INDEX:-${BYTED_NODE_RANK:-${PET_NODE_RANK:-${NODE_RANK:-${SLURM_NODEID:-${GROUP_RANK:-}}}}}}}"
+if [ -n "${_NODE_RANK_TAG}" ]; then
+    HOST_TAG="${HOST_TAG}_r${_NODE_RANK_TAG}"
+fi
+mkdir -p "${WORK_ROOT}/logs"
+MASTER_LOG="${WORK_ROOT}/logs/master_pipeline_${HOST_TAG}.log"
+
+_REPO_REAL="$(readlink -f "${REPO_DIR}" 2>/dev/null || printf '%s' "${REPO_DIR}")"
+_WORK_REAL="$(readlink -f "${WORK_ROOT}" 2>/dev/null || printf '%s' "${WORK_ROOT}")"
+case "${_WORK_REAL}/" in
+    "${_REPO_REAL}/"*) ;;
+    *)
+        if [ ! -e "${REPO_DIR}/data/calvin" ]; then
+            mkdir -p "${REPO_DIR}/data" "${_WORK_REAL}/calvin_data"
+            if [ -L "${REPO_DIR}/data/calvin" ]; then
+                rm -f "${REPO_DIR}/data/calvin" 2>/dev/null || true
+            fi
+            _tmp_calvin_lnk="${REPO_DIR}/data/.calvin.${HOST_TAG}.$$.${RANDOM}.linktmp"
+            if ln -s "${_WORK_REAL}/calvin_data" "${_tmp_calvin_lnk}" 2>/dev/null; then
+                if ! mv -Tn "${_tmp_calvin_lnk}" "${REPO_DIR}/data/calvin" 2>/dev/null; then
+                    rm -f "${_tmp_calvin_lnk}" 2>/dev/null || true
+                    if [ ! -e "${REPO_DIR}/data/calvin" ]; then
+                        ln -s "${_WORK_REAL}/calvin_data" "${REPO_DIR}/data/calvin" 2>/dev/null || true
+                    fi
+                fi
+            fi
+        fi
+        ;;
+esac
+
+if command -v flock >/dev/null 2>&1; then
+    exec 9>"${WORK_ROOT}/.launcher.${HOST_TAG}.lock"
+    if ! flock -n 9; then
+        echo "[ERROR] Another run_pipeline.sh instance on host ${HOST_TAG} already holds ${WORK_ROOT}/.launcher.${HOST_TAG}.lock!" >&2
+        exit 1
+    fi
+fi
+
+log_msg() {
+    echo "$*" | tee -a "${MASTER_LOG}"
+}
+
+venv_is_ready() {
+    [ -x "${PYTHON_BIN}" ] || return 1
+    [ -f "${VENV_DIR}/.actionsketch_uv_ready.json" ] || return 1
+    "${PYTHON_BIN}" -c "
+import hashlib, json, pathlib, sys
+repo, venv, req_ms = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
+doc = json.loads((venv / '.actionsketch_uv_ready.json').read_text(encoding='utf-8'))
+def _sha(p): return hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else ''
+ok = (
+    doc.get('python') == '3.10'
+    and doc.get('pyproject_sha256') == _sha(repo / 'pyproject.toml')
+    and doc.get('uv_lock_sha256') == _sha(repo / 'uv.lock')
+    and (req_ms != '1' or doc.get('install_modelscope') == '1')
+)
+sys.exit(0 if ok else 1)
+" "${REPO_DIR}" "${VENV_DIR}" "${INSTALL_MODELSCOPE:-0}" >/dev/null 2>&1
+}
+
+acquire_bootstrap_lock() {
+    local lockdir="${VENV_DIR}.bootstrap.lockdir"
+    local waited=0
+    while ! mkdir "${lockdir}" 2>/dev/null; do
+        if [ -d "${lockdir}" ]; then
+            local now_s mtime_s
+            now_s="$(date +%s 2>/dev/null || echo 0)"
+            mtime_s="$(stat -c %Y "${lockdir}" 2>/dev/null || echo 0)"
+            if [ "${now_s}" -gt 0 ] && [ "${mtime_s}" -gt 0 ] && [ $((now_s - mtime_s)) -gt 1800 ]; then
+                rm -rf "${lockdir}" 2>/dev/null || true
+                continue
+            fi
+        fi
+        sleep 2
+        waited=$((waited + 2))
+        if [ "${waited}" -ge 1800 ]; then
+            log_msg "[ERROR] Timed out waiting 1800s for shared bootstrap lock ${lockdir}"
+            exit 1
+        fi
+    done
+    printf 'host=%s pid=%s\n' "${HOST_TAG}" "$$" > "${lockdir}/owner.txt" 2>/dev/null || true
+}
+
+release_bootstrap_lock() {
+    local lockdir="${VENV_DIR}.bootstrap.lockdir"
+    if [ -f "${lockdir}/owner.txt" ] && [ "$(cat "${lockdir}/owner.txt" 2>/dev/null || true)" = "host=${HOST_TAG} pid=$$" ]; then
+        rm -rf "${lockdir}" 2>/dev/null || true
+    fi
+}
+
+if [ "${ACTIONSKETCH_EVAL_DEFERRED}" = "1" ]; then
+    ALLOW_NON_8GPU="1"
+    if [ "${_RUN_BASELINES_EXPLICIT}" = "0" ] && [ "${BASELINE_EVAL_DEFERRED}" != "1" ]; then
+        RUN_BASELINES="0"
+    fi
+fi
+if [ "${BASELINE_EVAL_DEFERRED}" = "1" ]; then
+    ALLOW_NON_8GPU="1"
+    if [ "${_RUN_ACTIONSKETCH_EXPLICIT}" = "0" ] && [ "${ACTIONSKETCH_EVAL_DEFERRED}" != "1" ]; then
+        RUN_ACTIONSKETCH="0"
+    fi
+fi
+SHOULD_CHAIN_BASELINES="${RUN_BASELINES}"
+SKIP_HF_DOWNLOAD_CLI="0"
+SKIP_HF_RESULTS_CLI="0"
+SKIP_MS_UPLOAD_CLI="0"
+CLI_EVAL_DEFERRED="0"
+CLI_RESULTS_HF_REPO=""
+CLI_RUN_TAG=""
+CLI_WORK_DIR=""
+_expect_next=""
+for _arg in "$@"; do
+    if [ -n "${_expect_next}" ]; then
+        if [ "${_expect_next}" = "results_hf_repo" ]; then
+            CLI_RESULTS_HF_REPO="${_arg}"
+        elif [ "${_expect_next}" = "run_tag" ]; then
+            CLI_RUN_TAG="${_arg}"
+        elif [ "${_expect_next}" = "work_dir" ]; then
+            CLI_WORK_DIR="${_arg}"
+        fi
+        _expect_next=""
+        continue
+    fi
+    case "${_arg}" in
+        -h|--help|--only-stage|--only-stage=*|--stop-after-stage|--stop-after-stage=*|--plan)
+            SHOULD_CHAIN_BASELINES="0"
+            ;;
+        --eval-deferred)
+            ACTIONSKETCH_EVAL_DEFERRED="1"
+            CLI_EVAL_DEFERRED="1"
+            ALLOW_NON_8GPU="1"
+            if [ "${_RUN_BASELINES_EXPLICIT}" = "0" ] && [ "${BASELINE_EVAL_DEFERRED}" != "1" ]; then
+                RUN_BASELINES="0"
+                SHOULD_CHAIN_BASELINES="0"
+            fi
+            ;;
+        --skip-hf-download)
+            SKIP_HF_DOWNLOAD_CLI="1"
+            ;;
+        --skip-hf-results-upload)
+            SKIP_HF_RESULTS_CLI="1"
+            ;;
+        --skip-ms-upload)
+            SKIP_MS_UPLOAD_CLI="1"
+            ;;
+        --results-hf-repo)
+            _expect_next="results_hf_repo"
+            ;;
+        --results-hf-repo=*)
+            CLI_RESULTS_HF_REPO="${_arg#--results-hf-repo=}"
+            ;;
+        --run-tag)
+            _expect_next="run_tag"
+            ;;
+        --run-tag=*)
+            CLI_RUN_TAG="${_arg#--run-tag=}"
+            ;;
+        --work-dir)
+            _expect_next="work_dir"
+            ;;
+        --work-dir=*)
+            CLI_WORK_DIR="${_arg#--work-dir=}"
+            ;;
+    esac
+done
+if [ "${OFFLINE_CLUSTER}" = "1" ]; then
+    EFF_RESULTS_HF_REPO=""
+else
+    EFF_RESULTS_HF_REPO="${CLI_RESULTS_HF_REPO:-${RESULTS_HF_REPO}}"
+fi
+EFF_RUN_TAG="${CLI_RUN_TAG:-${RUN_TAG:-}}"
+EFF_CHAIN_WORK_ROOT="$(abs_path_from_launch "${CLI_WORK_DIR:-${WORK_ROOT}}")"
+
+if ! venv_is_ready; then
+    if [ "${AUTO_SETUP_UV}" = "1" ]; then
+        acquire_bootstrap_lock
+        trap release_bootstrap_lock EXIT INT TERM
+        if ! venv_is_ready; then
+            log_msg "[STEP] Virtual environment missing or incomplete at ${VENV_DIR}; running scripts/setup_uv.sh..."
+            VENV_DIR="${VENV_DIR}" SETUP_BASELINES="${SHOULD_CHAIN_BASELINES}" bash "${SCRIPT_DIR}/setup_uv.sh" 2>&1 | tee -a "${MASTER_LOG}"
+        fi
+        release_bootstrap_lock
+        trap - EXIT INT TERM
+        if [ -d "${VENV_DIR}/bin" ]; then
+            export PATH="${VENV_DIR}/bin:${PATH}"
+        fi
+    elif [ "${ALLOW_UNVERIFIED_VENV}" = "1" ] && [ -x "${PYTHON_BIN}" ]; then
+        log_msg "[WARN] ALLOW_UNVERIFIED_VENV=1: continuing without verified .actionsketch_uv_ready.json stamp at ${VENV_DIR}."
+    else
+        log_msg "[ERROR] Virtual environment at ${VENV_DIR} is missing, incomplete, or out-of-date vs pyproject.toml. Run: bash scripts/setup_uv.sh (or set AUTO_SETUP_UV=1)."
+        exit 1
+    fi
+fi
+
+EGL_VENDOR_JSON=""
+EGL_BACKEND=""
+if [ -n "${__EGL_VENDOR_LIBRARY_FILENAMES:-}" ]; then
+    ALL_EGL_OK=1
+    EGL_COUNT=0
+    IFS=':' read -r -a _egl_parts <<< "${__EGL_VENDOR_LIBRARY_FILENAMES}"
+    for _ep in "${_egl_parts[@]}"; do
+        if [ -n "${_ep}" ]; then
+            EGL_COUNT=$((EGL_COUNT + 1))
+            if [ ! -f "${_ep}" ]; then
+                ALL_EGL_OK=0
+                break
+            fi
+        fi
+    done
+    if [ "${ALL_EGL_OK}" = "1" ] && [ "${EGL_COUNT}" -gt 0 ]; then
+        EGL_VENDOR_JSON="${__EGL_VENDOR_LIBRARY_FILENAMES}"
+    else
+        unset __EGL_VENDOR_LIBRARY_FILENAMES
+    fi
+fi
+_egl_probe="$("${PYTHON_BIN}" -c "import os, pathlib, sys; sys.path.insert(0, sys.argv[1]); from actionsketch.eval_utils import resolve_egl_vendor_info; p, b = resolve_egl_vendor_info(); ok = bool(p) and all(pathlib.Path(x).is_file() for x in p.split(os.pathsep) if x); print(b + '|' + (p if ok else ''))" "${REPO_DIR}" 2>/dev/null || true)"
+if [ -n "${_egl_probe}" ]; then
+    EGL_BACKEND="${_egl_probe%%|*}"
+    EGL_VENDOR_JSON="${_egl_probe#*|}"
+fi
+
+EFF_BASELINE_TRAIN_ONLY="0"
+if [ "${BASELINE_EVAL_DEFERRED}" = "1" ]; then
+    EFF_BASELINE_TRAIN_ONLY="0"
+elif [ "${BASELINE_TRAIN_ONLY}" = "1" ]; then
+    EFF_BASELINE_TRAIN_ONLY="1"
+elif [ "${BASELINE_TRAIN_ONLY}" = "auto" ] && [ "${ACTIONSKETCH_EVAL_DEFERRED}" != "1" ]; then
+    if [ "${ACTIONSKETCH_TRAIN_ONLY_NO_EGL}" = "1" ] || [ "${EGL_BACKEND}" != "nvidia" ]; then
+        EFF_BASELINE_TRAIN_ONLY="1"
+    fi
+fi
+if [ "${_AS_TRAIN_ONLY_EXPLICIT}" = "0" ] && [ "${ACTIONSKETCH_EVAL_DEFERRED}" != "1" ] && [ "${ACTIONSKETCH_AUTO_NO_EGL_FALLBACK}" = "1" ] && [ "${EGL_BACKEND}" != "nvidia" ]; then
+    ACTIONSKETCH_TRAIN_ONLY_NO_EGL="1"
+fi
+
+baselines_venvs_ready() {
+    if [ "${EFF_BASELINE_TRAIN_ONLY}" = "1" ]; then
+        bash "${REPO_DIR}/baselines/scripts/run_pipeline.sh" --check-env --train-only >/dev/null 2>&1
+    else
+        bash "${REPO_DIR}/baselines/scripts/run_pipeline.sh" --check-env >/dev/null 2>&1
+    fi
+}
+
+if [ "${SHOULD_CHAIN_BASELINES}" = "1" ] && [ -f "${REPO_DIR}/baselines/scripts/run_pipeline.sh" ]; then
+    if ! baselines_venvs_ready; then
+        if [ "${AUTO_SETUP_UV}" = "1" ]; then
+            acquire_bootstrap_lock
+            trap release_bootstrap_lock EXIT INT TERM
+            if ! baselines_venvs_ready; then
+                log_msg "[STEP] Baseline environments missing or stale under ${REPO_DIR}/baselines; running baselines/scripts/setup_uv.sh..."
+                UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR}" bash "${REPO_DIR}/baselines/scripts/setup_uv.sh" 2>&1 | tee -a "${MASTER_LOG}"
+            fi
+            release_bootstrap_lock
+            trap - EXIT INT TERM
+        else
+            log_msg "[ERROR] Comparison baseline environments missing or outdated under ${REPO_DIR}/baselines/.venv_{train,mg,rc}. Run: bash scripts/setup_uv.sh (or set RUN_BASELINES=0)."
+            exit 1
+        fi
+    fi
+fi
+
+export HF_XET_HIGH_PERFORMANCE="${HF_XET_HIGH_PERFORMANCE:-1}"
+export HF_HUB_DOWNLOAD_TIMEOUT="${HF_HUB_DOWNLOAD_TIMEOUT:-120}"
+export HF_HUB_ETAG_TIMEOUT="${HF_HUB_ETAG_TIMEOUT:-30}"
+
+DETECTED_GPUS="0"
+if [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then
+    DETECTED_GPUS="$(echo "${CUDA_VISIBLE_DEVICES}" | tr ',' '\n' | sed '/^[[:space:]]*$/d' | wc -l | tr -d '[:space:]')"
+elif [ -z "${NUM_GPUS:-}" ] && command -v nvidia-smi >/dev/null 2>&1; then
+    DETECTED_GPUS="$(nvidia-smi -L 2>/dev/null | wc -l | tr -d '[:space:]' || echo 0)"
+fi
+NUM_GPUS="${NUM_GPUS:-${NPROC_PER_NODE:-${DETECTED_GPUS}}}"
+
+RESOLVED_NASTK=""
+if [ -n "${NASTK_BIN:-}" ] && [ -x "${NASTK_BIN}" ]; then
+    RESOLVED_NASTK="${NASTK_BIN}"
+elif command -v nastk >/dev/null 2>&1; then
+    RESOLVED_NASTK="$(command -v nastk)"
+else
+    for _nc in /usr/local/bin/nastk /usr/bin/nastk; do
+        if [ -x "${_nc}" ]; then
+            RESOLVED_NASTK="${_nc}"
+            break
+        fi
+    done
+fi
+
+DATA_LINK_DESC="<none>"
+if [ -L "${REPO_DIR}/DATA/ActionSketch" ] && [ ! -e "${REPO_DIR}/DATA/ActionSketch" ]; then
+    DATA_LINK_DESC="<BROKEN -> $(readlink "${REPO_DIR}/DATA/ActionSketch" 2>/dev/null || echo unknown)>"
+elif [ -e "${REPO_DIR}/DATA/ActionSketch" ]; then
+    DATA_LINK_DESC="$(readlink -f "${REPO_DIR}/DATA/ActionSketch" 2>/dev/null || echo "${REPO_DIR}/DATA/ActionSketch")"
+fi
+
+log_msg "================================================================"
+log_msg "[ActionSketch Unattended Adaptive 8/16xH100 Pipeline]"
+log_msg "  REPO_DIR                  = ${REPO_DIR}"
+log_msg "  WORK_ROOT                 = ${WORK_ROOT}"
+log_msg "  PYTHON_BIN                = ${PYTHON_BIN}"
+log_msg "  HF_REPO_ID                = ${HF_REPO_ID} (rev=${HF_REVISION}, workers=${HF_MAX_WORKERS})"
+log_msg "  RESULTS_HF_REPO           = ${RESULTS_HF_REPO:-<disabled>}"
+log_msg "  MS_REPO_ID                = ${MS_REPO_ID:-<disabled>}"
+log_msg "  NUM_GPUS                  = ${NUM_GPUS} (detected=${DETECTED_GPUS}, host=${HOST_TAG}, role=${CLUSTER_ROLE})"
+log_msg "  RUN_MODE / OFFLINE        = mode=${RUN_MODE} offline=${OFFLINE_CLUSTER} setup_env=${CLUSTER_SETUP_SOURCED}"
+log_msg "  CLUSTER_ENV               = addr=${MASTER_ADDR:-<none>}:${MASTER_PORT:-<none>} rank=${ARNOLD_ID:-${MLP_ROLE_INDEX:-${BYTED_NODE_RANK:-${NODE_RANK:-${RANK:-${SLURM_NODEID:-<none>}}}}}}/${ARNOLD_WORKER_NUM:-${MLP_WORKER_NUM:-${BYTED_NUM_NODES:-${NNODES:-${WORLD_SIZE:-${SLURM_NNODES:-<none>}}}}}} nproc=${NPROC_PER_NODE:-<none>} total=${NUM_PROCESS:-<none>}"
+log_msg "  DATA_SYMLINK              = ${DATA_LINK_DESC}"
+log_msg "  NASTK_STAGING             = mode=${ACTIONSKETCH_STAGE_CKPT} nas=${ACTIONSKETCH_NAS_PREFIXES} local=${ACTIONSKETCH_LOCAL_CKPT_DIR} bin=${RESOLVED_NASTK:-<fallback>}"
+log_msg "  RUN_TAG                   = ${RUN_TAG:-<auto>}"
+log_msg "  PIPELINE_ORDER            = ${PIPELINE_ORDER} (run_baselines=${SHOULD_CHAIN_BASELINES}, run_actionsketch=${RUN_ACTIONSKETCH})"
+log_msg "  BASELINES_MODE            = train_only=${EFF_BASELINE_TRAIN_ONLY} (req=${BASELINE_TRAIN_ONLY}), eval_deferred=${BASELINE_EVAL_DEFERRED}, cand=${BASELINE_CANDIDATE:-<none>}, offline_calib=${BASELINE_OFFLINE_CALIB}"
+log_msg "  WANDB                     = mode=${WANDB_MODE:-offline} dir=${WANDB_DIR:-${WORK_ROOT}/wandb}"
+log_msg "  STRICT_GIT_SHA            = ${STRICT_GIT_SHA}"
+log_msg "  UPLOAD_PLANNER_WEIGHTS    = ${UPLOAD_PLANNER_WEIGHTS}"
+log_msg "  HF_TOKEN set              = $([ -n "${HF_TOKEN:-}" ] && echo yes || echo no)"
+log_msg "  MS_TOKEN set              = $([ -n "${MS_TOKEN:-}" ] && echo yes || echo no)"
+log_msg "================================================================"
+
+if [ -n "${PYTHONPATH:-}" ]; then
+    log_msg "[WARN] PYTHONPATH is non-empty (${PYTHONPATH}); ensure host paths do not shadow .venv packages."
+fi
+if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+    log_msg "[WARN] LD_LIBRARY_PATH is non-empty (${LD_LIBRARY_PATH}); ensure no CUDA/cuDNN version conflict with torch cu129."
+fi
+if ! command -v g++ >/dev/null 2>&1 && ! command -v c++ >/dev/null 2>&1; then
+    log_msg "[INFO] Neither g++ nor c++ found in PATH (not required for default compile_blocks=false / AF deterministic=1)."
+fi
+
+if [ "${NUM_GPUS}" -lt 1 ]; then
+    log_msg "[ERROR] No GPUs detected (NUM_GPUS=${NUM_GPUS})."
+    exit 1
+fi
+if (( NUM_GPUS < 8 || NUM_GPUS % 8 != 0 )) && [ "${ALLOW_NON_8GPU}" != "1" ]; then
+    log_msg "[ERROR] Official H100 preset requires a multiple of 8 GPUs (8 or 16); got NUM_GPUS=${NUM_GPUS}."
+    exit 1
+fi
+
+for bin in git tar; do
+    if ! command -v "${bin}" >/dev/null 2>&1; then
+        log_msg "[ERROR] Missing required command: ${bin}"
+        exit 1
+    fi
+done
+if ! command -v zstd >/dev/null 2>&1; then
+    if "${PYTHON_BIN}" -c "import zstandard" >/dev/null 2>&1; then
+        log_msg "[CHECK] zstd CLI not in PATH; using Python zstandard streaming fallback."
+    else
+        log_msg "[ERROR] Missing required command: zstd (and Python zstandard package is not installed)"
+        exit 1
+    fi
+fi
+
+AVAIL_GB="$(df -P -BG "${WORK_ROOT}" 2>/dev/null | awk 'NR==2 {gsub(/G/,"",$4); print $4}' || true)"
+log_msg "[CHECK] Free disk space on ${WORK_ROOT}: ${AVAIL_GB:-unknown} GiB"
+if [[ "${AVAIL_GB}" =~ ^[0-9]+$ ]] && [ "${AVAIL_GB}" -lt 1800 ] && [ ! -f "${REPO_DIR}/data/calvin/stage3/stage3_manifest.json" ]; then
+    log_msg "[WARN] Free disk (${AVAIL_GB} GiB) < 1800 GiB recommended for 518 GiB parts + unpacked CALVIN + caches."
+fi
+
+if [ -d "/dev/shm" ]; then
+    SHM_GB="$(df -P -BG /dev/shm 2>/dev/null | awk 'NR==2 {gsub(/G/,"",$2); print $2}' || true)"
+    log_msg "[CHECK] /dev/shm total size: ${SHM_GB:-unknown} GiB"
+fi
+
+if [ -n "${EGL_VENDOR_JSON}" ]; then
+    export __EGL_VENDOR_LIBRARY_FILENAMES="${EGL_VENDOR_JSON}"
+    if [ "${EGL_BACKEND}" = "mesa" ]; then
+        export EGL_PLATFORM="surfaceless"
+        export LIBGL_ALWAYS_SOFTWARE="1"
+        export LP_NUM_THREADS="${LP_NUM_THREADS:-4}"
+        log_msg "[CHECK] Mesa software EGL vendor JSON: ${EGL_VENDOR_JSON} (GPU EGL unavailable; set NVIDIA_DRIVER_CAPABILITIES=all for faster hardware EGL)"
+    else
+        log_msg "[CHECK] NVIDIA EGL vendor JSON: ${EGL_VENDOR_JSON}"
+    fi
+else
+    unset __EGL_VENDOR_LIBRARY_FILENAMES
+    log_msg "[WARN] No explicit EGL vendor JSON found; relying on system libglvnd default discovery."
+fi
+
+_wb_as_ver="$("${PYTHON_BIN}" -c "import wandb; print(getattr(wandb, '__version__', 'ok'))" 2>/dev/null || echo missing)"
+log_msg "[CHECK] ActionSketch wandb=${_wb_as_ver} (WANDB_MODE=${WANDB_MODE:-offline})"
+if [ "${SHOULD_CHAIN_BASELINES}" = "1" ] && [ -x "${REPO_DIR}/baselines/.venv_train/bin/python" ]; then
+    _wb_bl_ver="$("${REPO_DIR}/baselines/.venv_train/bin/python" -c "import wandb; print(getattr(wandb, '__version__', 'ok'))" 2>/dev/null || echo missing)"
+    log_msg "[CHECK] Baselines wandb=${_wb_bl_ver} (WANDB_MODE=${WANDB_MODE:-offline})"
+fi
+
+"${PYTHON_BIN}" -c "
+import sys, torch, torchvision, pytorch_lightning
+t_ver = str(torch.__version__)
+tv_ver = str(torchvision.__version__)
+if not t_ver.startswith('2.8.0'):
+    raise RuntimeError(f'Expected torch==2.8.0 (cu129), found {t_ver}')
+if not tv_ver.startswith('0.23.0'):
+    raise RuntimeError(f'Expected torchvision==0.23.0 (cu129), found {tv_ver}')
+if not torch.cuda.is_available():
+    raise RuntimeError('CUDA is not available in virtual environment!')
+need = int(sys.argv[1])
+found = torch.cuda.device_count()
+if found < need:
+    raise RuntimeError(f'Need >= {need} CUDA GPUs, found {found}')
+print(f'LAUNCH_PREFLIGHT_OK: python={sys.version.split()[0]} torch={t_ver} torchvision={tv_ver} cuda={torch.version.cuda} pl={pytorch_lightning.__version__} gpus={found}')
+" "${NUM_GPUS}" 2>&1 | tee -a "${MASTER_LOG}"
+
+export ACTIONSKETCH_NCCL_COMPAT="${ACTIONSKETCH_NCCL_COMPAT:-0}"
+export CUBLAS_WORKSPACE_CONFIG=":4096:8"
+export PYTHONHASHSEED="0"
+export NVIDIA_TF32_OVERRIDE="0"
+export TOKENIZERS_PARALLELISM="false"
+export PYTHONUNBUFFERED="1"
+export PYTHONDONTWRITEBYTECODE="1"
+
+CMD=(
+    "${PYTHON_BIN}" -Bu "${SCRIPT_DIR}/run_pipeline.py"
+    --repo-dir "${REPO_DIR}"
+    --work-dir "${WORK_ROOT}"
+    --hf-repo-id "${HF_REPO_ID}"
+    --hf-revision "${HF_REVISION}"
+    --hf-max-workers "${HF_MAX_WORKERS}"
+    --num-gpus "${NUM_GPUS}"
+    --cluster-role "${CLUSTER_ROLE}"
+    --cleanup-raw-parts "${CLEANUP_RAW_PARTS}"
+    --prune-af-intermediate "${PRUNE_AF_INTERMEDIATE}"
+    --strict-git-sha "${STRICT_GIT_SHA}"
+    --upload-planner-weights "${UPLOAD_PLANNER_WEIGHTS}"
+    --af-deterministic-train "${AF_DETERMINISTIC_TRAIN}"
+)
+if [ -n "${RESULTS_HF_REPO}" ]; then
+    CMD+=(--results-hf-repo "${RESULTS_HF_REPO}")
+fi
+if [ -n "${MS_REPO_ID}" ]; then
+    CMD+=(--ms-repo-id "${MS_REPO_ID}")
+fi
+if [ -n "${FALLBACK_MS_PATH}" ]; then
+    CMD+=(--fallback-ms-path "${FALLBACK_MS_PATH}")
+fi
+if [ -n "${FALLBACK_HF_REPO}" ]; then
+    CMD+=(--fallback-hf-repo "${FALLBACK_HF_REPO}")
+fi
+if [ -n "${FALLBACK_HF_PATH}" ]; then
+    CMD+=(--fallback-hf-path "${FALLBACK_HF_PATH}")
+fi
+if [ -n "${RUN_TAG:-}" ]; then
+    CMD+=(--run-tag "${RUN_TAG}")
+fi
+if [ "${ALLOW_STAGE3_BEST_ON_MISS}" = "1" ]; then
+    CMD+=(--allow-stage3-best-on-miss)
+fi
+if [ "${ALLOW_FALLBACK_OUTSIDE_GATE}" = "1" ]; then
+    CMD+=(--allow-fallback-outside-gate)
+fi
+if [ "${ALLOW_P5ONLY_FALLBACK}" = "1" ]; then
+    CMD+=(--allow-p5only-fallback)
+fi
+if [ "${ALLOW_NON_8GPU}" = "1" ]; then
+    CMD+=(--allow-non-8gpu)
+fi
+CMD+=(--auto-train-only-on-egl-fail "${ACTIONSKETCH_AUTO_NO_EGL_FALLBACK}")
+if [ "${ACTIONSKETCH_TRAIN_ONLY_NO_EGL}" = "1" ]; then
+    CMD+=(--train-only-no-egl)
+fi
+if [ "${ACTIONSKETCH_EVAL_DEFERRED}" = "1" ] && [ "${CLI_EVAL_DEFERRED}" != "1" ]; then
+    CMD+=(--eval-deferred)
+fi
+if [ "${OFFLINE_CLUSTER}" = "1" ]; then
+    if [ "${SKIP_HF_DOWNLOAD_CLI}" != "1" ]; then
+        CMD+=(--skip-hf-download)
+    fi
+    if [ "${SKIP_HF_RESULTS_CLI}" != "1" ]; then
+        CMD+=(--skip-hf-results-upload)
+    fi
+    if [ "${SKIP_MS_UPLOAD_CLI}" != "1" ]; then
+        CMD+=(--skip-ms-upload)
+    fi
+fi
+if [ "$#" -gt 0 ]; then
+    CMD+=("$@")
+fi
+
+run_actionsketch_phase() {
+    export WANDB_MODE="${WANDB_MODE:-online}"
+    export WANDB_DIR="${_USER_WANDB_DIR:-${EFF_CHAIN_WORK_ROOT}/wandb}"
+    log_msg "[LAUNCH ACTIONSKETCH] ${CMD[*]}"
+    "${CMD[@]}" 2>&1 | tee -a "${MASTER_LOG}"
+    "${PYTHON_BIN}" -c "
+import sys
+sys.path.insert(0, sys.argv[1])
+from actionsketch.ckpt_io import prune_unpinned_cache
+n, b = prune_unpinned_cache()
+print(f'[CLEANUP] Pruned {n} unpinned local ActionSketch staging entries ({b / (1024**3):.2f} GiB)')
+" "${REPO_DIR}" 2>&1 | tee -a "${MASTER_LOG}" || true
+}
+
+run_baselines_phase() {
+    [ -f "${REPO_DIR}/baselines/scripts/run_pipeline.sh" ] || return 0
+    CHAIN_WORK_FREE_GB="$(df -P -BG "${EFF_CHAIN_WORK_ROOT}" 2>/dev/null | awk 'NR==2 {gsub(/G/,"",$4); print $4}' || true)"
+    CHAIN_TMP_FREE_GB="$(df -P -BG /tmp 2>/dev/null | awk 'NR==2 {gsub(/G/,"",$4); print $4}' || true)"
+    log_msg "[CHECK] Pre-baselines free disk: work=${CHAIN_WORK_FREE_GB:-unknown} GiB (${EFF_CHAIN_WORK_ROOT}), /tmp=${CHAIN_TMP_FREE_GB:-unknown} GiB"
+    BASE_TAG="${EFF_RUN_TAG}"
+    if [ -z "${BASE_TAG}" ] && [ -f "${EFF_CHAIN_WORK_ROOT}/pipeline_state.json" ]; then
+        BASE_TAG="$("${PYTHON_BIN}" -c "import json, pathlib, sys; print(json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')).get('run_tag', ''))" "${EFF_CHAIN_WORK_ROOT}/pipeline_state.json" 2>/dev/null || true)"
+    fi
+    BASE_TAG="${BASE_TAG:-h100_main_run}"
+    BASE_CMD=(
+        bash "${REPO_DIR}/baselines/scripts/run_pipeline.sh"
+        --gpus 0
+        --rc-mode "${BASELINE_RC_MODE}"
+        --rc-action-mode "${BASELINE_RC_ACTION_MODE}"
+        --work-dir "${EFF_CHAIN_WORK_ROOT}/baselines_work"
+        --data-dir "${EFF_CHAIN_WORK_ROOT}/baselines_data"
+        --run-tag "${BASE_TAG}"
+    )
+    _AS_FELL_BACK_NO_EGL="0"
+    if [ -f "${EFF_CHAIN_WORK_ROOT}/pipeline_state.json" ]; then
+        _AS_FELL_BACK_NO_EGL="$("${PYTHON_BIN}" -c "import json, pathlib, sys; d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')); print('1' if d.get('train_only_no_egl') else '0')" "${EFF_CHAIN_WORK_ROOT}/pipeline_state.json" 2>/dev/null || echo 0)"
+    fi
+    _DO_BASE_TRAIN_ONLY="${EFF_BASELINE_TRAIN_ONLY}"
+    if [ "${BASELINE_TRAIN_ONLY}" = "auto" ] && [ "${_AS_FELL_BACK_NO_EGL}" = "1" ] && [ "${ACTIONSKETCH_EVAL_DEFERRED}" != "1" ] && [ "${BASELINE_EVAL_DEFERRED}" != "1" ]; then
+        _DO_BASE_TRAIN_ONLY="1"
+    fi
+    if [ "${BASELINE_EVAL_DEFERRED}" = "1" ]; then
+        BASE_CMD+=(--eval-deferred)
+    elif [ "${_DO_BASE_TRAIN_ONLY}" = "1" ]; then
+        BASE_PACKS_DST="${EFF_CHAIN_WORK_ROOT}/baselines_work/${BASE_TAG}/packs"
+        if [ ! -d "${BASE_PACKS_DST}" ] || [ -z "$(find "${BASE_PACKS_DST}/" -maxdepth 2 -name "manifest.json" -print -quit 2>/dev/null)" ]; then
+            _FOUND_PACKS=""
+            for _cand_pk in \
+                "${BASELINE_PACKS_DIR}" \
+                "${EFF_CHAIN_WORK_ROOT}/baselines_work/packs" \
+                "${REPO_DIR}/DATA/ActionSketch/benchmarks/robocasa_mimicgen/packs" \
+                "${REPO_DIR}/DATA/ActionSketch/benchmarks/packs" \
+                "${EFF_CHAIN_WORK_ROOT}/baselines_data/packs"; do
+                if [ -n "${_cand_pk}" ] && [ -d "${_cand_pk}" ] && [ -n "$(find "${_cand_pk}/" -maxdepth 2 -name "manifest.json" -print -quit 2>/dev/null)" ]; then
+                    _FOUND_PACKS="$(readlink -f "${_cand_pk}" 2>/dev/null || printf '%s' "${_cand_pk}")"
+                    break
+                fi
+            done
+            if [ -n "${_FOUND_PACKS}" ]; then
+                mkdir -p "$(dirname "${BASE_PACKS_DST}")"
+                if [ -L "${BASE_PACKS_DST}" ] && [ ! -e "${BASE_PACKS_DST}" ]; then
+                    rm -f "${BASE_PACKS_DST}" 2>/dev/null || true
+                elif [ -d "${BASE_PACKS_DST}" ] && [ ! -L "${BASE_PACKS_DST}" ]; then
+                    rmdir "${BASE_PACKS_DST}" 2>/dev/null || true
+                fi
+                if [ ! -e "${BASE_PACKS_DST}" ] && [ ! -L "${BASE_PACKS_DST}" ]; then
+                    _tmp_pk_lnk="${BASE_PACKS_DST}.${HOST_TAG}.$$.${RANDOM}.linktmp"
+                    if ln -s "${_FOUND_PACKS}" "${_tmp_pk_lnk}" 2>/dev/null; then
+                        if ! mv -Tn "${_tmp_pk_lnk}" "${BASE_PACKS_DST}" 2>/dev/null; then
+                            rm -f "${_tmp_pk_lnk}" 2>/dev/null || true
+                        fi
+                    fi
+                fi
+                if [ -L "${BASE_PACKS_DST}" ] && [ -d "${BASE_PACKS_DST}" ]; then
+                    log_msg "[PREFLIGHT] Linked pre-materialized baseline packs: ${BASE_PACKS_DST} -> ${_FOUND_PACKS}"
+                fi
+            else
+                log_msg "[ERROR] Zero-EGL baselines --train-only requires pre-materialized packs at ${BASE_PACKS_DST} (or BASELINE_PACKS_DIR / ${EFF_CHAIN_WORK_ROOT}/baselines_work/packs / DATA/ActionSketch/benchmarks/packs). Render the 13 packs on an EGL GPU first."
+                exit 1
+            fi
+        fi
+        BASE_CMD+=(--train-only)
+        if [ -n "${BASELINE_CANDIDATE:-}" ]; then
+            BASE_CMD+=(--candidate "${BASELINE_CANDIDATE}")
+            log_msg "[LAUNCH BASELINES] Zero-EGL --train-only with --candidate ${BASELINE_CANDIDATE} (trains Slow + Pilot-6 + Full MG12/RC24 Fast & A2C2)."
+        else
+            log_msg "[LAUNCH BASELINES] Zero-EGL --train-only (Slow + Pilot-6; set BASELINE_CANDIDATE=V5 to also train Full MG12/RC24 Fast & A2C2)."
+        fi
+    fi
+    if [ "${BASELINE_OFFLINE_CALIB}" = "1" ]; then
+        BASE_CMD+=(--include-offline-calib-ablation)
+    fi
+    BASE_PRUNE_ENV="0"
+    if [ "${OFFLINE_CLUSTER}" = "1" ]; then
+        BASE_CMD+=(--offline-assets --local-only)
+    elif [ -n "${EFF_RESULTS_HF_REPO}" ] && [ "${SKIP_HF_RESULTS_CLI}" != "1" ]; then
+        BASE_CMD+=(--results-hf-repo "${EFF_RESULTS_HF_REPO}" --results-prefix "runs/${BASE_TAG}/baselines")
+        if [ "${BASELINE_PRUNE_SLOW}" = "1" ]; then
+            BASE_CMD+=(--prune-archived-slow)
+            BASE_PRUNE_ENV="1"
+        fi
+    else
+        BASE_CMD+=(--local-only)
+    fi
+    log_msg "[LAUNCH BASELINES] ${BASE_CMD[*]}"
+    WANDB_MODE="${WANDB_MODE:-online}" \
+    WANDB_DIR="${_USER_WANDB_DIR:-${EFF_CHAIN_WORK_ROOT}/baselines_work/wandb}" \
+    AS_BASELINE_REQUIRE_NASTK="${AS_BASELINE_REQUIRE_NASTK:-${ACTIONSKETCH_REQUIRE_NASTK:-1}}" \
+    AS_BASELINE_NAS_PREFIXES="${AS_BASELINE_NAS_PREFIXES:-${ACTIONSKETCH_NAS_PREFIXES:-/mnt/bn/}}" \
+    AS_BASELINE_STAGE_CKPT="${AS_BASELINE_STAGE_CKPT:-${ACTIONSKETCH_STAGE_CKPT:-auto}}" \
+    AS_BASELINE_LOCAL_CKPT_MAX_GB="${AS_BASELINE_LOCAL_CKPT_MAX_GB:-${ACTIONSKETCH_LOCAL_CKPT_MAX_GB:-250}}" \
+    AS_BASELINE_PRUNE_ARCHIVED_SLOW="${BASE_PRUNE_ENV}" \
+    "${BASE_CMD[@]}" 2>&1 | tee -a "${MASTER_LOG}"
+}
+
+if [ "${PIPELINE_ORDER}" = "baselines_first" ]; then
+    if [ "${SHOULD_CHAIN_BASELINES}" = "1" ]; then
+        run_baselines_phase
+    fi
+    if [ "${RUN_ACTIONSKETCH}" = "1" ]; then
+        run_actionsketch_phase
+    fi
+else
+    if [ "${RUN_ACTIONSKETCH}" = "1" ]; then
+        run_actionsketch_phase
+    fi
+    if [ "${SHOULD_CHAIN_BASELINES}" = "1" ]; then
+        run_baselines_phase
+    fi
+fi

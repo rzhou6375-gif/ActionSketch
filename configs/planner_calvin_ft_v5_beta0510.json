@@ -1,0 +1,64 @@
+{
+  "schema_version": 5,
+  "release_name": "actionsketch_planner_calvin_ft_ep1_beta0510",
+  "paths": {
+    "init_checkpoint": "checkpoints/planner_init",
+    "frozen_tokenizer_dir": "checkpoints/MMaDA-8B-Base",
+    "calvin_manifest": "data/calvin/manifest.json",
+    "calvin_action_stats": "data/calvin/CALVIN_ABC.json",
+    "calvin_mmap_cache": "data/calvin/vq_cache"
+  },
+  "prompt": {
+    "include_source_hz": true,
+    "state_dropout": 0.0,
+    "wrist_dropout": 0.0,
+    "rgb_bcs_aug": 0.0
+  },
+  "dccm": {
+    "coupling_budget": 0.3,
+    "interior_share": 0.6666666666666666,
+    "alpha_interior": 1.0,
+    "alpha_boundary": 0.02,
+    "min_noise_scale": 0.05,
+    "min_simplex_weight": 1e-06,
+    "loss_mode": "simplex_weighted_subspace",
+    "radial_beta_a": 0.5,
+    "radial_beta_b": 1.0
+  },
+  "training": {
+    "world_size": 8,
+    "micro_batch": 10,
+    "gradient_accumulation": 4,
+    "global_batch": 320,
+    "epochs": 1,
+    "drop_last_per_epoch": true,
+    "learning_rate": 5e-05,
+    "min_lr": 5e-06,
+    "warmup_steps": 100,
+    "weight_decay": 0.01,
+    "betas": [
+      0.9,
+      0.999
+    ],
+    "epsilon": 1e-08,
+    "max_grad_norm": 1.0,
+    "train_seed": 509
+  },
+  "checkpointing": {
+    "save_every_steps": 1000,
+    "export_epochs": [
+      1
+    ],
+    "primary_export_epoch": 1,
+    "checkpoint_retention": 2
+  },
+  "runtime": {
+    "num_workers": 4,
+    "prefetch_factor": 4,
+    "compile_blocks": false,
+    "allow_tf32": false,
+    "deterministic": false,
+    "reduce_dtype": "fp32",
+    "gc_every_steps": 500
+  }
+}
