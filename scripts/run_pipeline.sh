@@ -158,7 +158,7 @@ load_env_defaults() {
         fi
         local val
         val="$(parse_env_val "${line#*=}")"
-        if [ -z "${!key+x}" ]; then
+        if [ -z "${!key:-}" ]; then
             export "${key}=${val}"
         fi
     done < "${env_path}"
@@ -223,7 +223,7 @@ fi
 OFFLINE_CLUSTER="${OFFLINE_CLUSTER:-1}"
 if [ "${RUN_MODE}" = "local" ]; then
     CLUSTER_ROLE="${CLUSTER_ROLE:-primary}"
-    unset ARNOLD_ID ARNOLD_WORKER_NUM MLP_ROLE_INDEX MLP_WORKER_NUM BYTED_NODE_RANK BYTED_NUM_NODES PET_NODE_RANK PET_NNODES SLURM_NODEID SLURM_NNODES GROUP_RANK GROUP_WORLD_SIZE
+    unset ARNOLD_ID ARNOLD_WORKER_NUM MLP_ROLE_INDEX MLP_WORKER_NUM BYTED_NODE_RANK BYTED_NUM_NODES PET_NODE_RANK PET_NNODES SLURM_NODEID SLURM_NNODES GROUP_RANK GROUP_WORLD_SIZE NPROC_PER_NODE NUM_PROCESS
     export NNODES="1"
     export NODE_RANK="0"
 fi
@@ -327,6 +327,11 @@ BASELINE_CANDIDATES="${BASELINE_CANDIDATES:-all}"
 BASELINE_CANDIDATE="${BASELINE_CANDIDATE:-}"
 BASELINE_OFFLINE_CALIB="${BASELINE_OFFLINE_CALIB:-1}"
 BASELINE_EVAL_DEFERRED="${BASELINE_EVAL_DEFERRED:-0}"
+BASELINE_EVAL_NON_PRIMARY_POOL="${BASELINE_EVAL_NON_PRIMARY_POOL:-dev50}"
+case "${BASELINE_EVAL_NON_PRIMARY_POOL}" in
+    dev50|blind50) ;;
+    *) echo "[ERROR] Invalid BASELINE_EVAL_NON_PRIMARY_POOL=${BASELINE_EVAL_NON_PRIMARY_POOL} (expected dev50 or blind50)" >&2; exit 2 ;;
+esac
 BASELINE_PACKS_DIR="${BASELINE_PACKS_DIR:-}"
 BASELINE_PACKS_ARCHIVE_DIR="${BASELINE_PACKS_ARCHIVE_DIR:-}"
 ACTIONSKETCH_TRAIN_ONLY_NO_EGL="${ACTIONSKETCH_TRAIN_ONLY_NO_EGL:-0}"
@@ -507,6 +512,19 @@ if [ -n "${_egl_probe}" ]; then
     EGL_BACKEND="${_egl_probe%%|*}"
     EGL_VENDOR_JSON="${_egl_probe#*|}"
 fi
+_nv_caps_clean="$(printf '%s' "${NVIDIA_DRIVER_CAPABILITIES:-}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+if [ -n "${_nv_caps_clean}" ]; then
+    _nv_caps_low=",${_nv_caps_clean},"
+    case "${_nv_caps_low}" in
+        *,all,*|*,graphics,*) ;;
+        *)
+            if [ "${EGL_BACKEND}" = "nvidia" ]; then
+                EGL_BACKEND="none"
+                EGL_VENDOR_JSON=""
+            fi
+            ;;
+    esac
+fi
 
 EFF_BASELINE_TRAIN_ONLY="0"
 if [ "${BASELINE_EVAL_DEFERRED}" = "1" ]; then
@@ -560,7 +578,7 @@ export HF_HUB_ETAG_TIMEOUT="${HF_HUB_ETAG_TIMEOUT:-30}"
 DETECTED_GPUS="0"
 if [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then
     DETECTED_GPUS="$(echo "${CUDA_VISIBLE_DEVICES}" | tr ',' '\n' | sed '/^[[:space:]]*$/d' | wc -l | tr -d '[:space:]')"
-elif [ -z "${NUM_GPUS:-}" ] && command -v nvidia-smi >/dev/null 2>&1; then
+elif command -v nvidia-smi >/dev/null 2>&1; then
     DETECTED_GPUS="$(nvidia-smi -L 2>/dev/null | wc -l | tr -d '[:space:]' || echo 0)"
 fi
 NUM_GPUS="${NUM_GPUS:-${NPROC_PER_NODE:-${DETECTED_GPUS}}}"
@@ -596,7 +614,7 @@ log_msg "  RESULTS_HF_REPO           = ${RESULTS_HF_REPO:-<disabled>}"
 log_msg "  MS_REPO_ID                = ${MS_REPO_ID:-<disabled>}"
 log_msg "  NUM_GPUS                  = ${NUM_GPUS} (detected=${DETECTED_GPUS}, host=${HOST_TAG}, role=${CLUSTER_ROLE})"
 log_msg "  RUN_MODE / OFFLINE        = mode=${RUN_MODE} offline=${OFFLINE_CLUSTER} setup_env=${CLUSTER_SETUP_SOURCED}"
-log_msg "  CLUSTER_ENV               = addr=${MASTER_ADDR:-<none>}:${MASTER_PORT:-<none>} rank=${ARNOLD_ID:-${MLP_ROLE_INDEX:-${BYTED_NODE_RANK:-${NODE_RANK:-${RANK:-${SLURM_NODEID:-<none>}}}}}}/${ARNOLD_WORKER_NUM:-${MLP_WORKER_NUM:-${BYTED_NUM_NODES:-${NNODES:-${WORLD_SIZE:-${SLURM_NNODES:-<none>}}}}}} nproc=${NPROC_PER_NODE:-<none>} total=${NUM_PROCESS:-<none>}"
+log_msg "  CLUSTER_ENV               = addr=${MASTER_ADDR:-<none>}:${MASTER_PORT:-<none>} rank=${ARNOLD_ID:-${MLP_ROLE_INDEX:-${BYTED_NODE_RANK:-${NODE_RANK:-${SLURM_NODEID:-${RANK:-<none>}}}}}}/${ARNOLD_WORKER_NUM:-${MLP_WORKER_NUM:-${BYTED_NUM_NODES:-${NNODES:-${SLURM_NNODES:-${WORLD_SIZE:-<none>}}}}}} nproc=${NPROC_PER_NODE:-<none>} total=${NUM_PROCESS:-<none>}"
 log_msg "  DATA_SYMLINK              = ${DATA_LINK_DESC}"
 log_msg "  NASTK_STAGING             = mode=${ACTIONSKETCH_STAGE_CKPT} nas=${ACTIONSKETCH_NAS_PREFIXES} local=${ACTIONSKETCH_LOCAL_CKPT_DIR} bin=${RESOLVED_NASTK:-<missing>} require_nastk=${ACTIONSKETCH_REQUIRE_NASTK}"
 log_msg "  RUN_TAG                   = ${RUN_TAG:-<auto>}"
@@ -681,6 +699,7 @@ if [ -n "${EGL_VENDOR_JSON}" ]; then
         export LP_NUM_THREADS="${LP_NUM_THREADS:-4}"
         log_msg "[CHECK] Mesa software EGL vendor JSON: ${EGL_VENDOR_JSON} (GPU EGL unavailable; set NVIDIA_DRIVER_CAPABILITIES=all for faster hardware EGL)"
     else
+        unset EGL_PLATFORM LIBGL_ALWAYS_SOFTWARE
         log_msg "[CHECK] NVIDIA EGL vendor JSON: ${EGL_VENDOR_JSON}"
     fi
 else
@@ -812,15 +831,42 @@ run_baselines_phase() {
         BASE_TAG="$("${PYTHON_BIN}" -c "import json, pathlib, sys; print(json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')).get('run_tag', ''))" "${EFF_CHAIN_WORK_ROOT}/pipeline_state.json" 2>/dev/null || true)"
     fi
     BASE_TAG="${BASE_TAG:-h100_main_run}"
-    _BASE_GPUS="0"
-    if [ "${RUN_MODE}" = "local" ] && [[ "${NUM_GPUS:-}" =~ ^[0-9]+$ ]] && [ "${NUM_GPUS}" -ge 1 ]; then
-        _BASE_GPUS="${NUM_GPUS}"
+    _BASE_CUDA_VIS="${CUDA_VISIBLE_DEVICES:-}"
+    if [ "${RUN_MODE}" = "local" ] && [[ "${NUM_GPUS:-}" =~ ^[0-9]+$ ]] && [[ "${DETECTED_GPUS:-}" =~ ^[0-9]+$ ]] && [ "${NUM_GPUS}" -ge 1 ] && [ "${DETECTED_GPUS}" -gt "${NUM_GPUS}" ]; then
+        if [ -n "${_BASE_CUDA_VIS}" ]; then
+            _sliced_cvd=""
+            _taken=0
+            IFS=',' read -r -a _cvd_parts <<< "${_BASE_CUDA_VIS}"
+            for _cid in "${_cvd_parts[@]}"; do
+                _cid="${_cid#"${_cid%%[![:space:]]*}"}"
+                _cid="${_cid%"${_cid##*[![:space:]]}"}"
+                [ -n "${_cid}" ] || continue
+                if [ -z "${_sliced_cvd}" ]; then
+                    _sliced_cvd="${_cid}"
+                else
+                    _sliced_cvd="${_sliced_cvd},${_cid}"
+                fi
+                _taken=$((_taken + 1))
+                if [ "${_taken}" -ge "${NUM_GPUS}" ]; then
+                    break
+                fi
+            done
+            _BASE_CUDA_VIS="${_sliced_cvd}"
+        else
+            _BASE_CUDA_VIS="0"
+            _gi=1
+            while [ "${_gi}" -lt "${NUM_GPUS}" ]; do
+                _BASE_CUDA_VIS="${_BASE_CUDA_VIS},${_gi}"
+                _gi=$((_gi + 1))
+            done
+        fi
     fi
     BASE_CMD=(
         bash "${REPO_DIR}/baselines/scripts/run_pipeline.sh"
-        --gpus "${_BASE_GPUS}"
+        --gpus 0
         --rc-mode "${BASELINE_RC_MODE}"
         --rc-action-mode "${BASELINE_RC_ACTION_MODE}"
+        --eval-non-primary-pool "${BASELINE_EVAL_NON_PRIMARY_POOL}"
         --work-dir "${EFF_CHAIN_WORK_ROOT}/baselines_work"
         --data-dir "${EFF_CHAIN_WORK_ROOT}/baselines_data"
         --run-tag "${BASE_TAG}"
@@ -869,7 +915,7 @@ run_baselines_phase() {
         if [ "${CLUSTER_ROLE}" = "primary" ]; then
             _IS_PRIMARY_NODE="1"
         elif [ "${CLUSTER_ROLE}" = "auto" ]; then
-            _det_rank="${ARNOLD_ID:-${MLP_ROLE_INDEX:-${BYTED_NODE_RANK:-${PET_NODE_RANK:-${NODE_RANK:-${RANK:-${SLURM_NODEID:-${SLURM_PROCID:-${GROUP_RANK:-${OMPI_COMM_WORLD_RANK:-}}}}}}}}}}"
+            _det_rank="${ARNOLD_ID:-${MLP_ROLE_INDEX:-${BYTED_NODE_RANK:-${PET_NODE_RANK:-${NODE_RANK:-${SLURM_NODEID:-${SLURM_PROCID:-${GROUP_RANK:-${OMPI_COMM_WORLD_RANK:-${RANK:-}}}}}}}}}}"
             if [ -z "${_det_rank}" ] || [ "${_det_rank}" = "0" ]; then
                 _IS_PRIMARY_NODE="1"
             fi
@@ -929,7 +975,7 @@ run_baselines_phase() {
                         mkdir -p "${BASE_PACKS_DST}"
                         rm -f "${_PACKS_FAIL_MARK}" "${_PACKS_DONE_MARK}" 2>/dev/null || true
                         log_msg "[PREFLIGHT] Primary node assembling zero-EGL pre-rendered baseline packs from ${_FOUND_ARCH} -> ${BASE_PACKS_DST} (rc_action_mode=${BASELINE_RC_ACTION_MODE})..."
-                        if ! (cd "${REPO_DIR}/baselines" && "${REPO_DIR}/baselines/.venv_train/bin/python" -Bu -m scripts.assemble_packs \
+                        if ! (cd "${REPO_DIR}/baselines" && env -u PYTHONPATH PYTHONNOUSERSITE=1 "${REPO_DIR}/baselines/.venv_train/bin/python" -Bu -m scripts.assemble_packs \
                             --archive-root "${_FOUND_ARCH}" \
                             --out-root "${BASE_PACKS_DST}" \
                             --rc-mode "${BASELINE_RC_MODE}" \
@@ -946,11 +992,15 @@ run_baselines_phase() {
                         touch "${_PACKS_DONE_MARK}.tmp" && mv -f "${_PACKS_DONE_MARK}.tmp" "${_PACKS_DONE_MARK}"
                     else
                         log_msg "[PREFLIGHT] Helper node waiting for primary node to finish assembling zero-EGL baseline packs into ${BASE_PACKS_DST}..."
+                        _WAIT_START_S="$(date +%s 2>/dev/null || echo 0)"
                         _wait_pk=0
-                        while [ ! -f "${_PACKS_DONE_MARK}" ] && ! _packs_all_ready "${BASE_PACKS_DST}"; do
+                        while ! _packs_all_ready "${BASE_PACKS_DST}"; do
                             if [ -f "${_PACKS_FAIL_MARK}" ]; then
-                                log_msg "[ERROR] Primary node failed baseline pack assembly (${_PACKS_FAIL_MARK}); aborting helper."
-                                exit 1
+                                _fail_mt="$(stat -c %Y "${_PACKS_FAIL_MARK}" 2>/dev/null || echo 0)"
+                                if [ "${_WAIT_START_S}" -le 0 ] || [ "${_fail_mt}" -ge $((_WAIT_START_S - 60)) ]; then
+                                    log_msg "[ERROR] Primary node failed baseline pack assembly (${_PACKS_FAIL_MARK}); aborting helper."
+                                    exit 1
+                                fi
                             fi
                             sleep 5
                             _wait_pk=$((_wait_pk + 5))
@@ -997,15 +1047,20 @@ run_baselines_phase() {
         BASE_CMD+=(--local-only)
     fi
     log_msg "[LAUNCH BASELINES] ${BASE_CMD[*]}"
-    SWANLAB_MODE="${SWANLAB_MODE:-offline}" \
-    SWANLAB_ON_ONLINE_ERROR="${SWANLAB_ON_ONLINE_ERROR:-offline}" \
-    SWANLAB_LOG_DIR="${_USER_SWANLAB_DIR:-${EFF_CHAIN_WORK_ROOT}/baselines_work/swanlog}" \
-    AS_BASELINE_REQUIRE_NASTK="${AS_BASELINE_REQUIRE_NASTK:-${ACTIONSKETCH_REQUIRE_NASTK:-1}}" \
-    AS_BASELINE_NAS_PREFIXES="${AS_BASELINE_NAS_PREFIXES:-${ACTIONSKETCH_NAS_PREFIXES:-/mnt/bn/}}" \
-    AS_BASELINE_STAGE_CKPT="${AS_BASELINE_STAGE_CKPT:-${ACTIONSKETCH_STAGE_CKPT:-auto}}" \
-    AS_BASELINE_LOCAL_CKPT_MAX_GB="${AS_BASELINE_LOCAL_CKPT_MAX_GB:-${ACTIONSKETCH_LOCAL_CKPT_MAX_GB:-250}}" \
-    AS_BASELINE_PRUNE_ARCHIVED_SLOW="${BASE_PRUNE_ENV}" \
-    "${BASE_CMD[@]}" 2>&1 | tee -a "${MASTER_LOG}"
+    _BASE_ENV_ARGS=(
+        "SWANLAB_MODE=${SWANLAB_MODE:-offline}"
+        "SWANLAB_ON_ONLINE_ERROR=${SWANLAB_ON_ONLINE_ERROR:-offline}"
+        "SWANLAB_LOG_DIR=${_USER_SWANLAB_DIR:-${EFF_CHAIN_WORK_ROOT}/baselines_work/swanlog}"
+        "AS_BASELINE_REQUIRE_NASTK=${AS_BASELINE_REQUIRE_NASTK:-${ACTIONSKETCH_REQUIRE_NASTK:-1}}"
+        "AS_BASELINE_NAS_PREFIXES=${AS_BASELINE_NAS_PREFIXES:-${ACTIONSKETCH_NAS_PREFIXES:-/mnt/bn/}}"
+        "AS_BASELINE_STAGE_CKPT=${AS_BASELINE_STAGE_CKPT:-${ACTIONSKETCH_STAGE_CKPT:-auto}}"
+        "AS_BASELINE_LOCAL_CKPT_MAX_GB=${AS_BASELINE_LOCAL_CKPT_MAX_GB:-${ACTIONSKETCH_LOCAL_CKPT_MAX_GB:-250}}"
+        "AS_BASELINE_PRUNE_ARCHIVED_SLOW=${BASE_PRUNE_ENV}"
+    )
+    if [ -n "${_BASE_CUDA_VIS}" ]; then
+        _BASE_ENV_ARGS+=("CUDA_VISIBLE_DEVICES=${_BASE_CUDA_VIS}")
+    fi
+    env "${_BASE_ENV_ARGS[@]}" "${BASE_CMD[@]}" 2>&1 | tee -a "${MASTER_LOG}"
     "${REPO_DIR}/baselines/.venv_train/bin/python" -c "
 import sys
 sys.path.insert(0, sys.argv[1])
