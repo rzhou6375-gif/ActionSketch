@@ -164,7 +164,7 @@ class AFv8PairedBridgeFlowModel(nn.Module):
 
         self.f_proj_zcur = nn.Linear(df, df, bias=False)
         self.f_proj_f0 = nn.Linear(df, df, bias=False)
-        self.f_state_norm = AffineFreeFP32RMSNorm()
+        self.f_state_norm = nn.Identity()
         cond_dim = 2 * TAU_FOURIER_DIM + STATE_COND_DIM + 1
         self.f_cond_mlp = nn.Sequential(
             nn.Linear(cond_dim, df, bias=True),
@@ -193,7 +193,7 @@ class AFv8PairedBridgeFlowModel(nn.Module):
 
         self.a_in_proj = nn.Linear(2 * MOTION_DIM, da, bias=True)
         self.grip_plan_emb_A = nn.Parameter(torch.zeros(da, dtype=torch.float32))
-        self.a_state_norm = AffineFreeFP32RMSNorm()
+        self.a_state_norm = nn.Identity()
         cond_dim_a = cond_dim + (1 if cfg.action_lambda_cond else 0)
         self.a_cond_mlp = nn.Sequential(
             nn.Linear(cond_dim_a, da, bias=True),

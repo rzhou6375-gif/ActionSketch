@@ -412,11 +412,24 @@ class OptionalWandbLogger:
                     kw["group"] = str(group)
                 if wdir:
                     kw["dir"] = wdir
+                if m == "online":
+                    _settings_cls = getattr(wandb, "Settings", None)
+                    if callable(_settings_cls):
+                        try:
+                            kw["settings"] = _settings_cls(init_timeout=15)
+                        except Exception:
+                            pass
                 try:
                     return wandb.init(**kw)
                 except (TypeError, ValueError):
                     kw["reinit"] = True
-                    return wandb.init(**kw)
+                    try:
+                        return wandb.init(**kw)
+                    except (TypeError, ValueError):
+                        if "settings" in kw:
+                            kw.pop("settings", None)
+                            return wandb.init(**kw)
+                        raise
 
             try:
                 self._run = _try_init(eff_mode)

@@ -23,6 +23,64 @@ abs_path_from_launch() {
     esac
 }
 
+CLI_DISABLE_CHAIN_BASELINES="0"
+SKIP_HF_DOWNLOAD_CLI="0"
+SKIP_HF_RESULTS_CLI="0"
+SKIP_MS_UPLOAD_CLI="0"
+CLI_EVAL_DEFERRED="0"
+CLI_RESULTS_HF_REPO=""
+CLI_RUN_TAG=""
+CLI_WORK_DIR=""
+_expect_next=""
+for _arg in "$@"; do
+    if [ -n "${_expect_next}" ]; then
+        if [ "${_expect_next}" = "results_hf_repo" ]; then
+            CLI_RESULTS_HF_REPO="${_arg}"
+        elif [ "${_expect_next}" = "run_tag" ]; then
+            CLI_RUN_TAG="${_arg}"
+        elif [ "${_expect_next}" = "work_dir" ]; then
+            CLI_WORK_DIR="${_arg}"
+        fi
+        _expect_next=""
+        continue
+    fi
+    case "${_arg}" in
+        -h|--help|--only-stage|--only-stage=*|--stop-after-stage|--stop-after-stage=*|--plan)
+            CLI_DISABLE_CHAIN_BASELINES="1"
+            ;;
+        --eval-deferred)
+            CLI_EVAL_DEFERRED="1"
+            ;;
+        --skip-hf-download)
+            SKIP_HF_DOWNLOAD_CLI="1"
+            ;;
+        --skip-hf-results-upload)
+            SKIP_HF_RESULTS_CLI="1"
+            ;;
+        --skip-ms-upload)
+            SKIP_MS_UPLOAD_CLI="1"
+            ;;
+        --results-hf-repo)
+            _expect_next="results_hf_repo"
+            ;;
+        --results-hf-repo=*)
+            CLI_RESULTS_HF_REPO="${_arg#--results-hf-repo=}"
+            ;;
+        --run-tag)
+            _expect_next="run_tag"
+            ;;
+        --run-tag=*)
+            CLI_RUN_TAG="${_arg#--run-tag=}"
+            ;;
+        --work-dir)
+            _expect_next="work_dir"
+            ;;
+        --work-dir=*)
+            CLI_WORK_DIR="${_arg#--work-dir=}"
+            ;;
+    esac
+done
+
 if [ -n "${HOME:-}" ]; then
     for p in "${HOME}/.local/bin" "${HOME}/.cargo/bin"; do
         if [ -d "${p}" ]; then
@@ -106,7 +164,7 @@ load_env_defaults() {
     done < "${env_path}"
 }
 
-EFFECTIVE_WORK_ROOT="${WORK_ROOT:-}"
+EFFECTIVE_WORK_ROOT="${CLI_WORK_DIR:-${WORK_ROOT:-}}"
 if [ -z "${EFFECTIVE_WORK_ROOT}" ] && [ -f "${REPO_DIR}/.env" ]; then
     EFFECTIVE_WORK_ROOT="$(peek_env_key "${REPO_DIR}/.env" "WORK_ROOT")"
 fi
@@ -127,11 +185,14 @@ fi
 if [ -f "${EFFECTIVE_WORK_ROOT}/.env" ] && [ "${EFFECTIVE_WORK_ROOT}/.env" != "${REPO_DIR}/.env" ]; then
     load_env_defaults "${EFFECTIVE_WORK_ROOT}/.env"
 fi
+if [ -f "${REPO_DIR}/.env.wandb" ]; then
+    load_env_defaults "${REPO_DIR}/.env.wandb"
+fi
 if [ -f "${REPO_DIR}/.env" ]; then
     load_env_defaults "${REPO_DIR}/.env"
 fi
 
-WORK_ROOT="$(abs_path_from_launch "${WORK_ROOT:-${EFFECTIVE_WORK_ROOT}}")"
+WORK_ROOT="$(abs_path_from_launch "${CLI_WORK_DIR:-${WORK_ROOT:-${EFFECTIVE_WORK_ROOT}}}")"
 
 RUN_MODE="${CLI_RUN_MODE:-${RUN_MODE:-global}}"
 case "${RUN_MODE}" in
@@ -165,7 +226,11 @@ if [ "${RUN_MODE}" = "local" ]; then
 fi
 
 _USER_WANDB_DIR="${WANDB_DIR:-}"
-export WANDB_MODE="${WANDB_MODE:-${ACTIONSKETCH_WANDB_MODE:-online}}"
+_DEFAULT_WANDB_MODE="offline"
+if [ -n "${WANDB_API_KEY:-}" ]; then
+    _DEFAULT_WANDB_MODE="online"
+fi
+export WANDB_MODE="${WANDB_MODE:-${ACTIONSKETCH_WANDB_MODE:-${_DEFAULT_WANDB_MODE}}}"
 if [ "${OFFLINE_CLUSTER}" = "1" ]; then
     export HF_HUB_OFFLINE="1"
     export TRANSFORMERS_OFFLINE="1"
@@ -253,10 +318,12 @@ case "${BASELINE_RC_ACTION_MODE}" in
 esac
 BASELINE_PRUNE_SLOW="${BASELINE_PRUNE_SLOW:-1}"
 BASELINE_TRAIN_ONLY="${BASELINE_TRAIN_ONLY:-auto}"
-BASELINE_CANDIDATE="${BASELINE_CANDIDATE:-V5}"
+BASELINE_CANDIDATES="${BASELINE_CANDIDATES:-all}"
+BASELINE_CANDIDATE="${BASELINE_CANDIDATE:-}"
 BASELINE_OFFLINE_CALIB="${BASELINE_OFFLINE_CALIB:-1}"
 BASELINE_EVAL_DEFERRED="${BASELINE_EVAL_DEFERRED:-0}"
 BASELINE_PACKS_DIR="${BASELINE_PACKS_DIR:-}"
+BASELINE_PACKS_ARCHIVE_DIR="${BASELINE_PACKS_ARCHIVE_DIR:-}"
 ACTIONSKETCH_TRAIN_ONLY_NO_EGL="${ACTIONSKETCH_TRAIN_ONLY_NO_EGL:-0}"
 ACTIONSKETCH_AUTO_NO_EGL_FALLBACK="${ACTIONSKETCH_AUTO_NO_EGL_FALLBACK:-1}"
 ACTIONSKETCH_EVAL_DEFERRED="${ACTIONSKETCH_EVAL_DEFERRED:-0}"
@@ -367,75 +434,26 @@ if [ "${BASELINE_EVAL_DEFERRED}" = "1" ]; then
     fi
 fi
 SHOULD_CHAIN_BASELINES="${RUN_BASELINES}"
-SKIP_HF_DOWNLOAD_CLI="0"
-SKIP_HF_RESULTS_CLI="0"
-SKIP_MS_UPLOAD_CLI="0"
-CLI_EVAL_DEFERRED="0"
-CLI_RESULTS_HF_REPO=""
-CLI_RUN_TAG=""
-CLI_WORK_DIR=""
-_expect_next=""
-for _arg in "$@"; do
-    if [ -n "${_expect_next}" ]; then
-        if [ "${_expect_next}" = "results_hf_repo" ]; then
-            CLI_RESULTS_HF_REPO="${_arg}"
-        elif [ "${_expect_next}" = "run_tag" ]; then
-            CLI_RUN_TAG="${_arg}"
-        elif [ "${_expect_next}" = "work_dir" ]; then
-            CLI_WORK_DIR="${_arg}"
-        fi
-        _expect_next=""
-        continue
+if [ "${CLI_DISABLE_CHAIN_BASELINES}" = "1" ]; then
+    SHOULD_CHAIN_BASELINES="0"
+fi
+if [ "${CLI_EVAL_DEFERRED}" = "1" ]; then
+    ACTIONSKETCH_EVAL_DEFERRED="1"
+    ALLOW_NON_8GPU="1"
+    if [ "${_RUN_BASELINES_EXPLICIT}" = "0" ] && [ "${BASELINE_EVAL_DEFERRED}" != "1" ]; then
+        RUN_BASELINES="0"
+        SHOULD_CHAIN_BASELINES="0"
+    elif [ "${_RUN_BASELINES_EXPLICIT}" = "1" ] && [ "${RUN_BASELINES}" = "1" ]; then
+        BASELINE_EVAL_DEFERRED="1"
     fi
-    case "${_arg}" in
-        -h|--help|--only-stage|--only-stage=*|--stop-after-stage|--stop-after-stage=*|--plan)
-            SHOULD_CHAIN_BASELINES="0"
-            ;;
-        --eval-deferred)
-            ACTIONSKETCH_EVAL_DEFERRED="1"
-            CLI_EVAL_DEFERRED="1"
-            ALLOW_NON_8GPU="1"
-            if [ "${_RUN_BASELINES_EXPLICIT}" = "0" ] && [ "${BASELINE_EVAL_DEFERRED}" != "1" ]; then
-                RUN_BASELINES="0"
-                SHOULD_CHAIN_BASELINES="0"
-            fi
-            ;;
-        --skip-hf-download)
-            SKIP_HF_DOWNLOAD_CLI="1"
-            ;;
-        --skip-hf-results-upload)
-            SKIP_HF_RESULTS_CLI="1"
-            ;;
-        --skip-ms-upload)
-            SKIP_MS_UPLOAD_CLI="1"
-            ;;
-        --results-hf-repo)
-            _expect_next="results_hf_repo"
-            ;;
-        --results-hf-repo=*)
-            CLI_RESULTS_HF_REPO="${_arg#--results-hf-repo=}"
-            ;;
-        --run-tag)
-            _expect_next="run_tag"
-            ;;
-        --run-tag=*)
-            CLI_RUN_TAG="${_arg#--run-tag=}"
-            ;;
-        --work-dir)
-            _expect_next="work_dir"
-            ;;
-        --work-dir=*)
-            CLI_WORK_DIR="${_arg#--work-dir=}"
-            ;;
-    esac
-done
+fi
 if [ "${OFFLINE_CLUSTER}" = "1" ]; then
     EFF_RESULTS_HF_REPO=""
 else
     EFF_RESULTS_HF_REPO="${CLI_RESULTS_HF_REPO:-${RESULTS_HF_REPO}}"
 fi
 EFF_RUN_TAG="${CLI_RUN_TAG:-${RUN_TAG:-}}"
-EFF_CHAIN_WORK_ROOT="$(abs_path_from_launch "${CLI_WORK_DIR:-${WORK_ROOT}}")"
+EFF_CHAIN_WORK_ROOT="${WORK_ROOT}"
 
 if ! venv_is_ready; then
     if [ "${AUTO_SETUP_UV}" = "1" ]; then
@@ -513,8 +531,13 @@ if [ "${SHOULD_CHAIN_BASELINES}" = "1" ] && [ -f "${REPO_DIR}/baselines/scripts/
             acquire_bootstrap_lock
             trap release_bootstrap_lock EXIT INT TERM
             if ! baselines_venvs_ready; then
-                log_msg "[STEP] Baseline environments missing or stale under ${REPO_DIR}/baselines; running baselines/scripts/setup_uv.sh..."
-                UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR}" bash "${REPO_DIR}/baselines/scripts/setup_uv.sh" 2>&1 | tee -a "${MASTER_LOG}"
+                if [ "${EFF_BASELINE_TRAIN_ONLY}" = "1" ]; then
+                    log_msg "[STEP] Baseline train environment missing or stale under ${REPO_DIR}/baselines; running SETUP_ENVS=train baselines/scripts/setup_uv.sh..."
+                    SETUP_ENVS=train UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR}" bash "${REPO_DIR}/baselines/scripts/setup_uv.sh" 2>&1 | tee -a "${MASTER_LOG}"
+                else
+                    log_msg "[STEP] Baseline environments missing or stale under ${REPO_DIR}/baselines; running baselines/scripts/setup_uv.sh..."
+                    UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR}" bash "${REPO_DIR}/baselines/scripts/setup_uv.sh" 2>&1 | tee -a "${MASTER_LOG}"
+                fi
             fi
             release_bootstrap_lock
             trap - EXIT INT TERM
@@ -570,10 +593,10 @@ log_msg "  NUM_GPUS                  = ${NUM_GPUS} (detected=${DETECTED_GPUS}, h
 log_msg "  RUN_MODE / OFFLINE        = mode=${RUN_MODE} offline=${OFFLINE_CLUSTER} setup_env=${CLUSTER_SETUP_SOURCED}"
 log_msg "  CLUSTER_ENV               = addr=${MASTER_ADDR:-<none>}:${MASTER_PORT:-<none>} rank=${ARNOLD_ID:-${MLP_ROLE_INDEX:-${BYTED_NODE_RANK:-${NODE_RANK:-${RANK:-${SLURM_NODEID:-<none>}}}}}}/${ARNOLD_WORKER_NUM:-${MLP_WORKER_NUM:-${BYTED_NUM_NODES:-${NNODES:-${WORLD_SIZE:-${SLURM_NNODES:-<none>}}}}}} nproc=${NPROC_PER_NODE:-<none>} total=${NUM_PROCESS:-<none>}"
 log_msg "  DATA_SYMLINK              = ${DATA_LINK_DESC}"
-log_msg "  NASTK_STAGING             = mode=${ACTIONSKETCH_STAGE_CKPT} nas=${ACTIONSKETCH_NAS_PREFIXES} local=${ACTIONSKETCH_LOCAL_CKPT_DIR} bin=${RESOLVED_NASTK:-<fallback>}"
+log_msg "  NASTK_STAGING             = mode=${ACTIONSKETCH_STAGE_CKPT} nas=${ACTIONSKETCH_NAS_PREFIXES} local=${ACTIONSKETCH_LOCAL_CKPT_DIR} bin=${RESOLVED_NASTK:-<missing>} require_nastk=${ACTIONSKETCH_REQUIRE_NASTK}"
 log_msg "  RUN_TAG                   = ${RUN_TAG:-<auto>}"
 log_msg "  PIPELINE_ORDER            = ${PIPELINE_ORDER} (run_baselines=${SHOULD_CHAIN_BASELINES}, run_actionsketch=${RUN_ACTIONSKETCH})"
-log_msg "  BASELINES_MODE            = train_only=${EFF_BASELINE_TRAIN_ONLY} (req=${BASELINE_TRAIN_ONLY}), eval_deferred=${BASELINE_EVAL_DEFERRED}, cand=${BASELINE_CANDIDATE:-<none>}, offline_calib=${BASELINE_OFFLINE_CALIB}"
+log_msg "  BASELINES_MODE            = train_only=${EFF_BASELINE_TRAIN_ONLY} (req=${BASELINE_TRAIN_ONLY}), eval_deferred=${BASELINE_EVAL_DEFERRED}, cands=${BASELINE_CANDIDATES}${BASELINE_CANDIDATE:+ (single=${BASELINE_CANDIDATE})}, offline_calib=${BASELINE_OFFLINE_CALIB}"
 log_msg "  WANDB                     = mode=${WANDB_MODE:-offline} dir=${WANDB_DIR:-${WORK_ROOT}/wandb}"
 log_msg "  STRICT_GIT_SHA            = ${STRICT_GIT_SHA}"
 log_msg "  UPLOAD_PLANNER_WEIGHTS    = ${UPLOAD_PLANNER_WEIGHTS}"
@@ -589,6 +612,25 @@ if [ -n "${LD_LIBRARY_PATH:-}" ]; then
 fi
 if ! command -v g++ >/dev/null 2>&1 && ! command -v c++ >/dev/null 2>&1; then
     log_msg "[INFO] Neither g++ nor c++ found in PATH (not required for default compile_blocks=false / AF deterministic=1)."
+fi
+if [ "${ACTIONSKETCH_REQUIRE_NASTK}" = "1" ] && [ -z "${RESOLVED_NASTK}" ]; then
+    _need_nas_preflight="0"
+    IFS=',' read -r -a _nas_pref_arr <<< "${ACTIONSKETCH_NAS_PREFIXES}"
+    for _np in "${_nas_pref_arr[@]}"; do
+        _np="${_np#"${_np%%[![:space:]]*}"}"
+        _np="${_np%"${_np##*[![:space:]]}"}"
+        _np_clean="${_np%/}"
+        [ -n "${_np_clean}" ] || continue
+        for _chk_p in "${_REPO_REAL}" "${_WORK_REAL}" "${DATA_LINK_DESC}"; do
+            case "${_chk_p}" in
+                "${_np_clean}"|"${_np_clean}"/*) _need_nas_preflight="1" ;;
+            esac
+        done
+    done
+    if [ "${_need_nas_preflight}" = "1" ]; then
+        log_msg "[ERROR] ACTIONSKETCH_REQUIRE_NASTK=1 on NAS path (${ACTIONSKETCH_NAS_PREFIXES}) but nastk binary was not found. Set NASTK_BIN=/path/to/nastk or ACTIONSKETCH_REQUIRE_NASTK=0."
+        exit 1
+    fi
 fi
 
 if [ "${NUM_GPUS}" -lt 1 ]; then
@@ -741,7 +783,7 @@ if [ "$#" -gt 0 ]; then
 fi
 
 run_actionsketch_phase() {
-    export WANDB_MODE="${WANDB_MODE:-online}"
+    export WANDB_MODE="${WANDB_MODE:-offline}"
     export WANDB_DIR="${_USER_WANDB_DIR:-${EFF_CHAIN_WORK_ROOT}/wandb}"
     log_msg "[LAUNCH ACTIONSKETCH] ${CMD[*]}"
     "${CMD[@]}" 2>&1 | tee -a "${MASTER_LOG}"
@@ -782,10 +824,47 @@ run_baselines_phase() {
         _DO_BASE_TRAIN_ONLY="1"
     fi
     if [ "${BASELINE_EVAL_DEFERRED}" = "1" ]; then
+        BASE_PACKS_DST="${EFF_CHAIN_WORK_ROOT}/baselines_work/${BASE_TAG}/packs"
+        if [ -n "${BASELINE_PACKS_DIR}" ] && [ -d "${BASELINE_PACKS_DIR}" ] && [ ! -e "${BASE_PACKS_DST}" ]; then
+            mkdir -p "$(dirname "${BASE_PACKS_DST}")"
+            _FOUND_DEFERRED_PK="$(readlink -f "${BASELINE_PACKS_DIR}" 2>/dev/null || printf '%s' "${BASELINE_PACKS_DIR}")"
+            ln -s "${_FOUND_DEFERRED_PK}" "${BASE_PACKS_DST}" 2>/dev/null || true
+        fi
         BASE_CMD+=(--eval-deferred)
+        if [ -n "${BASELINE_CANDIDATE:-}" ]; then
+            BASE_CMD+=(--candidate "${BASELINE_CANDIDATE}")
+            log_msg "[LAUNCH BASELINES] Deferred eval with --candidate ${BASELINE_CANDIDATE}."
+        else
+            BASE_CMD+=(--candidates "${BASELINE_CANDIDATES}")
+            log_msg "[LAUNCH BASELINES] Deferred eval with --candidates ${BASELINE_CANDIDATES}."
+        fi
     elif [ "${_DO_BASE_TRAIN_ONLY}" = "1" ]; then
         BASE_PACKS_DST="${EFF_CHAIN_WORK_ROOT}/baselines_work/${BASE_TAG}/packs"
-        if [ ! -d "${BASE_PACKS_DST}" ] || [ -z "$(find "${BASE_PACKS_DST}/" -maxdepth 2 -name "manifest.json" -print -quit 2>/dev/null)" ]; then
+        _PACKS_DONE_MARK="${BASE_PACKS_DST}/.packs_assembled_${BASELINE_RC_MODE}_${BASELINE_RC_ACTION_MODE}.done"
+        _PACKS_FAIL_MARK="${BASE_PACKS_DST}/.packs_assembled_${BASELINE_RC_MODE}_${BASELINE_RC_ACTION_MODE}.failed"
+        _EXPECTED_RC_DIM="${BASELINE_RC_ACTION_MODE%d}"
+        _packs_all_ready() {
+            local _d="$1"
+            [ -d "${_d}" ] || return 1
+            [ -f "${_d}/${BASELINE_RC_MODE}/manifest.json" ] && [ -f "${_d}/${BASELINE_RC_MODE}/csdw_weights_gamma0p37.npz" ] || return 1
+            local _rc_dim
+            _rc_dim="$("${PYTHON_BIN}" -c "import json, pathlib, sys; print(json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')).get('action_dim', ''))" "${_d}/${BASELINE_RC_MODE}/manifest.json" 2>/dev/null || true)"
+            [ "${_rc_dim}" = "${_EXPECTED_RC_DIM}" ] || return 1
+            for _mt in CoffeePreparation_D1 PickPlace_D0 Kitchen_D1 NutAssembly_D0 ThreePieceAssembly_D2 MugCleanup_D1 HammerCleanup_D1 StackThree_D1 Threading_D2 Coffee_D2 Square_D2 Stack_D1; do
+                [ -f "${_d}/${_mt}/manifest.json" ] && [ -f "${_d}/${_mt}/csdw_weights_gamma0p37.npz" ] || return 1
+            done
+            return 0
+        }
+        _IS_PRIMARY_NODE="0"
+        if [ "${CLUSTER_ROLE}" = "primary" ]; then
+            _IS_PRIMARY_NODE="1"
+        elif [ "${CLUSTER_ROLE}" = "auto" ]; then
+            _det_rank="${ARNOLD_ID:-${MLP_ROLE_INDEX:-${BYTED_NODE_RANK:-${PET_NODE_RANK:-${NODE_RANK:-${RANK:-${SLURM_NODEID:-${SLURM_PROCID:-${GROUP_RANK:-${OMPI_COMM_WORLD_RANK:-}}}}}}}}}}"
+            if [ -z "${_det_rank}" ] || [ "${_det_rank}" = "0" ]; then
+                _IS_PRIMARY_NODE="1"
+            fi
+        fi
+        if ! _packs_all_ready "${BASE_PACKS_DST}"; then
             _FOUND_PACKS=""
             for _cand_pk in \
                 "${BASELINE_PACKS_DIR}" \
@@ -793,7 +872,7 @@ run_baselines_phase() {
                 "${REPO_DIR}/DATA/ActionSketch/benchmarks/robocasa_mimicgen/packs" \
                 "${REPO_DIR}/DATA/ActionSketch/benchmarks/packs" \
                 "${EFF_CHAIN_WORK_ROOT}/baselines_data/packs"; do
-                if [ -n "${_cand_pk}" ] && [ -d "${_cand_pk}" ] && [ -n "$(find "${_cand_pk}/" -maxdepth 2 -name "manifest.json" -print -quit 2>/dev/null)" ]; then
+                if [ -n "${_cand_pk}" ] && _packs_all_ready "${_cand_pk}"; then
                     _FOUND_PACKS="$(readlink -f "${_cand_pk}" 2>/dev/null || printf '%s' "${_cand_pk}")"
                     break
                 fi
@@ -817,16 +896,79 @@ run_baselines_phase() {
                     log_msg "[PREFLIGHT] Linked pre-materialized baseline packs: ${BASE_PACKS_DST} -> ${_FOUND_PACKS}"
                 fi
             else
-                log_msg "[ERROR] Zero-EGL baselines --train-only requires pre-materialized packs at ${BASE_PACKS_DST} (or BASELINE_PACKS_DIR / ${EFF_CHAIN_WORK_ROOT}/baselines_work/packs / DATA/ActionSketch/benchmarks/packs). Render the 13 packs on an EGL GPU first."
-                exit 1
+                _FOUND_ARCH=""
+                for _cand_ar in \
+                    "${BASELINE_PACKS_ARCHIVE_DIR}" \
+                    "${EFF_CHAIN_WORK_ROOT}/baselines_data/packs_v63" \
+                    "${REPO_DIR}/DATA/baseline_packs" \
+                    "${REPO_DIR}/DATA/packs_v63" \
+                    "${REPO_DIR}/DATA/ActionSketch/benchmarks/robocasa_mimicgen/packs_v63" \
+                    "${REPO_DIR}/DATA/ActionSketch/benchmarks/packs_v63"; do
+                    if [ -n "${_cand_ar}" ]; then
+                        if [ -d "${_cand_ar}/mg12" ] && [ -d "${_cand_ar}/rc24_shards" ]; then
+                            _FOUND_ARCH="$(readlink -f "${_cand_ar}" 2>/dev/null || printf '%s' "${_cand_ar}")"
+                            break
+                        elif [ -d "${_cand_ar}/v63_hw_egl_256/mg12" ] && [ -d "${_cand_ar}/v63_hw_egl_256/rc24_shards" ]; then
+                            _FOUND_ARCH="$(readlink -f "${_cand_ar}/v63_hw_egl_256" 2>/dev/null || printf '%s' "${_cand_ar}/v63_hw_egl_256")"
+                            break
+                        fi
+                    fi
+                done
+                if [ -n "${_FOUND_ARCH}" ] && [ -f "${REPO_DIR}/baselines/scripts/assemble_packs.py" ]; then
+                    if [ "${_IS_PRIMARY_NODE}" = "1" ]; then
+                        mkdir -p "${BASE_PACKS_DST}"
+                        rm -f "${_PACKS_FAIL_MARK}" "${_PACKS_DONE_MARK}" 2>/dev/null || true
+                        log_msg "[PREFLIGHT] Primary node assembling zero-EGL pre-rendered baseline packs from ${_FOUND_ARCH} -> ${BASE_PACKS_DST} (rc_action_mode=${BASELINE_RC_ACTION_MODE})..."
+                        if ! (cd "${REPO_DIR}/baselines" && "${REPO_DIR}/baselines/.venv_train/bin/python" -Bu -m scripts.assemble_packs \
+                            --archive-root "${_FOUND_ARCH}" \
+                            --out-root "${BASE_PACKS_DST}" \
+                            --rc-mode "${BASELINE_RC_MODE}" \
+                            --rc-action-mode "${BASELINE_RC_ACTION_MODE}") 2>&1 | tee -a "${MASTER_LOG}"; then
+                            touch "${_PACKS_FAIL_MARK}" 2>/dev/null || true
+                            log_msg "[ERROR] Primary baseline pack assembly failed."
+                            exit 1
+                        fi
+                        if ! _packs_all_ready "${BASE_PACKS_DST}"; then
+                            touch "${_PACKS_FAIL_MARK}" 2>/dev/null || true
+                            log_msg "[ERROR] Assembled packs incomplete under ${BASE_PACKS_DST} (expected all 12 MG12 + ${BASELINE_RC_MODE} action_dim=${_EXPECTED_RC_DIM})."
+                            exit 1
+                        fi
+                        touch "${_PACKS_DONE_MARK}.tmp" && mv -f "${_PACKS_DONE_MARK}.tmp" "${_PACKS_DONE_MARK}"
+                    else
+                        log_msg "[PREFLIGHT] Helper node waiting for primary node to finish assembling zero-EGL baseline packs into ${BASE_PACKS_DST}..."
+                        _wait_pk=0
+                        while [ ! -f "${_PACKS_DONE_MARK}" ] && ! _packs_all_ready "${BASE_PACKS_DST}"; do
+                            if [ -f "${_PACKS_FAIL_MARK}" ]; then
+                                log_msg "[ERROR] Primary node failed baseline pack assembly (${_PACKS_FAIL_MARK}); aborting helper."
+                                exit 1
+                            fi
+                            sleep 5
+                            _wait_pk=$((_wait_pk + 5))
+                            if [ "${_wait_pk}" -ge 7200 ]; then
+                                log_msg "[ERROR] Timed out waiting for primary node to assemble baseline packs at ${BASE_PACKS_DST}"
+                                exit 1
+                            fi
+                        done
+                    fi
+                else
+                    log_msg "[ERROR] Zero-EGL baselines --train-only requires pre-materialized packs at ${BASE_PACKS_DST} (or BASELINE_PACKS_DIR / BASELINE_PACKS_ARCHIVE_DIR / DATA/baseline_packs). Render or unpack the 13 packs first."
+                    exit 1
+                fi
             fi
         fi
         BASE_CMD+=(--train-only)
         if [ -n "${BASELINE_CANDIDATE:-}" ]; then
             BASE_CMD+=(--candidate "${BASELINE_CANDIDATE}")
-            log_msg "[LAUNCH BASELINES] Zero-EGL --train-only with --candidate ${BASELINE_CANDIDATE} (trains Slow + Pilot-6 + Full MG12/RC24 Fast & A2C2)."
+            log_msg "[LAUNCH BASELINES] Zero-EGL --train-only with --candidate ${BASELINE_CANDIDATE} (1-seed Slow + ALL-12/RC24 Fast & A2C2)."
         else
-            log_msg "[LAUNCH BASELINES] Zero-EGL --train-only (Slow + Pilot-6; set BASELINE_CANDIDATE=V5 to also train Full MG12/RC24 Fast & A2C2)."
+            BASE_CMD+=(--candidates "${BASELINE_CANDIDATES}")
+            log_msg "[LAUNCH BASELINES] Zero-EGL --train-only with --candidates ${BASELINE_CANDIDATES} (1-seed Slow + ALL-12/RC24 full portfolio Fast & A2C2)."
+        fi
+    else
+        if [ -n "${BASELINE_CANDIDATE:-}" ]; then
+            BASE_CMD+=(--candidate "${BASELINE_CANDIDATE}")
+        else
+            BASE_CMD+=(--candidates "${BASELINE_CANDIDATES}")
         fi
     fi
     if [ "${BASELINE_OFFLINE_CALIB}" = "1" ]; then
@@ -845,7 +987,7 @@ run_baselines_phase() {
         BASE_CMD+=(--local-only)
     fi
     log_msg "[LAUNCH BASELINES] ${BASE_CMD[*]}"
-    WANDB_MODE="${WANDB_MODE:-online}" \
+    WANDB_MODE="${WANDB_MODE:-offline}" \
     WANDB_DIR="${_USER_WANDB_DIR:-${EFF_CHAIN_WORK_ROOT}/baselines_work/wandb}" \
     AS_BASELINE_REQUIRE_NASTK="${AS_BASELINE_REQUIRE_NASTK:-${ACTIONSKETCH_REQUIRE_NASTK:-1}}" \
     AS_BASELINE_NAS_PREFIXES="${AS_BASELINE_NAS_PREFIXES:-${ACTIONSKETCH_NAS_PREFIXES:-/mnt/bn/}}" \
@@ -853,6 +995,13 @@ run_baselines_phase() {
     AS_BASELINE_LOCAL_CKPT_MAX_GB="${AS_BASELINE_LOCAL_CKPT_MAX_GB:-${ACTIONSKETCH_LOCAL_CKPT_MAX_GB:-250}}" \
     AS_BASELINE_PRUNE_ARCHIVED_SLOW="${BASE_PRUNE_ENV}" \
     "${BASE_CMD[@]}" 2>&1 | tee -a "${MASTER_LOG}"
+    "${REPO_DIR}/baselines/.venv_train/bin/python" -c "
+import sys
+sys.path.insert(0, sys.argv[1])
+from ref_baselines.ckpt_io import prune_unpinned_cache
+n, b = prune_unpinned_cache()
+print(f'[CLEANUP] Pruned {n} unpinned local baseline staging entries ({b / (1024**3):.2f} GiB)')
+" "${REPO_DIR}/baselines" 2>&1 | tee -a "${MASTER_LOG}" || true
 }
 
 if [ "${PIPELINE_ORDER}" = "baselines_first" ]; then

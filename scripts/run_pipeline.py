@@ -62,7 +62,11 @@ TRAIN_ONLY_STAGE3_NAMES: Tuple[str, ...] = (
     "af_v2_diag5050",
 )
 TRAIN_ONLY_GRIPPER_P0P5_CFG: Dict[str, Any] = {
-    "tag": "deferred_default_p0_a0p15_p5_a1p0_ns1p0",
+    "tag": "deferred_online_range_p0_0to1_p5_0p5to1p2_ns1p0",
+    "alpha_aug_mode": "online_range",
+    "res_alpha_p0_range": [0.0, 1.0],
+    "res_alpha_p5_range": [0.5, 1.2],
+    "supports_p0_off": True,
     "refine_p0": 1,
     "refine_p5": 1,
     "res_alpha_p0": 0.15,
@@ -73,15 +77,83 @@ TRAIN_ONLY_GRIPPER_P0P5_CFG: Dict[str, Any] = {
 }
 
 
+def _as_phase_flag(v: Any) -> Optional[int]:
+    if isinstance(v, bool):
+        return 1 if v else 0
+    if isinstance(v, int) and v in (0, 1):
+        return int(v)
+    return None
+
+
 def _p0p5_cfg_matches_ode(a: Optional[Dict[str, Any]], b: Optional[Dict[str, Any]]) -> bool:
     if not isinstance(a, dict) or not isinstance(b, dict):
         return False
     try:
-        for ik in ("refine_p0", "refine_p5"):
-            ra, rb = a.get(ik), b.get(ik)
-            if isinstance(ra, bool) or isinstance(rb, bool) or ra is None or rb is None:
+        if b.get("alpha_aug_mode") == "online_range" and a.get("alpha_aug_mode") != "online_range":
+            return False
+        if a.get("alpha_aug_mode") == "online_range":
+            ra5, rb5 = _as_phase_flag(a.get("refine_p5")), _as_phase_flag(b.get("refine_p5"))
+            if ra5 != 1 or rb5 != 1:
                 return False
-            if int(ra) != int(rb):
+            for k in ("noise_scale_f", "noise_scale_a_p5"):
+                raw_a, raw_b = a.get(k), b.get(k)
+                if isinstance(raw_a, bool) or isinstance(raw_b, bool) or raw_a is None or raw_b is None:
+                    return False
+                va, vb = float(raw_a), float(raw_b)
+                if (not math.isfinite(va)) or (not math.isfinite(vb)) or abs(va - vb) > 1e-9:
+                    return False
+            p5_rng = a.get("res_alpha_p5_range", [0.5, 1.2])
+            raw_b_a5 = b.get("res_alpha_p5")
+            if isinstance(raw_b_a5, bool) or raw_b_a5 is None or (not isinstance(p5_rng, list)) or len(p5_rng) != 2:
+                return False
+            vb_a5 = float(raw_b_a5)
+            if (not math.isfinite(vb_a5)) or vb_a5 < float(p5_rng[0]) - 1e-9 or vb_a5 > float(p5_rng[1]) + 1e-9:
+                return False
+            if b.get("alpha_aug_mode") == "online_range":
+                bp0 = b.get("res_alpha_p0_range", [0.0, 1.0])
+                bp5 = b.get("res_alpha_p5_range", [0.5, 1.2])
+                ap0 = a.get("res_alpha_p0_range", [0.0, 1.0])
+                if (
+                    (not isinstance(ap0, list))
+                    or (not isinstance(bp0, list))
+                    or (not isinstance(bp5, list))
+                    or len(ap0) != 2
+                    or len(bp0) != 2
+                    or len(bp5) != 2
+                    or float(ap0[0]) > float(bp0[0]) + 1e-9
+                    or float(ap0[1]) < float(bp0[1]) - 1e-9
+                    or float(p5_rng[0]) > float(bp5[0]) + 1e-9
+                    or float(p5_rng[1]) < float(bp5[1]) - 1e-9
+                ):
+                    return False
+                if bool(b.get("supports_p0_off", False)) and a.get("supports_p0_off") is not True:
+                    return False
+            rb0 = _as_phase_flag(b.get("refine_p0"))
+            if rb0 is None:
+                return False
+            if rb0 == 1:
+                ra0 = _as_phase_flag(a.get("refine_p0"))
+                if ra0 != 1:
+                    return False
+                raw_a_ns0, raw_b_ns0 = a.get("noise_scale_a_p0"), b.get("noise_scale_a_p0")
+                if isinstance(raw_a_ns0, bool) or isinstance(raw_b_ns0, bool) or raw_a_ns0 is None or raw_b_ns0 is None:
+                    return False
+                if abs(float(raw_a_ns0) - float(raw_b_ns0)) > 1e-9:
+                    return False
+                p0_rng = a.get("res_alpha_p0_range", [0.0, 1.0])
+                raw_b_a0 = b.get("res_alpha_p0")
+                if isinstance(raw_b_a0, bool) or raw_b_a0 is None or (not isinstance(p0_rng, list)) or len(p0_rng) != 2:
+                    return False
+                vb_a0 = float(raw_b_a0)
+                if (not math.isfinite(vb_a0)) or vb_a0 < float(p0_rng[0]) - 1e-9 or vb_a0 > float(p0_rng[1]) + 1e-9:
+                    return False
+            elif rb0 == 0:
+                if a.get("supports_p0_off") is not True:
+                    return False
+            return True
+        for ik in ("refine_p0", "refine_p5"):
+            ra, rb = _as_phase_flag(a.get(ik)), _as_phase_flag(b.get(ik))
+            if ra is None or rb is None or ra != rb:
                 return False
         for k in ("res_alpha_p0", "res_alpha_p5", "noise_scale_f", "noise_scale_a_p0", "noise_scale_a_p5"):
             raw_a, raw_b = a.get(k), b.get(k)
@@ -2157,11 +2229,12 @@ def _af_args_match_spec(
         ("ffn_action", 1536),
         ("pad_static", 10),
         ("pad_wrist", 4),
+        ("causal_offdiag_st", 0),
     )
     for k, default_v in int_checks:
-        if k in d_args:
+        if k in d_args or int(spec.get(k, default_v)) != int(default_v):
             try:
-                if int(d_args[k]) != int(spec.get(k, default_v)):
+                if int(d_args.get(k, default_v)) != int(spec.get(k, default_v)):
                     return False
             except Exception:
                 return False
@@ -2515,6 +2588,7 @@ def _af_candidate_spec(
     p_diag: float = 0.30,
     snr_diag_prob: float = 0.0,
     uniform_diag_prob: float = 0.70,
+    causal_offdiag_st: int = 0,
     eef_cur_drop_prob: float = 0.0,
     photometric_prob: float = 0.0,
     pad_static: int = 10,
@@ -2537,6 +2611,7 @@ def _af_candidate_spec(
         "p_diag": float(p_diag),
         "snr_diag_prob": float(snr_diag_prob),
         "uniform_diag_prob": float(uniform_diag_prob),
+        "causal_offdiag_st": int(causal_offdiag_st),
         "eef_cur_drop_prob": float(eef_cur_drop_prob),
         "photometric_prob": float(photometric_prob),
         "pad_static": int(pad_static),
@@ -2582,6 +2657,7 @@ def _af_spec_fingerprint(spec: Dict[str, Any], *, deterministic_train: Optional[
     }
     for k in keys:
         payload[k] = spec[k]
+    payload["causal_offdiag_st"] = int(spec.get("causal_offdiag_st", 0))
     if deterministic_train is not None:
         payload["deterministic_train"] = bool(deterministic_train)
     return _canon_hash(payload)
@@ -2621,12 +2697,13 @@ def build_stage3_core_portfolio() -> List[Dict[str, Any]]:
         ),
         _af_candidate_spec(
             name="af_v2_diag5050",
-            design_label="af_v2_clean_3ep_50_50_diag",
+            design_label="af_v2_clean_3ep_50_50_sync_diag",
             epochs=3,
             total_steps=0,
             min_lr=2e-5,
-            p_diag=0.0,
+            p_diag=0.50,
             uniform_diag_prob=0.50,
+            causal_offdiag_st=0,
             eef_cur_drop_prob=0.0,
         ),
     ]
@@ -2889,7 +2966,7 @@ class ActionSketchH100Pipeline:
             cluster_role = "helper"
 
         alloc_job_id = ""
-        for jenv in ("ARNOLD_TRIAL_ID", "ARNOLD_JOB_ID", "MLP_TASK_ID", "SLURM_JOB_ID", "VOLCANO_JOB_NAME"):
+        for jenv in ("ARNOLD_TRIAL_ID", "ARNOLD_JOB_ID", "BYTED_JOB_ID", "MLP_TASK_ID", "SLURM_JOB_ID", "VOLCANO_JOB_NAME"):
             jv = os.environ.get(jenv, "").strip()
             if jv:
                 alloc_job_id = f"{jenv}:{jv}"
@@ -4335,9 +4412,16 @@ class ActionSketchH100Pipeline:
                 raise RuntimeError(f"CLUSTER_HELPER_ABORTED: Timed out waiting {bind_timeout_s:.0f}s for active fresh Primary session_id.")
             time.sleep(min(0.2, max(0.02, float(self._cluster_poll_s))))
 
+        active_jobs_lock = threading.Lock()
+        active_local_jobs = [0]
+
         def _slot_loop(slot_idx: int) -> None:
             while not stop_ev.is_set():
-                claimed = self._claim_next_pending_job(slot_idx, expected_session_id=active_session[0])
+                with active_jobs_lock:
+                    cur_sid = active_session[0]
+                    claimed = self._claim_next_pending_job(slot_idx, expected_session_id=cur_sid)
+                    if claimed is not None:
+                        active_local_jobs[0] += 1
                 if claimed is None:
                     stop_ev.wait(timeout=max(0.02, float(self._cluster_poll_s)))
                     continue
@@ -4345,33 +4429,37 @@ class ActionSketchH100Pipeline:
                 job_id = str(job["job_id"])
                 attempt_id = int(job.get("attempt_id", 1))
                 try:
-                    res = self._execute_slot_job(
-                        job,
-                        slot_idx,
-                        hb_path=hb_p,
-                        claimed_path=claimed_p,
-                        cancel_event=stop_ev,
-                    )
-                    done_payload = {k: v for k, v in res.items() if k != "exc"}
-                except BaseException as exc:
-                    done_payload = {
-                        "job_id": job_id,
-                        "session_id": str(job.get("session_id", "")),
-                        "attempt_id": attempt_id,
-                        "ok": False,
-                        "error": self._redact_secrets(f"{type(exc).__name__}: {exc}"),
-                        "worker_node_id": self.worker_node_id,
-                        "host": self.host_tag,
-                        "slot_idx": slot_idx,
-                        "log_path": "",
-                        "finished_utc": _utc_now(),
-                        "wall_s": 0.0,
-                    }
+                    try:
+                        res = self._execute_slot_job(
+                            job,
+                            slot_idx,
+                            hb_path=hb_p,
+                            claimed_path=claimed_p,
+                            cancel_event=stop_ev,
+                        )
+                        done_payload = {k: v for k, v in res.items() if k != "exc"}
+                    except BaseException as exc:
+                        done_payload = {
+                            "job_id": job_id,
+                            "session_id": str(job.get("session_id", "")),
+                            "attempt_id": attempt_id,
+                            "ok": False,
+                            "error": self._redact_secrets(f"{type(exc).__name__}: {exc}"),
+                            "worker_node_id": self.worker_node_id,
+                            "host": self.host_tag,
+                            "slot_idx": slot_idx,
+                            "log_path": "",
+                            "finished_utc": _utc_now(),
+                            "wall_s": 0.0,
+                        }
+                    finally:
+                        if reserved_s1:
+                            with self._local_s1_lock:
+                                self._local_s1_active = max(0, self._local_s1_active - 1)
+                    self._publish_done_and_release_claim(job_id, claimed_p, hb_p, done_payload)
                 finally:
-                    if reserved_s1:
-                        with self._local_s1_lock:
-                            self._local_s1_active = max(0, self._local_s1_active - 1)
-                self._publish_done_and_release_claim(job_id, claimed_p, hb_p, done_payload)
+                    with active_jobs_lock:
+                        active_local_jobs[0] = max(0, active_local_jobs[0] - 1)
 
         _write_worker_hb("running")
         threads = [
@@ -4416,15 +4504,30 @@ class ActionSketchH100Pipeline:
                     try:
                         phb = json.loads(phb_p.read_text(encoding="utf-8"))
                         if phb.get("session_id") and str(phb["session_id"]) != active_session[0]:
+                            new_sid = str(phb["session_id"]).strip()
                             claim_chk_p = self.cluster_dir / "primary.claim"
                             claim_still_same = False
+                            rebound_old_sid: Optional[str] = None
                             if claim_chk_p.is_file():
                                 try:
                                     c_chk = json.loads(claim_chk_p.read_text(encoding="utf-8"))
-                                    claim_still_same = (str(c_chk.get("session_id", "")) == active_session[0])
+                                    c_chk_sid = str(c_chk.get("session_id", "")).strip()
+                                    c_chk_job = str(c_chk.get("job_id", "") or "")
+                                    with active_jobs_lock:
+                                        claim_still_same = (c_chk_sid == active_session[0])
+                                        if new_sid and c_chk_sid == new_sid and c_chk_job == my_alloc_job and active_local_jobs[0] == 0:
+                                            rebound_old_sid = active_session[0]
+                                            active_session[0] = new_sid
                                 except Exception:
                                     pass
-                            if not claim_still_same:
+                            if rebound_old_sid is not None:
+                                _write_worker_hb("running")
+                                last_hb_write = now_m
+                                print(
+                                    f"[CLUSTER HELPER] Re-bound to new Primary session_id={new_sid} (was {rebound_old_sid}, 0 active local jobs).",
+                                    flush=True,
+                                )
+                            elif not claim_still_same:
                                 primary_err = f"Primary session changed ({active_session[0]} -> {phb['session_id']})"
                                 break
                         else:
@@ -6387,10 +6490,6 @@ class ActionSketchH100Pipeline:
 
                 for _idx, name, lr, min_lr, tseed, run_dir, ep2_dir, eval_dir in ready_for_eval:
                     avg_len, tot_c, _ = self._finalize_planner_eval(ep2_dir, eval_dir, name, report=True)
-                    if tot_c < min_comp or tot_c > max_comp:
-                        raise RuntimeError(
-                            f"Stage 1 normative planner {name} scored {avg_len:.4f} (outside [{min_comp / 1000.0:.3f}, {max_comp / 1000.0:.3f}])."
-                        )
                     in_gate = (min_comp <= tot_c <= max_comp)
                     rec = {
                         "name": name,
@@ -6406,6 +6505,22 @@ class ActionSketchH100Pipeline:
                     self.state["stage1"].setdefault("attempts", []).append(rec)
                     self._save_and_report(f"Stage 1 normative planner {name}: total={tot_c}/5000 avg_len={avg_len:.4f}")
                     self._prune_planner_dcp(run_dir, prune_exports=False)
+                    if not in_gate:
+                        if best_retained_failed is None or tot_c > best_retained_failed[0]:
+                            best_retained_failed = (tot_c, avg_len, tot_c, ep2_dir, eval_dir, name, run_dir)
+                        has_fb_src_now = bool(
+                            (str(getattr(self.args, "fallback_hf_repo", "") or "").strip() and str(getattr(self.args, "fallback_hf_path", "") or "").strip() and self.hf_token)
+                            or (str(getattr(self.args, "fallback_ms_path", FALLBACK_PLANNER_MS_ROOT) or "").strip() and self.ms.token and self.ms.repo_id)
+                        )
+                        if (not has_fb_src_now) and (not bool(getattr(self.args, "allow_fallback_outside_gate", False))):
+                            raise RuntimeError(
+                                f"Stage 1 normative planner {name} scored {avg_len:.4f} (outside [{min_comp / 1000.0:.3f}, {max_comp / 1000.0:.3f}])."
+                            )
+                        print(
+                            f"[Stage 1 WARN] Normative planner {name} scored {avg_len:.4f} outside [{min_comp / 1000.0:.3f}, {max_comp / 1000.0:.3f}]; deferring to Stage 1 fallback policy.",
+                            flush=True,
+                        )
+                        continue
                     locked_ckpt = ep2_dir
                     locked_eval_dir = eval_dir
                     locked_avg_len = avg_len
@@ -7188,6 +7303,7 @@ class ActionSketchH100Pipeline:
             "--use-future-intent-kv", "1",
             "--snr-diag-prob", f"{float(spec['snr_diag_prob']):g}",
             "--uniform-diag-prob", f"{float(spec['uniform_diag_prob']):g}",
+            "--causal-offdiag-st", str(int(spec.get("causal_offdiag_st", 0))),
             "--snr-ref", "-1.0",
             "--sigma-f", "-1.0",
             "--action-loss-scale-mode", "two_sa_lambda_ref",
@@ -8194,8 +8310,36 @@ class ActionSketchH100Pipeline:
             s4a_map[base_rec["tag"]] = base_rec
             self.state["stage4"]["step4a"].append(base_rec)
 
+        p5_nsa_vals: Tuple[float, ...] = ALLOWED_NSA_VALUES
+        p0_nsa_vals: Tuple[float, ...] = ALLOWED_NSA_VALUES
+        if bool(getattr(self.args, "eval_deferred", False)) and int(self.slot_size) < 8:
+            g_ref_cfg: Optional[Dict[str, Any]] = None
+            pre_g_map_s4 = self.state.get("stage5_train_only_grippers") or {}
+            pre_g_s4 = pre_g_map_s4.get(str(self.state["stage3"].get("locked_name", "")))
+            if isinstance(pre_g_s4, dict) and pre_g_s4.get("af_ckpt_sha256") == cur_af_sha and isinstance(pre_g_s4.get("p0p5_cfg"), dict):
+                g_ref_cfg = pre_g_s4["p0p5_cfg"]
+            else:
+                s5_sum_p = self.runs_dir / "stage5_gripper_v2" / "gripper_v2_diag_summary.json"
+                if s5_sum_p.is_file():
+                    try:
+                        s5_doc = json.loads(s5_sum_p.read_text(encoding="utf-8"))
+                        if isinstance(s5_doc, dict) and isinstance(s5_doc.get("af_ode_contract"), dict) and self.state.get("stage5", {}).get("upstream_af_ckpt_sha256") == cur_af_sha:
+                            g_ref_cfg = s5_doc["af_ode_contract"]
+                    except Exception:
+                        pass
+            if g_ref_cfg is not None:
+                g_ns5 = float(g_ref_cfg.get("noise_scale_a_p5", 1.0))
+                g_ns0 = float(g_ref_cfg.get("noise_scale_a_p0", 1.0))
+                p5_nsa_vals = tuple(v for v in ALLOWED_NSA_VALUES if abs(float(v) - g_ns5) <= 1e-9) or (1.0,)
+                p0_nsa_vals = tuple(v for v in ALLOWED_NSA_VALUES if abs(float(v) - g_ns0) <= 1e-9) or (1.0,)
+                print(
+                    f"[Stage 4] Deferred eval on {self.slot_size} GPU(s): restricting Stage 4a/4b noise_scale_a search "
+                    f"to pre-trained Gripper v2 contract (nsA_p5={p5_nsa_vals}, nsA_p0={p0_nsa_vals}) to preserve Stage 5 reuse.",
+                    flush=True,
+                )
+
         p5_grid: List[Tuple[str, float, float]] = []
-        for nsp5 in ALLOWED_NSA_VALUES:
+        for nsp5 in p5_nsa_vals:
             for ap5 in STAGE4_P5_ALPHAS:
                 tag = f"p5_a{str(ap5).replace('.', 'p')}_ns{str(nsp5).replace('.', 'p')}"
                 p5_grid.append((tag, ap5, nsp5))
@@ -8299,7 +8443,7 @@ class ActionSketchH100Pipeline:
         self.state["stage4"]["step4b"] = list(s4b_map.values())
 
         p0_grid: List[Tuple[str, float, float]] = []
-        for nsp0 in ALLOWED_NSA_VALUES:
+        for nsp0 in p0_nsa_vals:
             for ap0 in STAGE4_P0_ALPHAS:
                 tag = f"p0_a{str(ap0).replace('.', 'p')}_ns{str(nsp0).replace('.', 'p')}"
                 p0_grid.append((tag, ap0, nsp0))
@@ -8555,8 +8699,18 @@ class ActionSketchH100Pipeline:
                     and g_sum_c.is_file()
                     and all(p.is_file() for p in exp_ckpts_c)
                 ):
+                    try:
+                        _gsum_doc = json.loads(g_sum_c.read_text(encoding="utf-8"))
+                        _gsum_ok = (
+                            isinstance(_gsum_doc, dict)
+                            and _gsum_doc.get("use_proprio_width") is False
+                            and str(_gsum_doc.get("alpha_aug_mode", "")) == "online_range"
+                            and _p0p5_cfg_matches_ode(_gsum_doc.get("af_ode_contract"), p_cfg)
+                        )
+                    except Exception:
+                        _gsum_ok = False
                     prev_by_name = {str(it.get("name")): str(it.get("sha256", "")) for it in (prev_g_c.get("checkpoints") or []) if isinstance(it, dict)}
-                    prev_g_ok = all(
+                    prev_g_ok = _gsum_ok and all(
                         _is_valid_sha256(prev_by_name.get(cp.name)) and sha256_file(cp) == prev_by_name.get(cp.name)
                         for cp in exp_ckpts_c
                     )
@@ -8606,7 +8760,8 @@ class ActionSketchH100Pipeline:
                             "--pad-static", "10",
                             "--pad-wrist", "4",
                             "--photometric-prob", "0.0",
-                            "--use-proprio-width", "1",
+                            "--use-proprio-width", "0",
+                            "--alpha-aug-mode", "online_range",
                             "--deterministic-train", "1",
                         ],
                         "cwd": str(self.repo_dir),
@@ -8889,7 +9044,7 @@ class ActionSketchH100Pipeline:
                     return False
                 if not all(f"step_{int(st):06d}" in ck_map_s for st in exp_steps):
                     return False
-                if doc.get("use_proprio_width") is not True:
+                if doc.get("use_proprio_width") is not False:
                     return False
                 if int(doc.get("world_size", -1)) != int(exp_ws):
                     return False
@@ -9018,7 +9173,8 @@ class ActionSketchH100Pipeline:
                         "--pad-static", "10",
                         "--pad-wrist", "4",
                         "--photometric-prob", "0.0",
-                        "--use-proprio-width", "1",
+                        "--use-proprio-width", "0",
+                        "--alpha-aug-mode", "online_range",
                         "--deterministic-train", "1",
                     ],
                     master_port=29661,

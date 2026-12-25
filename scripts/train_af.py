@@ -597,6 +597,7 @@ def main() -> None:
     ap.add_argument("--future-lambda-cond", type=int, default=1, choices=(0, 1))
     ap.add_argument("--snr-diag-prob", type=float, default=0.0)
     ap.add_argument("--uniform-diag-prob", type=float, default=0.70)
+    ap.add_argument("--causal-offdiag-st", type=int, default=0, choices=(0, 1))
     ap.add_argument("--snr-ref", type=float, default=-1.0)
     ap.add_argument("--ode-grid", type=str, default="k4_front", choices=tuple(ODE_GRIDS_V8.keys()))
     ap.add_argument("--epochs", type=int, default=3)
@@ -632,7 +633,7 @@ def main() -> None:
     ap.add_argument("--overwrite", type=int, default=1, choices=(0, 1))
     ap.add_argument("--max-steps", type=int, default=0)
     ap.add_argument("--log-every", type=int, default=100)
-    ap.add_argument("--save-every", type=int, default=3488)
+    ap.add_argument("--save-every", type=int, default=0)
     ap.add_argument("--keep-last-ckpts", type=int, default=0)
     args = ap.parse_args()
     holdout_path: Optional[Path] = Path(args.holdout_json_path) if str(args.holdout_json_path).strip() else None
@@ -662,9 +663,9 @@ def main() -> None:
         raise ValueError(f"--num-layers must be >= 1, got {args.num_layers}")
     if args.d_action < 64 or (args.d_action % 2 != 0) or args.ffn_future < 64 or args.ffn_action < 64:
         raise ValueError(f"d_action (even>=64)/ffn_future/ffn_action must be valid, got {(args.d_action, args.ffn_future, args.ffn_action)}")
-    if args.epochs < 1 or args.batch_size < 1 or args.save_every < 1 or args.log_every < 1 or int(args.keep_last_ckpts) < 0:
+    if args.epochs < 1 or args.batch_size < 1 or args.save_every < 0 or args.log_every < 1 or int(args.keep_last_ckpts) < 0:
         raise ValueError(
-            f"epochs/batch_size/save_every/log_every must be >= 1 and keep_last_ckpts >= 0, got {(args.epochs, args.batch_size, args.save_every, args.log_every, args.keep_last_ckpts)}"
+            f"epochs/batch_size/log_every must be >= 1 and save_every/keep_last_ckpts >= 0, got {(args.epochs, args.batch_size, args.save_every, args.log_every, args.keep_last_ckpts)}"
         )
     if args.pad_static < 0 or args.pad_wrist < 0 or args.warmup_steps < 0 or args.max_steps < 0:
         raise ValueError("pad_static/pad_wrist/warmup_steps/max_steps must be >= 0")
@@ -1118,6 +1119,8 @@ def main() -> None:
         else:
             total_steps = loader.steps_per_epoch * int(args.epochs)
             num_epochs_loop = int(args.epochs)
+        if int(args.save_every) == 0:
+            args.save_every = max(1, loader.steps_per_epoch // 2)
         if int(args.warmup_steps) > 0 and int(total_steps) <= int(args.warmup_steps):
             raise ValueError(f"Derived total_steps ({total_steps}) must be > --warmup-steps ({args.warmup_steps})")
         stop_at_step = min(total_steps, int(args.max_steps)) if int(args.max_steps) > 0 else total_steps
@@ -1250,6 +1253,7 @@ def main() -> None:
                 ("action_lambda_emb_mode", "t_log2"),
                 ("future_lambda_cond", 1),
                 ("snr_diag_prob", 0.0),
+                ("causal_offdiag_st", 0),
                 ("uniform_diag_prob", 0.70),
                 ("total_steps", 0),
                 ("sigma_a_mode", "unclipped_full"),
@@ -1565,6 +1569,7 @@ def main() -> None:
                         action_lambda_full_prob=args.action_lambda_full_prob,
                         snr_diag_prob=args.snr_diag_prob,
                         uniform_diag_prob=args.uniform_diag_prob,
+                        causal_offdiag_st=bool(args.causal_offdiag_st),
                         snr_ref=args.snr_ref,
                         ode_grid_name=args.ode_grid,
                         generator=rng_loss,

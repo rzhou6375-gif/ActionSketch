@@ -147,7 +147,7 @@ def _run_worker_clean(args):
         raise RuntimeError(
             f"Strict deterministic eval requires CUBLAS_WORKSPACE_CONFIG in (':4096:8', ':16:8'), got {os.environ.get('CUBLAS_WORKSPACE_CONFIG')!r}"
         )
-    torch.set_num_threads(2)
+    torch.set_num_threads(1)
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     torch.set_float32_matmul_precision("highest")
@@ -160,11 +160,12 @@ def _run_worker_clean(args):
     if hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
         torch.backends.cuda.enable_cudnn_sdp(False)
     device = torch.device("cuda:0")
-    random.seed(509)
-    np.random.seed(509)
-    torch.manual_seed(509)
+    base_seed = int(args.seed)
+    random.seed(base_seed)
+    np.random.seed(base_seed % (2**32))
+    torch.manual_seed(base_seed)
     if torch.cuda.is_available():
-        torch.cuda.manual_seed_all(509)
+        torch.cuda.manual_seed_all(base_seed)
 
     base = load_base_calvin_helpers(
         calvin_env_dir=args.calvin_env_dir,
@@ -325,10 +326,14 @@ def _run_worker_clean(args):
         bins_np = act_local[0].cpu().numpy().reshape(10, 7)
         return bins_to_native_calvin16(bins_np, q01_eff, q99_eff)
 
+    from actionsketch.schema import derive_chunk_stream_seeds_v8
+
     env, oracle, annotations = base.make_environment()
     seq_sha = canonical_sequences_sha256(sequences[: args.num_chains])
     chain_ids = list(range(args.worker_id, args.num_chains, args.num_workers))
     records = []
+    call_lat_ms = []
+    base_seed = int(getattr(args, "seed", 509))
     t0 = time.perf_counter()
     rec_phys = bool(args.record_physics)
     save_kfs = bool(args.save_fail_keyframes)
@@ -336,7 +341,16 @@ def _run_worker_clean(args):
         for idx in chain_ids:
             active_chain_ref[0] = idx
             if not (rec_phys or save_kfs):
-                rec = base.evaluate_chain(env, oracle, annotations, sequences[idx], idx, predict)
+                def _timed_predict(o, ins, sv):
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize()
+                    tc0 = time.perf_counter()
+                    out_a = predict(o, ins, sv)
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize()
+                    call_lat_ms.append((time.perf_counter() - tc0) * 1000.0)
+                    return out_a
+                rec = base.evaluate_chain(env, oracle, annotations, sequences[idx], idx, _timed_predict, base_seed=base_seed)
             else:
                 seq = sequences[idx]
                 robot, scene = base.initial_observation(seq["initial_state"])
@@ -365,14 +379,20 @@ def _run_worker_clean(args):
                     while steps < EP_LEN:
                         p_in_chunk = steps % 10
                         if p_in_chunk == 0:
-                            seed_val = int(idx) * 100_000 + int(si) * 10_000 + int(steps)
+                            seed_val = int(derive_chunk_stream_seeds_v8(base_seed, int(idx), int(si), int(steps))[0])
+                            if torch.cuda.is_available():
+                                torch.cuda.synchronize()
+                            tc0 = time.perf_counter()
                             cur_actions = np.asarray(predict(obs, instr, seed_val), dtype=np.float64)
+                            if torch.cuda.is_available():
+                                torch.cuda.synchronize()
+                            call_lat_ms.append((time.perf_counter() - tc0) * 1000.0)
                             if cur_actions.ndim != 2 or cur_actions.shape[0] < 10 or cur_actions.shape[1] != 7:
                                 raise ValueError(f"Expected action chunk (>= 10, 7), got {cur_actions.shape}")
                             inference_calls += 1
                         assert cur_actions is not None
                         act_phys = cur_actions[p_in_chunk]
-                        obs, _, _, current_info = env.step(act_phys)
+                        obs, _, _, current_info = env.step(act_phys.copy())
                         steps += 1
                         if save_kfs and steps == (EP_LEN // 2):
                             kf_mid = (
@@ -432,6 +452,7 @@ def _run_worker_clean(args):
                 "decode_mode": args.decode_mode,
                 "assigned_chain_ids": chain_ids,
                 "elapsed_s": round(time.perf_counter() - t0, 1),
+                "call_lat_ms": call_lat_ms,
                 "chains": records,
                 "records": records,
             },
@@ -487,6 +508,8 @@ def run_coordinator(args):
                 TRANSFORMERS_OFFLINE="1",
                 TOKENIZERS_PARALLELISM="false",
                 CUBLAS_WORKSPACE_CONFIG=":4096:8",
+                OMP_NUM_THREADS="1",
+                MKL_NUM_THREADS="1",
                 PYTHONHASHSEED="0",
                 NVIDIA_TF32_OVERRIDE="0",
             )
@@ -495,6 +518,7 @@ def run_coordinator(args):
                 sys.executable, "-Bu", str(Path(__file__).resolve()),
                 "--worker", "--worker-id", str(w), "--num-workers", str(num_workers),
                 "--num-chains", str(args.num_chains),
+                "--seed", str(int(args.seed)),
                 "--run-id", run_id,
                 "--checkpoint", ckpt_info["checkpoint"],
                 "--decode-mode", args.decode_mode,
@@ -539,6 +563,7 @@ def run_coordinator(args):
 
     all_recs = []
     seen_chains = []
+    all_lat_ms = []
     for w in range(num_workers):
         doc = json.loads((args.output / f"run_{run_id}_worker_{w}.json").read_text(encoding="utf-8"))
         if (
@@ -553,6 +578,7 @@ def run_coordinator(args):
         actual_w_chains = [int(r["chain_index"]) for r in doc["records"]]
         if actual_w_chains != expected_w_chains:
             raise ValueError(f"Worker {w} chain IDs {actual_w_chains[:5]} != expected {expected_w_chains[:5]}")
+        all_lat_ms.extend(float(x) for x in (doc.get("call_lat_ms") or []))
         for r in doc["records"]:
             c_val = int(r["completed"])
             if not (0 <= c_val <= 5):
@@ -590,11 +616,23 @@ def run_coordinator(args):
         "include_source_hz": include_source_hz,
         "native_rmsnorm_parity": True,
         "allow_tf32": False,
+        "seed": int(args.seed),
+        "seed_derivation_version": "bijective63_v2",
         "num_chains": int(args.num_chains),
         "avg_len": round(float(np.mean(completed)), 4),
         "total_completed": int(sum(completed)),
         "success_rates": sr,
         "total_calls": int(sum(calls)),
+        "latency_ms": (
+            {
+                "count": int(len(all_lat_ms)),
+                "p50": round(float(np.percentile(all_lat_ms, 50)), 2),
+                "p95": round(float(np.percentile(all_lat_ms, 95)), 2),
+                "mean": round(float(np.mean(all_lat_ms)), 2),
+            }
+            if all_lat_ms
+            else {"count": 0, "p50": 0.0, "p95": 0.0, "mean": 0.0}
+        ),
         "wall_s": round(time.perf_counter() - t0, 1),
     }
     if args.record_physics:
@@ -614,6 +652,7 @@ def main():
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--num-chains", type=int, default=1000)
     p.add_argument("--num-workers", type=int, default=8)
+    p.add_argument("--seed", type=int, default=509)
     p.add_argument("--no-source-hz", action="store_true", default=False)
     p.add_argument("--allow-diagnostic-ckpt", action="store_true", default=False)
     p.add_argument("--record-physics", action="store_true", default=True)

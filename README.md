@@ -106,7 +106,7 @@ torchrun --nproc_per_node=8 scripts/prepare_ttok_cache.py \
 | `AF_v2_ep3` | `full` / 3 ep (`20,928` steps) | `5 / 512 / 1280 / 1536` | `aff6_unclipped` (`sigma_a=unclipped_full`) | `[0.5, 1.0]` (`p_full=0.4`) + `t_log2` | `70%` uniform diag + `30%` ODE diag |
 | `AF_v2_17000` | `full` / `17,000` steps | `5 / 512 / 1280 / 1536` | `aff6_unclipped` (`sigma_a=unclipped_full`) | `[0.5, 1.0]` (`p_full=0.4`) + `t_log2` | `70%` uniform diag + `30%` ODE diag |
 | `AF_v2_eef015` | `full` / 3 ep (`eef_drop=0.15`) | `5 / 512 / 1280 / 1536` | `aff6_unclipped` (`sigma_a=unclipped_full`) | `[0.5, 1.0]` (`p_full=0.4`) + `t_log2` | `70%` uniform diag + `30%` ODE diag |
-| `AF_v2_diag5050` | `full` / 3 ep | `5 / 512 / 1280 / 1536` | `aff6_unclipped` (`sigma_a=unclipped_full`) | `[0.5, 1.0]` (`p_full=0.4`) + `t_log2` | `50%` uniform diag + `50%` indep |
+| `AF_v2_diag5050` | `full` / 3 ep | `5 / 512 / 1280 / 1536` | `aff6_unclipped` (`sigma_a=unclipped_full`) | `[0.5, 1.0]` (`p_full=0.4`) + `t_log2` | `50%` ODE diag + `50%` uniform diag (`100%` sync diag) |
 
 ```bash
 torchrun --nproc_per_node=8 scripts/train_af.py \
@@ -164,7 +164,8 @@ torchrun --nproc_per_node=8 scripts/train_gripper.py \
   --pad-static 10 \
   --pad-wrist 4 \
   --photometric-prob 0.0 \
-  --use-proprio-width 1 \
+  --use-proprio-width 0 \
+  --alpha-aug-mode online_range \
   --split full \
   --allow-full-split-diag 1 \
   --epochs 2 \
@@ -205,6 +206,6 @@ The `baselines/` directory contains isolated evaluation and reproduction harness
 Because MimicGen-12 (`mujoco==2.3.2`) and RoboCasa v0.2 (`mujoco==3.2.6`, `numpy==1.23.3`) require simulator dependencies incompatible with CALVIN's PyBullet environment, `baselines/` manages dedicated `uv` environments (`.venv_train`, `.venv_mg`, `.venv_rc`) that reuse the shared `.uv_python` runtime without modifying host CUDA installations.
 
 - **Environment provisioning**: Automatically installed by `bash scripts/setup_uv.sh` (`SETUP_BASELINES=1`; set `SETUP_BASELINES=0` for CALVIN-only setup). Both ActionSketch and `baselines/` include `wandb>=0.19.0` and default to `WANDB_MODE=online` with automatic fallback to `offline` when unauthenticated or unreachable.
-- **Turnkey execution**: `bash scripts/run_pipeline.sh` runs `baselines/` first by default (`PIPELINE_ORDER=baselines_first`, automatically entering zero-EGL `--train-only --candidate V5 --include-offline-calib-ablation` when hardware NVIDIA EGL is unavailable and pre-materialized packs are present), followed by ActionSketch (`RUN_ACTIONSKETCH=1`). Set `PIPELINE_ORDER=actionsketch_first` to invert the order or `RUN_BASELINES=0` for CALVIN only.
+- **Turnkey execution**: `bash scripts/run_pipeline.sh` runs `baselines/` first by default (`PIPELINE_ORDER=baselines_first`, automatically entering zero-EGL `--train-only --candidates all --include-offline-calib-ablation` when hardware NVIDIA EGL is unavailable and pre-materialized packs or `packs_v63` archives are present, training 1 seed across all 12 MimicGen tasks + RC24 and evaluating 3 inference seeds), followed by ActionSketch (`RUN_ACTIONSKETCH=1`). Set `PIPELINE_ORDER=actionsketch_first` to invert the order or `RUN_BASELINES=0` for CALVIN only.
 - **Deferred single-GPU evaluation**: Run `bash baselines/scripts/run_pipeline.sh --eval-deferred --gpus 1 ...` for baselines and `ACTIONSKETCH_EVAL_DEFERRED=1 NUM_GPUS=1 bash scripts/run_pipeline.sh local` for ActionSketch on an EGL-capable GPU node.
 - **Standalone inspection**: `bash baselines/scripts/run_pipeline.sh --gpus 0 --rc-mode rc24 --plan`.

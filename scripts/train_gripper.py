@@ -367,6 +367,7 @@ def build_v2_af_ode_contract(
     disable_action_live_kv: bool = False,
     disable_action_future_read: bool = False,
     gripper_phase_mode: str = "p0_p5",
+    alpha_aug_mode: str = "fixed",
 ) -> Dict[str, Any]:
     return build_af_ode_contract_v2_for_gripper(
         ode_grid=ode_grid,
@@ -391,6 +392,7 @@ def build_v2_af_ode_contract(
         disable_action_future_read=disable_action_future_read,
         gripper_phase_mode=gripper_phase_mode,
         seed_algo_version=SEED_ALGO_VERSION,
+        alpha_aug_mode=alpha_aug_mode,
     )
 
 
@@ -912,6 +914,8 @@ def evaluate_dual_phase_holdout_v2(
     batch_size: int = 32,
     dp_margin: float = 0.5,
     tau_g: float = 4.0,
+    eval_alpha_p0: Optional[float] = None,
+    eval_alpha_p5: Optional[float] = None,
 ) -> Dict[str, Any]:
     enforce_no_tf32_strict()
     if int(batch_size) < 1:
@@ -974,6 +978,10 @@ def evaluate_dual_phase_holdout_v2(
             ad5_64 = batch["A_D_5"].to(device=device, dtype=torch.float64)
             ae0_64 = torch.from_numpy(ho_a_end64[0, off : off + B, 0].copy()).to(device=device, dtype=torch.float64)
             ae5_64 = torch.from_numpy(ho_a_end64[0, off : off + B, 1].copy()).to(device=device, dtype=torch.float64)
+            if eval_alpha_p0 is not None:
+                ae0_64 = ad0_64 + float(eval_alpha_p0) * (ae0_64 - ad0_64)
+            if eval_alpha_p5 is not None:
+                ae5_64 = ad5_64 + float(eval_alpha_p5) * (ae5_64 - ad5_64)
             gd0 = batch["g_D_0"].to(device)
             gd5 = batch["g_D_5"].to(device)
             gs0 = batch["g_star_0"].to(device)
@@ -1116,7 +1124,7 @@ def main() -> None:
     ap.add_argument("--out-dir", type=str, required=True)
     ap.add_argument("--c1-cache-dir", type=str, default="")
     ap.add_argument("--build-c1-cache-only", type=int, default=0, choices=(0, 1))
-    ap.add_argument("--refine-p0", type=int, default=0, choices=(0, 1))
+    ap.add_argument("--refine-p0", type=int, default=1, choices=(0, 1))
     ap.add_argument("--refine-p5", type=int, default=1, choices=(0, 1))
     ap.add_argument("--res-alpha-p0", type=float, default=1.0)
     ap.add_argument("--res-alpha-p5", type=float, default=1.0)
@@ -1141,7 +1149,8 @@ def main() -> None:
     ap.add_argument("--pad-static", type=int, default=10)
     ap.add_argument("--pad-wrist", type=int, default=4)
     ap.add_argument("--photometric-prob", type=float, default=0.0)
-    ap.add_argument("--use-proprio-width", type=int, default=1, choices=(0, 1))
+    ap.add_argument("--use-proprio-width", type=int, default=0, choices=(0, 1))
+    ap.add_argument("--alpha-aug-mode", type=str, default="online_range", choices=("fixed", "online_range"))
     ap.add_argument("--save-fracs", type=str, default="")
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--deterministic-train", type=int, default=1, choices=(0, 1))
@@ -1229,17 +1238,24 @@ def main() -> None:
         if isinstance(af_cfg_d.get("sigma_a"), list):
             af_cfg_d["sigma_a"] = tuple(float(x) for x in af_cfg_d["sigma_a"])
         af_cfg = AFv8Config(**af_cfg_d)
+        online_alpha = str(args.alpha_aug_mode) == "online_range"
+        if online_alpha and (not bool(args.refine_p5)):
+            raise ValueError("--alpha-aug-mode online_range requires --refine-p5 1!")
+        c1_refine_p0 = bool(args.refine_p0)
+        c1_refine_p5 = True if online_alpha else bool(args.refine_p5)
+        c1_alpha_p0 = (1.0 if c1_refine_p0 else 0.0) if online_alpha else float(args.res_alpha_p0)
+        c1_alpha_p5 = 1.0 if online_alpha else float(args.res_alpha_p5)
         if bool(af_cfg.action_lambda_cond):
-            if (bool(args.refine_p0) and (bool(args.p0_zero_noise) or float(args.noise_scale_a_p0) <= 0.0)) or (
-                bool(args.refine_p5) and float(args.noise_scale_a_p5) <= 0.0
+            if (c1_refine_p0 and (bool(args.p0_zero_noise) or float(args.noise_scale_a_p0) <= 0.0)) or (
+                c1_refine_p5 and float(args.noise_scale_a_p5) <= 0.0
             ):
                 raise ValueError(
                     "Zero action noise (--p0-zero-noise 1 or --noise-scale-a-p*=0) is forbidden "
                     "for action_lambda_cond checkpoints in train_gripper.py (passes OOD/log(0) lambda=0)!"
                 )
-        if bool(args.refine_p0):
+        if c1_refine_p0:
             validate_af_ckpt_for_dual_phase_p0(af_ck, af_cfg)
-        if bool(args.refine_p5):
+        if c1_refine_p5:
             validate_af_ckpt_for_paired_p5(af_ck, af_cfg)
         af_model = AFv8PairedBridgeFlowModel(af_cfg).to(device=device, dtype=torch.float32)
         if "ema" not in af_ck or not isinstance(af_ck["ema"], dict) or "shadow" not in af_ck["ema"]:
@@ -1266,11 +1282,12 @@ def main() -> None:
 
         af_ode_contract = build_v2_af_ode_contract(
             ode_grid=args.ode_grid, ode_solver=args.ode_solver,
-            res_alpha_p0=args.res_alpha_p0, res_alpha_p5=args.res_alpha_p5,
+            res_alpha_p0=c1_alpha_p0, res_alpha_p5=c1_alpha_p5,
             noise_scale_f=args.noise_scale_f, noise_scale_a_p0=args.noise_scale_a_p0, noise_scale_a_p5=args.noise_scale_a_p5,
-            p0_zero_noise=bool(args.p0_zero_noise), refine_p0=bool(args.refine_p0), refine_p5=bool(args.refine_p5),
+            p0_zero_noise=bool(args.p0_zero_noise), refine_p0=c1_refine_p0, refine_p5=c1_refine_p5,
             antithetic_samples=int(args.antithetic_samples), grip4_mode="state22_v2", state_mask_profile="full",
             executed_g4_source="none", ttok_weights_sha256=str(af_ck["ttok_weights_sha256"]),
+            alpha_aug_mode=str(args.alpha_aug_mode),
         )
 
         stage1_dir = Path(args.stage1_dir).resolve(strict=True)
@@ -1309,9 +1326,9 @@ def main() -> None:
                 cache_dir=c1_dir, af_model=af_model, dino=dino, ttok=ttok, store=store, wte_gpu=wte_gpu,
                 device=device, rank=rank, world_size=world_size, split=args.split, epochs=args.epochs,
                 batch_size=args.cache_batch_size, ode_grid=ODE_GRIDS_V8[args.ode_grid], ode_solver=args.ode_solver,
-                res_alpha_p0=args.res_alpha_p0, res_alpha_p5=args.res_alpha_p5, noise_scale_f=args.noise_scale_f,
+                res_alpha_p0=c1_alpha_p0, res_alpha_p5=c1_alpha_p5, noise_scale_f=args.noise_scale_f,
                 noise_scale_a_p0=args.noise_scale_a_p0, noise_scale_a_p5=args.noise_scale_a_p5,
-                p0_zero_noise=bool(args.p0_zero_noise), refine_p0=bool(args.refine_p0), refine_p5=bool(args.refine_p5),
+                p0_zero_noise=bool(args.p0_zero_noise), refine_p0=c1_refine_p0, refine_p5=c1_refine_p5,
                 antithetic_samples=int(args.antithetic_samples), base_seed=args.seed,
                 af_weights_sha256=af_weights_sha256, af_cfg=af_ck.get("cfg"), af_ode_contract=af_ode_contract,
                 frontend_manifest=actual_frontend_manifest,
@@ -1402,6 +1419,7 @@ def main() -> None:
         rng_aug5 = torch.Generator(device=device).manual_seed(args.seed + 4001 * rank + 59)
         rng_sd0 = torch.Generator(device=device).manual_seed(args.seed + 5003 * rank + 29)
         rng_sd5 = torch.Generator(device=device).manual_seed(args.seed + 5003 * rank + 69)
+        rng_alpha = torch.Generator(device=device).manual_seed(args.seed + 6007 * rank + 37)
 
         saved_ckpts: List[Tuple[int, Path]] = []
         g_step = 0
@@ -1424,6 +1442,21 @@ def main() -> None:
                 a_end_pair = torch.from_numpy(np.array(tr_a_end64_mm[ep, pos], dtype=np.float64, copy=True)).to(device, non_blocking=True)
                 ae0_64 = a_end_pair[:, 0]
                 ae5_64 = a_end_pair[:, 1]
+                ad0_64 = batch["A_D_0"].to(device=device, dtype=torch.float64, non_blocking=True)
+                ad5_64 = batch["A_D_5"].to(device=device, dtype=torch.float64, non_blocking=True)
+                if online_alpha:
+                    u_m0 = torch.rand((B,), device=device, generator=rng_alpha)
+                    u_v0 = torch.rand((B,), device=device, generator=rng_alpha)
+                    a0_w = torch.where(
+                        u_m0 < 0.35,
+                        torch.zeros((B,), device=device, dtype=torch.float32),
+                        torch.where(u_m0 < 0.50, torch.ones((B,), device=device, dtype=torch.float32), u_v0),
+                    ).to(torch.float64)
+                    u_m5 = torch.rand((B,), device=device, generator=rng_alpha)
+                    u_v5 = 0.5 + 0.7 * torch.rand((B,), device=device, generator=rng_alpha)
+                    a5_w = torch.where(u_m5 < 0.50, torch.ones((B,), device=device, dtype=torch.float32), u_v5).to(torch.float64)
+                    ae0_64 = ad0_64 + a0_w.view(B, 1, 1) * (ae0_64 - ad0_64)
+                    ae5_64 = ad5_64 + a5_w.view(B, 1, 1) * (ae5_64 - ad5_64)
 
                 st0 = resize_224_bilinear_u8_to_f32(batch["t0_static_u8"].to(device, non_blocking=True))
                 wr0 = resize_224_bilinear_u8_to_f32(batch["t0_wrist_u8"].to(device, non_blocking=True))
@@ -1470,8 +1503,8 @@ def main() -> None:
                     Z_0_aug=z0_a, vis_valid_0=vv0, dy_s0=dy_s0, dx_s0=dx_s0, dy_w0=dy_w0, dx_w0=dx_w0,
                     Z_5_aug=z5_a, vis_valid_5=vv5, dy_s5=dy_s5, dx_s5=dx_s5, dy_w5=dy_w5, dx_w5=dx_w5,
                     instr_wte=wte, instr_valid=instr_valid,
-                    A_D0_64=batch["A_D_0"].to(device=device, dtype=torch.float64, non_blocking=True), A_end0_64=ae0_64, ell_D0_64=ell0, g_star_0=batch["g_star_0"].to(device, non_blocking=True),
-                    A_D5_64=batch["A_D_5"].to(device=device, dtype=torch.float64, non_blocking=True), A_end5_64=ae5_64, ell_D5_64=ell5, g_star_5=batch["g_star_5"].to(device, non_blocking=True),
+                    A_D0_64=ad0_64, A_end0_64=ae0_64, ell_D0_64=ell0, g_star_0=batch["g_star_0"].to(device, non_blocking=True),
+                    A_D5_64=ad5_64, A_end5_64=ae5_64, ell_D5_64=ell5, g_star_5=batch["g_star_5"].to(device, non_blocking=True),
                     open_frac_0=of0, width_valid_0=wv0, open_frac_5=of5, width_valid_5=wv5,
                 )
                 loss = out["loss"]
@@ -1573,7 +1606,17 @@ def main() -> None:
                 tag = f"step_{st_n:06d}"
                 g_models[tag] = gm
                 steps_map[tag] = st_n
-            ho_res = evaluate_dual_phase_holdout_v2(g_models, dino, store, wte_gpu, device, ho_a_end64=ho_a_end64, ho_win_indices=ho_win_idx)
+            ho_res = evaluate_dual_phase_holdout_v2(
+                g_models,
+                dino,
+                store,
+                wte_gpu,
+                device,
+                ho_a_end64=ho_a_end64,
+                ho_win_indices=ho_win_idx,
+                eval_alpha_p0=((float(args.res_alpha_p0) if bool(args.refine_p0) else 0.0) if online_alpha else None),
+                eval_alpha_p5=((float(args.res_alpha_p5) if bool(args.refine_p5) else 0.0) if online_alpha else None),
+            )
             for tag, st_n in steps_map.items():
                 ho_res["checkpoints"][tag]["step"] = st_n
             gate = select_gripper_v2_fixed_dp_gate(
@@ -1591,6 +1634,7 @@ def main() -> None:
             ho_res["af_weights_sha256"] = af_weights_sha256
             ho_res["af_ode_contract"] = af_ode_contract
             ho_res["use_proprio_width"] = bool(args.use_proprio_width)
+            ho_res["alpha_aug_mode"] = str(args.alpha_aug_mode)
             ho_res["world_size"] = int(world_size)
             ho_res["selection_gate"] = gate
             sum_name = "gripper_v2_diag_summary.json" if full_split_diag else "gripper_v2_holdout_summary.json"

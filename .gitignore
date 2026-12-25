@@ -16,6 +16,7 @@ baselines/third_party/
 baselines/work_gpu/
 baselines/DATA/
 .env
+.env.wandb
 uv.lock
 .DS_Store
 Thumbs.db

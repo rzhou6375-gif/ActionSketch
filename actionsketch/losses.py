@@ -169,6 +169,7 @@ def compute_v8_paired_bridge_loss(
     action_lambda_full_prob: float = 0.40,
     snr_diag_prob: float = 0.0,
     uniform_diag_prob: float = 0.70,
+    causal_offdiag_st: bool = False,
     snr_ref: float = CALVIN_UNCLIPPED_SNR_REF_FULL,
     ode_grid_name: str = "k4_front",
     generator: Optional[torch.Generator] = None,
@@ -255,9 +256,15 @@ def compute_v8_paired_bridge_loss(
         Z_cur = torch.where(is_pair0[:, None, None], Z_0_s, Z_5_s) if use_pair0 else Z_5_s
         F_1 = Z_10_s
 
-        s_tau = torch.rand((B,), device=dev, generator=generator).clamp_max(TAU_MAX_FP32)
+        s_raw = torch.rand((B,), device=dev, generator=generator).clamp_max(TAU_MAX_FP32)
         t_tau_indep = torch.rand((B,), device=dev, generator=generator).clamp_max(TAU_MAX_FP32)
-        t_tau = s_tau if shared_continuous_tau else t_tau_indep
+        if shared_continuous_tau:
+            s_tau, t_tau = s_raw, s_raw
+        elif bool(causal_offdiag_st):
+            s_tau = torch.minimum(s_raw, t_tau_indep)
+            t_tau = torch.maximum(s_raw, t_tau_indep)
+        else:
+            s_tau, t_tau = s_raw, t_tau_indep
         nodes = torch.tensor(ODE_GRIDS_V8[ode_grid_name][:-1], device=dev, dtype=torch.float32)
         u_diag = torch.rand((B,), device=dev, generator=generator)
         use_diag = u_diag < float(p_diag)
@@ -330,7 +337,8 @@ def compute_v8_paired_bridge_loss(
             lo_u = float(p_diag) + float(snr_diag_prob)
             hi_u = lo_u + float(uniform_diag_prob)
             use_uniform_diag = (u_diag >= lo_u) & (u_diag < hi_u)
-            t_tau = torch.where(use_uniform_diag, s_tau, t_tau)
+            s_tau = torch.where(use_uniform_diag, s_raw, s_tau)
+            t_tau = torch.where(use_uniform_diag, s_raw, t_tau)
 
         s3 = s_tau.view(B, 1, 1)
         F_s = (1.0 - s3) * F_tilde_0 + s3 * F_1

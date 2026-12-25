@@ -47,6 +47,7 @@ from actionsketch.gripper import (
     GRIPPER_SCHEMA_VERSION,
     GRIPPER_SCHEMA_VERSION_V2,
     SEED_ALGO_VERSION_V2,
+    af_ode_contract_v2_matches,
     build_af_ode_contract_for_gripper,
     build_af_ode_contract_v2_for_gripper,
     compute_ell_g_prior_from_p_open_fp64,
@@ -273,6 +274,10 @@ class AFv8CALVINController:
                     "Zero action noise (e.g. --p0-zero-noise or --noise-scale-a*=0) on an action_lambda_cond checkpoint "
                     "would pass OOD/log(0) action_lambda=0! Pass an explicit positive --action-lambda (e.g. 1.0) for diagnostic zero-noise probes."
                 )
+        self._has_zero_noise_phase: bool = bool(
+            (self.refine_p0 and (self.p0_zero_noise or self.noise_scale_a_p0 <= 0.0))
+            or (self.refine_p5 and self.noise_scale_a_p5 <= 0.0)
+        )
         self._action_lam_t32: Optional[torch.Tensor] = (
             torch.full((1,), self.action_lambda, device=device, dtype=torch.float32)
             if self.action_lambda is not None
@@ -338,6 +343,7 @@ class AFv8CALVINController:
                 eps_A: torch.Tensor,
                 f_static_f0: torch.Tensor,
                 ns_a_t64: torch.Tensor,
+                lam_override: Optional[torch.Tensor],
             ) -> Tuple[torch.Tensor, torch.Tensor]:
                 f_end, a_end64 = self.model.sample_coupled_ode(
                     F_0=F_0, A_D_10=A_D_10, p_open_10=p_open_10, Z_cur=Z_cur, state_22=state_22, phase_bit=phase_bit_t,
@@ -349,7 +355,7 @@ class AFv8CALVINController:
                     disable_action_live_kv=self.disable_action_live_kv,
                     disable_action_future_read=self.disable_action_future_read,
                     f_static_f0=f_static_f0,
-                    action_lambda=self._action_lam_t32,
+                    action_lambda=lam_override,
                     noise_scale_A_tensor=ns_a_t64,
                 )
                 return a_end64, torch.isfinite(f_end).all() & torch.isfinite(a_end64).all()
@@ -446,11 +452,22 @@ class AFv8CALVINController:
     ) -> torch.Tensor:
         ns_a_t64 = torch.full((1,), float(ns_a_eff), device=A_D_10.device, dtype=torch.float64)
         ph_t = torch.full((1,), float(phase_bit), device=A_D_10.device, dtype=torch.float32)
+        eff_lam_t32 = (
+            self._action_lam_t32
+            if (
+                self._action_lam_t32 is not None
+                and (
+                    float(ns_a_eff) <= 0.0
+                    or ((not self.p0_zero_noise) and (not self._has_zero_noise_phase))
+                )
+            )
+            else None
+        )
         if self._compiled_ode_fn is not None:
             a_end64, raw_fin = self._compiled_ode_fn(
                 F_0, A_D_10, p_open_10, Z_cur, state_22, ph_t,
                 lang_kv_f[0], lang_kv_f[1], lang_kv_a[0], lang_kv_a[1],
-                lang_valid, eps_F, eps_A, f_static_f0, ns_a_t64,
+                lang_valid, eps_F, eps_A, f_static_f0, ns_a_t64, eff_lam_t32,
             )
             if not bool(raw_fin.item()):
                 raise FloatingPointError(f"Non-finite ODE output in compiled {tag}!")
@@ -465,7 +482,7 @@ class AFv8CALVINController:
             disable_action_live_kv=self.disable_action_live_kv,
             disable_action_future_read=self.disable_action_future_read,
             f_static_f0=f_static_f0,
-            action_lambda=self._action_lam_t32,
+            action_lambda=eff_lam_t32,
             noise_scale_A_tensor=ns_a_t64,
         )
         if not (torch.isfinite(f_end).all() and torch.isfinite(a_end64).all()):
@@ -869,8 +886,10 @@ def _enable_determinism(seed: int, strict: bool = True) -> None:
         raise RuntimeError(
             f"Strict deterministic eval requires CUBLAS_WORKSPACE_CONFIG in (':4096:8', ':16:8'), got {os.environ.get('CUBLAS_WORKSPACE_CONFIG')!r}"
         )
+    if strict:
+        torch.set_num_threads(1)
     torch.backends.cudnn.deterministic = strict
-    torch.backends.cudnn.benchmark = not strict
+    torch.backends.cudnn.benchmark = False
     torch.use_deterministic_algorithms(strict, warn_only=False)
 
 
@@ -1037,7 +1056,7 @@ def _run_worker(args: argparse.Namespace) -> None:
                     gripper_phase_mode="p0_p5",
                     seed_algo_version=SEED_ALGO_VERSION_V2,
                 )
-                if (not isinstance(ode_c, dict)) or ode_c != expected_v2:
+                if (not isinstance(ode_c, dict)) or (not af_ode_contract_v2_matches(ode_c, expected_v2)):
                     raise ValueError(f"af_ode_contract mismatch! ckpt={ode_c!r} vs eval={expected_v2!r}")
             else:
                 cur_ode = build_af_ode_contract_for_gripper(
@@ -1208,7 +1227,7 @@ def _run_worker(args: argparse.Namespace) -> None:
                         tracker.record_p5_action_delta(act_phys[:6], b1_actions_chunk[p_in_chunk, :6])
 
                     prev_g_before_step = last_executed_grip
-                    step_cmd = act_phys if args.action_step_fp64 else act_phys.astype(np.float32)
+                    step_cmd = act_phys.copy() if args.action_step_fp64 else act_phys.astype(np.float32)
                     obs, _, _, current_info = env.step(step_cmd)
                     sent_g = float(act_phys[6])
                     last_executed_grip = sent_g
@@ -1477,8 +1496,8 @@ def _run_coordinator(args: argparse.Namespace) -> None:
                 CUDA_DEVICE_ORDER="PCI_BUS_ID",
                 CUBLAS_WORKSPACE_CONFIG=":4096:8",
                 NVIDIA_TF32_OVERRIDE="0",
-                OMP_NUM_THREADS="2",
-                MKL_NUM_THREADS="2",
+                OMP_NUM_THREADS="1",
+                MKL_NUM_THREADS="1",
                 PYTHONHASHSEED="0",
                 LD_LIBRARY_PATH=(str(args.egl_dispatch_dir) + (":" + env["LD_LIBRARY_PATH"] if env.get("LD_LIBRARY_PATH") else "")) if args.egl_dispatch_dir else env.get("LD_LIBRARY_PATH", ""),
                 TORCHINDUCTOR_COMPILE_THREADS="1",

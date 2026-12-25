@@ -46,7 +46,7 @@ class AFv8GripperConfig:
     use_lang_1d_pe: bool = False
     lang_pe_mode: str = "postnorm_perhead"
     use_phase_bit: bool = False
-    use_proprio_width: bool = True
+    use_proprio_width: bool = False
 
 
 def compute_ell_g_prior_from_p_open_fp64(
@@ -497,9 +497,12 @@ def build_af_ode_contract_v2_for_gripper(
     disable_action_future_read: bool = False,
     gripper_phase_mode: str = "p0_p5",
     seed_algo_version: str = SEED_ALGO_VERSION_V2,
+    alpha_aug_mode: str = "fixed",
 ) -> Dict[str, Any]:
     if int(antithetic_samples) not in (1, 2):
         raise ValueError(f"antithetic_samples must be 1 or 2, got {antithetic_samples!r}")
+    if alpha_aug_mode not in ("fixed", "online_range"):
+        raise ValueError(f"alpha_aug_mode must be 'fixed' or 'online_range', got {alpha_aug_mode!r}")
     for _nm, _v in (
         ("res_alpha_p0", res_alpha_p0),
         ("res_alpha_p5", res_alpha_p5),
@@ -511,7 +514,7 @@ def build_af_ode_contract_v2_for_gripper(
             raise ValueError(f"Non-finite {_nm}={_v!r} in v2 ODE contract!")
     if float(noise_scale_f) < 0.0 or float(noise_scale_a_p0) < 0.0 or float(noise_scale_a_p5) < 0.0:
         raise ValueError("Negative noise scale in v2 ODE contract!")
-    return {
+    out: Dict[str, Any] = {
         "contract_version": "v2_dual_phase_ode",
         "ode_grid": str(ode_grid),
         "ode_solver": str(ode_solver),
@@ -536,6 +539,68 @@ def build_af_ode_contract_v2_for_gripper(
         "gripper_phase_mode": str(gripper_phase_mode),
         "seed_algo_version": str(seed_algo_version),
     }
+    if alpha_aug_mode == "online_range":
+        out["alpha_aug_mode"] = "online_range"
+        out["res_alpha_p0_range"] = [0.0, 1.0] if bool(refine_p0) else [0.0, 0.0]
+        out["res_alpha_p5_range"] = [0.5, 1.2]
+        out["supports_p0_off"] = True
+    return out
+
+
+def af_ode_contract_v2_matches(ckpt_contract: Any, eval_contract: Any) -> bool:
+    if not isinstance(ckpt_contract, dict) or not isinstance(eval_contract, dict):
+        return False
+    if ckpt_contract.get("alpha_aug_mode") != "online_range":
+        return ckpt_contract == eval_contract
+    exact_keys = (
+        "contract_version",
+        "ode_grid",
+        "ode_solver",
+        "noise_scale_f",
+        "noise_scale_a_p5",
+        "refine_p5",
+        "antithetic_samples",
+        "use_ema",
+        "grip4_mode",
+        "state_mask_profile",
+        "executed_g4_source",
+        "ttok_weights_sha256",
+        "stale_vision",
+        "freeze_future_ode",
+        "disable_action_live_kv",
+        "disable_action_future_read",
+        "gripper_phase_mode",
+        "seed_algo_version",
+    )
+    for k in exact_keys:
+        if ckpt_contract.get(k) != eval_contract.get(k):
+            return False
+    if ckpt_contract.get("refine_p5") is not True:
+        return False
+    p0_rng = ckpt_contract.get("res_alpha_p0_range", [0.0, 1.0])
+    p5_rng = ckpt_contract.get("res_alpha_p5_range", [0.5, 1.2])
+    if (not isinstance(p0_rng, list)) or len(p0_rng) != 2 or (not isinstance(p5_rng, list)) or len(p5_rng) != 2:
+        return False
+    try:
+        ev_a5 = float(eval_contract["res_alpha_p5"])
+        if (not math.isfinite(ev_a5)) or ev_a5 < float(p5_rng[0]) - 1e-9 or ev_a5 > float(p5_rng[1]) + 1e-9:
+            return False
+        ev_rp0 = bool(eval_contract["refine_p0"])
+        if ev_rp0:
+            if ckpt_contract.get("refine_p0") is not True:
+                return False
+            if ckpt_contract.get("p0_zero_noise") != eval_contract.get("p0_zero_noise"):
+                return False
+            if abs(float(ckpt_contract["noise_scale_a_p0"]) - float(eval_contract["noise_scale_a_p0"])) > 1e-9:
+                return False
+            ev_a0 = float(eval_contract["res_alpha_p0"])
+            if (not math.isfinite(ev_a0)) or ev_a0 < float(p0_rng[0]) - 1e-9 or ev_a0 > float(p0_rng[1]) + 1e-9:
+                return False
+        elif ckpt_contract.get("supports_p0_off") is not True:
+            return False
+    except (KeyError, TypeError, ValueError):
+        return False
+    return True
 
 
 def validate_af_ckpt_for_dual_phase_p0(af_ck: Dict[str, Any], af_cfg: Any) -> None:

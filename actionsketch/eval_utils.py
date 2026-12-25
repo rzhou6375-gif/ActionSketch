@@ -147,7 +147,10 @@ class CalvinEnvHelpers:
         *,
         horizon: int = 10,
         action_step_fp64: bool = True,
+        base_seed: int = 509,
     ) -> Dict[str, Any]:
+        from actionsketch.schema import derive_chunk_stream_seeds_v8
+
         robot, scene = self.initial_observation(seq["initial_state"])
         obs = env.reset(robot_obs=robot, scene_obs=scene)
         completed = 0
@@ -162,14 +165,14 @@ class CalvinEnvHelpers:
             while steps < EP_LEN:
                 p_in_chunk = steps % int(horizon)
                 if p_in_chunk == 0:
-                    seed_val = int(chain_idx) * 100_000 + int(si) * 10_000 + int(steps)
+                    seed_val = int(derive_chunk_stream_seeds_v8(int(base_seed), int(chain_idx), int(si), int(steps))[0])
                     cur_actions = np.asarray(predict_fn(obs, instr, seed_val), dtype=np.float64)
                     if cur_actions.ndim != 2 or cur_actions.shape[0] < int(horizon) or cur_actions.shape[1] != 7:
                         raise ValueError(f"Expected action chunk (>= {horizon}, 7), got {cur_actions.shape}")
                     inference_calls += 1
                 assert cur_actions is not None
                 act_phys = cur_actions[p_in_chunk]
-                step_cmd = act_phys if action_step_fp64 else act_phys.astype(np.float32)
+                step_cmd = act_phys.copy() if action_step_fp64 else act_phys.astype(np.float32)
                 obs, _, _, current_info = env.step(step_cmd)
                 steps += 1
                 solved = bool(oracle.get_task_info_for_set(start_info, current_info, {task_name}))
