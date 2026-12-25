@@ -90,9 +90,20 @@ if [ "${PACKS_REAL}" != "${LINK_REAL}" ]; then
     ln -sfn "${PACKS_REAL}" "${LINK_DST}"
 fi
 
-N_MG="$(find "${PACKS_REAL}/${PACKS_SUBDIR}/mg12" -maxdepth 1 -name '*.tar.zst' 2>/dev/null | wc -l | tr -d ' ')"
-N_RC="$(find "${PACKS_REAL}/${PACKS_SUBDIR}/rc24_shards" -maxdepth 1 -name '*.tar.zst' 2>/dev/null | wc -l | tr -d ' ')"
+N_MG="0"
+if [ -d "${PACKS_REAL}/${PACKS_SUBDIR}/mg12" ]; then
+    N_MG="$({ find "${PACKS_REAL}/${PACKS_SUBDIR}/mg12" -maxdepth 1 -name '*.tar.zst' 2>/dev/null || true; } | wc -l | tr -d ' ')"
+fi
+N_RC="0"
+if [ -d "${PACKS_REAL}/${PACKS_SUBDIR}/rc24_shards" ]; then
+    N_RC="$({ find "${PACKS_REAL}/${PACKS_SUBDIR}/rc24_shards" -maxdepth 1 -name '*.tar.zst' 2>/dev/null || true; } | wc -l | tr -d ' ')"
+fi
 echo "[PACKS] dst=${PACKS_REAL} link=${LINK_DST} mg12=${N_MG}/12 rc24_shards=${N_RC}/24"
 if [ "${N_MG}" -lt 12 ] || [ "${N_RC}" -lt 24 ]; then
-    echo "[WARN] Remote packs upload is still in progress (need 12/12 mg12 and 24/24 rc24_shards); re-run this script once upload finishes before launching training." >&2
+    if [ "${ALLOW_PARTIAL_PACKS:-0}" = "1" ]; then
+        echo "[WARN] Remote packs upload is still in progress (need 12/12 mg12 and 24/24 rc24_shards); re-run once upload finishes before launching training." >&2
+    else
+        echo "[ERROR] Incomplete packs downloaded (mg12=${N_MG}/12, rc24_shards=${N_RC}/24; need 12/12 and 24/24). Wait for upload to finish and re-run (or set ALLOW_PARTIAL_PACKS=1 to pre-fetch partial shards)." >&2
+        exit 1
+    fi
 fi

@@ -1208,7 +1208,7 @@ def main() -> None:
     log_f = metrics_path.open("a", encoding="utf-8") if rank == 0 else None
     from actionsketch.schema import OptionalWandbLogger
 
-    wb_dir_env = os.environ.get("WANDB_DIR", "").strip()
+    wb_dir_env = os.environ.get("SWANLAB_LOG_DIR", "").strip()
     wb_logger = OptionalWandbLogger(
         enabled=(rank == 0),
         project="ActionSketch",
@@ -1226,7 +1226,7 @@ def main() -> None:
             "reduce_dtype": reduce_dtype_str,
             "deterministic": deterministic,
         },
-        save_dir=Path(wb_dir_env) if wb_dir_env else (args.output / "wandb"),
+        save_dir=Path(wb_dir_env) if wb_dir_env else (args.output / "swanlog"),
     )
 
     prompt_ref = (

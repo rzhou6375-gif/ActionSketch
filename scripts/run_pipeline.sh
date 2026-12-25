@@ -185,6 +185,9 @@ fi
 if [ -f "${EFFECTIVE_WORK_ROOT}/.env" ] && [ "${EFFECTIVE_WORK_ROOT}/.env" != "${REPO_DIR}/.env" ]; then
     load_env_defaults "${EFFECTIVE_WORK_ROOT}/.env"
 fi
+if [ -f "${REPO_DIR}/.env.swanlab" ]; then
+    load_env_defaults "${REPO_DIR}/.env.swanlab"
+fi
 if [ -f "${REPO_DIR}/.env.wandb" ]; then
     load_env_defaults "${REPO_DIR}/.env.wandb"
 fi
@@ -225,17 +228,19 @@ if [ "${RUN_MODE}" = "local" ]; then
     export NODE_RANK="0"
 fi
 
-_USER_WANDB_DIR="${WANDB_DIR:-}"
-_DEFAULT_WANDB_MODE="offline"
-if [ -n "${WANDB_API_KEY:-}" ]; then
-    _DEFAULT_WANDB_MODE="online"
+_USER_SWANLAB_DIR="${SWANLAB_LOG_DIR:-}"
+_DEFAULT_SWANLAB_MODE="offline"
+if [ -n "${SWANLAB_API_KEY:-}" ]; then
+    export SWANLAB_API_KEY
+    _DEFAULT_SWANLAB_MODE="online"
 fi
-export WANDB_MODE="${WANDB_MODE:-${ACTIONSKETCH_WANDB_MODE:-${_DEFAULT_WANDB_MODE}}}"
+export SWANLAB_MODE="${SWANLAB_MODE:-${ACTIONSKETCH_SWANLAB_MODE:-${_DEFAULT_SWANLAB_MODE}}}"
+export SWANLAB_ON_ONLINE_ERROR="${SWANLAB_ON_ONLINE_ERROR:-offline}"
 if [ "${OFFLINE_CLUSTER}" = "1" ]; then
     export HF_HUB_OFFLINE="1"
     export TRANSFORMERS_OFFLINE="1"
     export HF_DATASETS_OFFLINE="1"
-    export WANDB_DIR="${WANDB_DIR:-${WORK_ROOT}/wandb}"
+    export SWANLAB_LOG_DIR="${SWANLAB_LOG_DIR:-${WORK_ROOT}/swanlog}"
 fi
 
 VENV_DIR="${VENV_DIR:-${REPO_DIR}/.venv}"
@@ -597,7 +602,7 @@ log_msg "  NASTK_STAGING             = mode=${ACTIONSKETCH_STAGE_CKPT} nas=${ACT
 log_msg "  RUN_TAG                   = ${RUN_TAG:-<auto>}"
 log_msg "  PIPELINE_ORDER            = ${PIPELINE_ORDER} (run_baselines=${SHOULD_CHAIN_BASELINES}, run_actionsketch=${RUN_ACTIONSKETCH})"
 log_msg "  BASELINES_MODE            = train_only=${EFF_BASELINE_TRAIN_ONLY} (req=${BASELINE_TRAIN_ONLY}), eval_deferred=${BASELINE_EVAL_DEFERRED}, cands=${BASELINE_CANDIDATES}${BASELINE_CANDIDATE:+ (single=${BASELINE_CANDIDATE})}, offline_calib=${BASELINE_OFFLINE_CALIB}"
-log_msg "  WANDB                     = mode=${WANDB_MODE:-offline} dir=${WANDB_DIR:-${WORK_ROOT}/wandb}"
+log_msg "  SWANLAB                   = mode=${SWANLAB_MODE:-offline} dir=${SWANLAB_LOG_DIR:-${WORK_ROOT}/swanlog}"
 log_msg "  STRICT_GIT_SHA            = ${STRICT_GIT_SHA}"
 log_msg "  UPLOAD_PLANNER_WEIGHTS    = ${UPLOAD_PLANNER_WEIGHTS}"
 log_msg "  HF_TOKEN set              = $([ -n "${HF_TOKEN:-}" ] && echo yes || echo no)"
@@ -683,11 +688,11 @@ else
     log_msg "[WARN] No explicit EGL vendor JSON found; relying on system libglvnd default discovery."
 fi
 
-_wb_as_ver="$("${PYTHON_BIN}" -c "import wandb; print(getattr(wandb, '__version__', 'ok'))" 2>/dev/null || echo missing)"
-log_msg "[CHECK] ActionSketch wandb=${_wb_as_ver} (WANDB_MODE=${WANDB_MODE:-offline})"
+_sl_as_ver="$("${PYTHON_BIN}" -c "import swanlab; print(getattr(swanlab, '__version__', 'ok'))" 2>/dev/null || echo missing)"
+log_msg "[CHECK] ActionSketch swanlab=${_sl_as_ver} (SWANLAB_MODE=${SWANLAB_MODE:-offline})"
 if [ "${SHOULD_CHAIN_BASELINES}" = "1" ] && [ -x "${REPO_DIR}/baselines/.venv_train/bin/python" ]; then
-    _wb_bl_ver="$("${REPO_DIR}/baselines/.venv_train/bin/python" -c "import wandb; print(getattr(wandb, '__version__', 'ok'))" 2>/dev/null || echo missing)"
-    log_msg "[CHECK] Baselines wandb=${_wb_bl_ver} (WANDB_MODE=${WANDB_MODE:-offline})"
+    _sl_bl_ver="$("${REPO_DIR}/baselines/.venv_train/bin/python" -c "import swanlab; print(getattr(swanlab, '__version__', 'ok'))" 2>/dev/null || echo missing)"
+    log_msg "[CHECK] Baselines swanlab=${_sl_bl_ver} (SWANLAB_MODE=${SWANLAB_MODE:-offline})"
 fi
 
 "${PYTHON_BIN}" -c "
@@ -783,8 +788,9 @@ if [ "$#" -gt 0 ]; then
 fi
 
 run_actionsketch_phase() {
-    export WANDB_MODE="${WANDB_MODE:-offline}"
-    export WANDB_DIR="${_USER_WANDB_DIR:-${EFF_CHAIN_WORK_ROOT}/wandb}"
+    export SWANLAB_MODE="${SWANLAB_MODE:-offline}"
+    export SWANLAB_ON_ONLINE_ERROR="${SWANLAB_ON_ONLINE_ERROR:-offline}"
+    export SWANLAB_LOG_DIR="${_USER_SWANLAB_DIR:-${EFF_CHAIN_WORK_ROOT}/swanlog}"
     log_msg "[LAUNCH ACTIONSKETCH] ${CMD[*]}"
     "${CMD[@]}" 2>&1 | tee -a "${MASTER_LOG}"
     "${PYTHON_BIN}" -c "
@@ -806,9 +812,13 @@ run_baselines_phase() {
         BASE_TAG="$("${PYTHON_BIN}" -c "import json, pathlib, sys; print(json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')).get('run_tag', ''))" "${EFF_CHAIN_WORK_ROOT}/pipeline_state.json" 2>/dev/null || true)"
     fi
     BASE_TAG="${BASE_TAG:-h100_main_run}"
+    _BASE_GPUS="0"
+    if [ "${RUN_MODE}" = "local" ] && [[ "${NUM_GPUS:-}" =~ ^[0-9]+$ ]] && [ "${NUM_GPUS}" -ge 1 ]; then
+        _BASE_GPUS="${NUM_GPUS}"
+    fi
     BASE_CMD=(
         bash "${REPO_DIR}/baselines/scripts/run_pipeline.sh"
-        --gpus 0
+        --gpus "${_BASE_GPUS}"
         --rc-mode "${BASELINE_RC_MODE}"
         --rc-action-mode "${BASELINE_RC_ACTION_MODE}"
         --work-dir "${EFF_CHAIN_WORK_ROOT}/baselines_work"
@@ -987,8 +997,9 @@ run_baselines_phase() {
         BASE_CMD+=(--local-only)
     fi
     log_msg "[LAUNCH BASELINES] ${BASE_CMD[*]}"
-    WANDB_MODE="${WANDB_MODE:-offline}" \
-    WANDB_DIR="${_USER_WANDB_DIR:-${EFF_CHAIN_WORK_ROOT}/baselines_work/wandb}" \
+    SWANLAB_MODE="${SWANLAB_MODE:-offline}" \
+    SWANLAB_ON_ONLINE_ERROR="${SWANLAB_ON_ONLINE_ERROR:-offline}" \
+    SWANLAB_LOG_DIR="${_USER_SWANLAB_DIR:-${EFF_CHAIN_WORK_ROOT}/baselines_work/swanlog}" \
     AS_BASELINE_REQUIRE_NASTK="${AS_BASELINE_REQUIRE_NASTK:-${ACTIONSKETCH_REQUIRE_NASTK:-1}}" \
     AS_BASELINE_NAS_PREFIXES="${AS_BASELINE_NAS_PREFIXES:-${ACTIONSKETCH_NAS_PREFIXES:-/mnt/bn/}}" \
     AS_BASELINE_STAGE_CKPT="${AS_BASELINE_STAGE_CKPT:-${ACTIONSKETCH_STAGE_CKPT:-auto}}" \

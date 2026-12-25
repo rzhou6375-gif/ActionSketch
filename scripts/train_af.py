@@ -1370,14 +1370,14 @@ def main() -> None:
         gnorm_a_acc = torch.zeros((), device=device, dtype=torch.float64)
         gnorm_n = 0
         metrics_f = (out_dir / "metrics.jsonl").open("a", encoding="utf-8") if rank == 0 else None
-        wb_dir_env = os.environ.get("WANDB_DIR", "").strip()
+        wb_dir_env = os.environ.get("SWANLAB_LOG_DIR", "").strip()
         wb_logger = OptionalWandbLogger(
             enabled=(rank == 0),
             project="ActionSketch",
             run_name=f"af_v2_{out_dir.name}",
             group="af_v2",
             config={"cfg": asdict(cfg), "args": vars(args), "total_steps": int(total_steps), "world_size": int(world_size)},
-            save_dir=Path(wb_dir_env) if wb_dir_env else (out_dir / "wandb"),
+            save_dir=Path(wb_dir_env) if wb_dir_env else (out_dir / "swanlog"),
         )
 
         def _save_ckpt_collective(step_now: int, tag: str) -> Optional[Path]:

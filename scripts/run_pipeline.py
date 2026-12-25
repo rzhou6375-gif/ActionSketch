@@ -3417,6 +3417,10 @@ class ActionSketchH100Pipeline:
         if self.hf_token:
             enc_hf = urllib.parse.quote(self.hf_token, safe="")
             out = out.replace(self.hf_token, "<REDACTED_HF_TOKEN>").replace(enc_hf, "<REDACTED_HF_TOKEN>")
+        sl_key = os.environ.get("SWANLAB_API_KEY", "").strip()
+        if sl_key:
+            enc_sl = urllib.parse.quote(sl_key, safe="")
+            out = out.replace(sl_key, "<REDACTED_SWANLAB_API_KEY>").replace(enc_sl, "<REDACTED_SWANLAB_API_KEY>")
         return out
 
     def _delivery_target(self) -> Dict[str, Any]:
@@ -3475,8 +3479,8 @@ class ActionSketchH100Pipeline:
                 sys.path.insert(0, str(self.repo_dir))
             from actionsketch.schema import OptionalWandbLogger
 
-            wb_dir_env = os.environ.get("WANDB_DIR", "").strip()
-            save_dir = Path(wb_dir_env) if wb_dir_env else (self.work_dir / "wandb")
+            wb_dir_env = os.environ.get("SWANLAB_LOG_DIR", "").strip()
+            save_dir = Path(wb_dir_env) if wb_dir_env else (self.work_dir / "swanlog")
             cfg = {"run_tag": self.state.get("run_tag", "")}
             if isinstance(config, dict):
                 cfg.update(config)
@@ -3842,8 +3846,12 @@ class ActionSketchH100Pipeline:
             "HF_HUB_OFFLINE": "1",
             "TRANSFORMERS_OFFLINE": "1",
             "HF_DATASETS_OFFLINE": "1",
-            "WANDB_MODE": os.environ.get("WANDB_MODE", os.environ.get("ACTIONSKETCH_WANDB_MODE", "offline")),
-            "WANDB_DIR": os.environ.get("WANDB_DIR", str(self.work_dir / "wandb")),
+            "SWANLAB_MODE": os.environ.get(
+                "SWANLAB_MODE",
+                "online" if os.environ.get("SWANLAB_API_KEY", "").strip() else "offline",
+            ),
+            "SWANLAB_ON_ONLINE_ERROR": os.environ.get("SWANLAB_ON_ONLINE_ERROR", "offline"),
+            "SWANLAB_LOG_DIR": os.environ.get("SWANLAB_LOG_DIR", str(self.work_dir / "swanlog")),
             "PYTHONUNBUFFERED": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
@@ -6791,8 +6799,20 @@ class ActionSketchH100Pipeline:
                         atomic_write_json(self.state_path, self.state)
                     print("[Stage 2] Already complete and fully SHA/contract-verified, skipping.", flush=True)
                     return
-            except Exception:
-                pass
+            except Exception as exc:
+                print(
+                    f"[Stage 2 WARN] Cached Stage 2 validation failed ({type(exc).__name__}: {exc}).",
+                    flush=True,
+                )
+                if bool(getattr(self.args, "eval_deferred", False)) and int(self.slot_size) < 8:
+                    raise RuntimeError(
+                        "Deferred eval on <8 GPU(s) cannot rebuild Stage 2 caches; copy complete planner_cache and runs/stage2_ttok/uD_cache_calvin (including u_D.npy) from the training run."
+                    ) from exc
+
+        if bool(getattr(self.args, "eval_deferred", False)) and int(self.slot_size) < 8:
+            raise RuntimeError(
+                "Deferred eval on <8 GPU(s) requires completed Stage 2 caches (planner_cache and runs/stage2_ttok/uD_cache_calvin); cannot launch Stage 2 on <8 GPUs."
+            )
 
         locked_planner = Path(locked_planner_str).resolve(strict=True)
         n_loc = len(self.allowed_all_gpus)

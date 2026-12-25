@@ -1716,14 +1716,14 @@ def _run_coordinator(args: argparse.Namespace) -> None:
         "paired_bootstrap_vs_refs": paired,
     }
     cfc.atomic_write_json(args.output / "SIM_SUMMARY.json", summary)
-    wb_dir_env = os.environ.get("WANDB_DIR", "").strip()
+    wb_dir_env = os.environ.get("SWANLAB_LOG_DIR", "").strip()
     wb_eval = OptionalWandbLogger(
         enabled=True,
         project="ActionSketch",
         run_name=f"eval_{args.output.name}",
         group="eval_calvin",
         config=summary.get("eval_config") if isinstance(summary.get("eval_config"), dict) else {},
-        save_dir=Path(wb_dir_env) if wb_dir_env else (args.output / "wandb"),
+        save_dir=Path(wb_dir_env) if wb_dir_env else (args.output / "swanlog"),
     )
     try:
         wb_metrics: Dict[str, Any] = {

@@ -383,64 +383,131 @@ class OptionalWandbLogger:
         save_dir: Optional[Path] = None,
     ) -> None:
         self._run = None
+        self._backend = None
         if not enabled:
             return
         import os as _os
+        import socket as _socket
+        from urllib.parse import urlparse as _urlparse
 
-        mode = str(_os.environ.get("WANDB_MODE", "offline")).strip().lower()
-        if str(_os.environ.get("WANDB_DISABLED", "")).strip().lower() in ("1", "true", "yes") or mode == "disabled":
+        if (
+            str(_os.environ.get("SWANLAB_DISABLED", "")).strip().lower() in ("1", "true", "yes")
+            or str(_os.environ.get("WANDB_DISABLED", "")).strip().lower() in ("1", "true", "yes")
+        ):
             return
+        api_key = str(_os.environ.get("SWANLAB_API_KEY", "")).strip()
+        raw_mode = str(
+            _os.environ.get("SWANLAB_MODE", "")
+            or _os.environ.get("ACTIONSKETCH_SWANLAB_MODE", "")
+        ).strip().lower()
+        if raw_mode == "disabled":
+            return
+        if raw_mode in ("cloud", "online"):
+            eff_mode = "online"
+        elif raw_mode in ("offline", "local"):
+            eff_mode = raw_mode
+        else:
+            eff_mode = "online" if api_key else "offline"
         try:
-            import wandb
+            import swanlab
 
-            wdir = str(save_dir) if save_dir is not None else _os.environ.get("WANDB_DIR", "")
-            if wdir:
-                Path(wdir).mkdir(parents=True, exist_ok=True)
-            _os.environ.setdefault("WANDB_SILENT", "true")
-            eff_mode = mode if mode in ("offline", "online") else "offline"
+            sdir = (
+                str(_os.environ.get("SWANLAB_LOG_DIR", "")).strip()
+                or (str(save_dir) if save_dir is not None else "")
+            )
+            if sdir:
+                Path(sdir).mkdir(parents=True, exist_ok=True)
+            _os.environ.setdefault("SWANLAB_ON_ONLINE_ERROR", "offline")
+
+            if (
+                eff_mode == "online"
+                and str(_os.environ.get("SWANLAB_SKIP_NET_PROBE", "0")).strip() != "1"
+                and getattr(swanlab, "__file__", None)
+            ):
+                if not api_key and not (Path.home() / ".swanlab").exists():
+                    eff_mode = "offline"
+                else:
+                    proxy_u = (
+                        _os.environ.get("HTTPS_PROXY")
+                        or _os.environ.get("https_proxy")
+                        or _os.environ.get("HTTP_PROXY")
+                        or _os.environ.get("http_proxy")
+                        or ""
+                    ).strip()
+                    target_u = proxy_u if proxy_u else (_os.environ.get("SWANLAB_API_HOST", "").strip() or "https://api.swanlab.cn")
+                    parsed = _urlparse(target_u if "://" in target_u else f"https://{target_u}")
+                    host = parsed.hostname or "api.swanlab.cn"
+                    port = parsed.port or (443 if parsed.scheme != "http" else 80)
+                    try:
+                        with _socket.create_connection((host, int(port)), timeout=3.0):
+                            pass
+                    except OSError:
+                        eff_mode = "offline"
+
+            cfg_d = dict(config) if isinstance(config, dict) else {}
+            if group:
+                cfg_d.setdefault("group", str(group))
 
             def _try_init(m: str) -> Any:
+                get_run = getattr(swanlab, "get_run", None)
+                if callable(get_run):
+                    try:
+                        prev = get_run()
+                        if prev is not None:
+                            fin_prev = getattr(prev, "finish", None) or getattr(swanlab, "finish", None)
+                            if callable(fin_prev):
+                                fin_prev()
+                    except Exception:
+                        pass
+                if m == "online" and api_key and hasattr(swanlab, "login"):
+                    try:
+                        swanlab.login(api_key=api_key, save=False)
+                    except TypeError:
+                        swanlab.login(api_key=api_key)
                 kw: Dict[str, Any] = {
-                    "project": str(_os.environ.get("WANDB_PROJECT", project) or project),
+                    "project": str(_os.environ.get("SWANLAB_PROJECT", project) or project),
                     "mode": m,
-                    "config": config or {},
-                    "reinit": "finish_previous",
+                    "config": cfg_d,
+                    "reinit": True,
+                    "on_online_error": "offline",
                 }
                 if run_name:
                     kw["name"] = str(run_name)
                 if group:
                     kw["group"] = str(group)
-                if wdir:
-                    kw["dir"] = wdir
-                if m == "online":
-                    _settings_cls = getattr(wandb, "Settings", None)
-                    if callable(_settings_cls):
-                        try:
-                            kw["settings"] = _settings_cls(init_timeout=15)
-                        except Exception:
-                            pass
+                if sdir:
+                    kw["log_dir"] = sdir
                 try:
-                    return wandb.init(**kw)
-                except (TypeError, ValueError):
-                    kw["reinit"] = True
+                    return swanlab.init(**kw)
+                except TypeError:
+                    kw_leg: Dict[str, Any] = {
+                        "project": kw["project"],
+                        "mode": kw["mode"],
+                        "config": kw["config"],
+                    }
+                    if run_name:
+                        kw_leg["experiment_name"] = str(run_name)
+                    if sdir:
+                        kw_leg["logdir"] = sdir
                     try:
-                        return wandb.init(**kw)
-                    except (TypeError, ValueError):
-                        if "settings" in kw:
-                            kw.pop("settings", None)
-                            return wandb.init(**kw)
-                        raise
+                        return swanlab.init(**kw_leg)
+                    except TypeError:
+                        kw_leg.pop("logdir", None)
+                        return swanlab.init(**kw_leg)
 
             try:
                 self._run = _try_init(eff_mode)
+                self._backend = swanlab
             except Exception:
                 if eff_mode == "online":
                     self._run = _try_init("offline")
+                    self._backend = swanlab
                 else:
                     raise
         except Exception as exc:
-            print(f"[WANDB] Optional logging skipped ({type(exc).__name__}: {exc}); local logs unaffected.", flush=True)
+            print(f"[SWANLAB] Optional logging skipped ({type(exc).__name__}: {exc}); local logs unaffected.", flush=True)
             self._run = None
+            self._backend = None
 
     def log(self, metrics: Dict[str, Any], *, step: Optional[int] = None) -> None:
         if self._run is None or not isinstance(metrics, dict):
@@ -456,10 +523,12 @@ class OptionalWandbLogger:
         if not payload:
             return
         try:
-            if step is None:
-                self._run.log(payload)
-            else:
-                self._run.log(payload, step=int(step))
+            log_fn = getattr(self._run, "log", None) or getattr(self._backend, "log", None)
+            if callable(log_fn):
+                if step is None:
+                    log_fn(payload)
+                else:
+                    log_fn(payload, step=int(step))
         except Exception:
             pass
 
@@ -467,10 +536,16 @@ class OptionalWandbLogger:
         if self._run is None:
             return
         try:
-            self._run.finish()
+            fin_fn = getattr(self._run, "finish", None) or getattr(self._backend, "finish", None)
+            if callable(fin_fn):
+                fin_fn()
         except Exception:
             pass
         self._run = None
+        self._backend = None
+
+
+OptionalSwanLabLogger = OptionalWandbLogger
 
 
 def encode_state35_fp64_to_fp32(

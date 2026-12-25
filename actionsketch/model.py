@@ -179,10 +179,12 @@ class AFv8PairedBridgeFlowModel(nn.Module):
         self.f_lang_k_norm = AffineFreeFP32RMSNorm()
         if cfg.use_future_intent_kv:
             self.f_intent_proj = nn.Linear(MOTION_DIM + 1, dk, bias=True)
+            self.f_intent_in_norm = AffineFreeFP32RMSNorm()
             self.f_intent_kv = nn.Linear(dk, 2 * dk, bias=False)
             self.f_intent_k_norm = AffineFreeFP32RMSNorm()
         else:
             self.f_intent_proj = None
+            self.f_intent_in_norm = None
             self.f_intent_kv = None
             self.f_intent_k_norm = None
         self.future_blocks = nn.ModuleList(
@@ -346,7 +348,7 @@ class AFv8PairedBridgeFlowModel(nn.Module):
         g_soft_10: torch.Tensor,
         phase_bit: torch.Tensor,
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
-        if self.f_intent_proj is None or self.f_intent_kv is None or self.f_intent_k_norm is None:
+        if self.f_intent_proj is None or self.f_intent_in_norm is None or self.f_intent_kv is None or self.f_intent_k_norm is None:
             return None
         B = int(A_D_10.shape[0])
         dev = A_D_10.device
@@ -356,8 +358,10 @@ class AFv8PairedBridgeFlowModel(nn.Module):
         intent_valid = (~is_p5[:, None]) | (slot_idx >= SUFFIX_LEN)
         raw_in = torch.cat([A_D_10.to(torch.float32), g_soft_10.to(torch.float32).unsqueeze(-1)], dim=-1)
         raw_in = torch.where(intent_valid.unsqueeze(-1), raw_in, torch.zeros_like(raw_in))
-        h_int = self.f_intent_proj(raw_in) + self.pe_intent_10.to(device=dev, dtype=torch.float32).unsqueeze(0)
-        h_int = torch.where(intent_valid.unsqueeze(-1), h_int, torch.zeros_like(h_int))
+        h_act = F.silu(self.f_intent_proj(raw_in))
+        h_act_safe = torch.where(intent_valid.unsqueeze(-1), h_act, torch.ones_like(h_act))
+        pe_int = self.pe_intent_10.to(device=dev, dtype=torch.float32).unsqueeze(0)
+        h_int = torch.where(intent_valid.unsqueeze(-1), self.f_intent_in_norm(h_act_safe) + pe_int, torch.zeros_like(h_act))
         ki, vi = self.f_intent_kv(h_int).chunk(2, dim=-1)
         ki = self.f_intent_k_norm(ki.view(B, HORIZON, nh, hd)).transpose(1, 2)
         vi = vi.view(B, HORIZON, nh, hd).transpose(1, 2)

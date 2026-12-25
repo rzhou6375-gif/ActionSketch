@@ -1399,14 +1399,14 @@ def main() -> None:
         if rank == 0:
             ckpt_dir.mkdir(parents=True, exist_ok=True)
             metrics_f = (out_dir / "metrics.jsonl").open("a", encoding="utf-8")
-            wb_dir_env = os.environ.get("WANDB_DIR", "").strip()
+            wb_dir_env = os.environ.get("SWANLAB_LOG_DIR", "").strip()
             wb_logger = OptionalWandbLogger(
                 enabled=True,
                 project="ActionSketch",
                 run_name=f"gripper_v2_{out_dir.name}",
                 group="gripper_v2",
                 config={"cfg": asdict(g_cfg), "args": vars(args), "total_steps": int(total_steps)},
-                save_dir=Path(wb_dir_env) if wb_dir_env else (out_dir / "wandb"),
+                save_dir=Path(wb_dir_env) if wb_dir_env else (out_dir / "swanlog"),
             )
             print(
                 f"[Gripper v2 C1 TRAIN] params={sum(p.numel() for p in g_model.parameters()):,} "
