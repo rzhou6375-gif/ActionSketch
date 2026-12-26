@@ -120,9 +120,16 @@ import os, pathlib, sys
 import torch, torchvision, transformers, diffusers, accelerate, datasets, safetensors
 import pytorch_lightning
 from pytorch_lightning.utilities import rank_zero_only
-import pyarrow, gym, pybullet, OpenGL, quaternion, cv2, hydra, omegaconf, networkx
+import pyarrow, gym, quaternion, hydra, omegaconf, networkx
 import einops, jsonlines, PIL, tqdm, psutil, ninja, timm, huggingface_hub
 import pandas, rich, git, cloudpickle, setuptools, zstandard
+for _gfx_mod in ('pybullet', 'OpenGL', 'cv2'):
+    try:
+        __import__(_gfx_mod)
+    except Exception as _gfx_exc:
+        if os.environ.get('SETUP_ENVS', 'train').strip() != 'train':
+            raise
+        print(f'[WARN] Skipping optional graphics module {_gfx_mod} in train-only setup: {_gfx_exc}', flush=True)
 
 py_mm = (sys.version_info.major, sys.version_info.minor)
 if py_mm != (3, 10):

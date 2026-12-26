@@ -176,18 +176,19 @@ load_env_defaults() {
     done < "${env_path}"
 }
 
+_AS_LINK_PARENT=""
+_AS_LINK_GRANDPARENT=""
+if [ -L "${REPO_DIR}/DATA/ActionSketch" ] && [ -e "${REPO_DIR}/DATA/ActionSketch" ]; then
+    _AS_LINK_PARENT="$(dirname "$(readlink -f "${REPO_DIR}/DATA/ActionSketch")")"
+    _AS_LINK_GRANDPARENT="$(dirname "${_AS_LINK_PARENT}")"
+fi
 EFFECTIVE_WORK_ROOT="${CLI_WORK_DIR:-${WORK_ROOT:-}}"
 if [ -z "${EFFECTIVE_WORK_ROOT}" ] && [ -f "${REPO_DIR}/.env" ]; then
     EFFECTIVE_WORK_ROOT="$(peek_env_key "${REPO_DIR}/.env" "WORK_ROOT")"
 fi
 if [ -z "${EFFECTIVE_WORK_ROOT}" ]; then
-    if [ -L "${REPO_DIR}/DATA/ActionSketch" ] && [ -e "${REPO_DIR}/DATA/ActionSketch" ]; then
-        _AS_LINK_PARENT="$(dirname "$(readlink -f "${REPO_DIR}/DATA/ActionSketch")")"
-        if [ -d "${_AS_LINK_PARENT}" ] && [ -w "${_AS_LINK_PARENT}" ]; then
-            EFFECTIVE_WORK_ROOT="${_AS_LINK_PARENT}/work_h100"
-        else
-            EFFECTIVE_WORK_ROOT="${REPO_DIR}/work_h100"
-        fi
+    if [ -n "${_AS_LINK_PARENT}" ] && [ -d "${_AS_LINK_PARENT}" ] && [ -w "${_AS_LINK_PARENT}" ]; then
+        EFFECTIVE_WORK_ROOT="${_AS_LINK_PARENT}/work_h100"
     else
         EFFECTIVE_WORK_ROOT="${REPO_DIR}/work_h100"
     fi
@@ -371,28 +372,6 @@ MASTER_LOG="${WORK_ROOT}/logs/master_pipeline_${HOST_TAG}.log"
 
 _REPO_REAL="$(readlink -f "${REPO_DIR}" 2>/dev/null || printf '%s' "${REPO_DIR}")"
 _WORK_REAL="$(readlink -f "${WORK_ROOT}" 2>/dev/null || printf '%s' "${WORK_ROOT}")"
-if [ "${RUN_ACTIONSKETCH}" = "1" ] && [ "${CLI_PLAN_ONLY}" != "1" ]; then
-    case "${_WORK_REAL}/" in
-        "${_REPO_REAL}/"*) ;;
-        *)
-            if [ ! -e "${REPO_DIR}/data/calvin" ]; then
-                mkdir -p "${REPO_DIR}/data" "${_WORK_REAL}/calvin_data"
-                if [ -L "${REPO_DIR}/data/calvin" ]; then
-                    rm -f "${REPO_DIR}/data/calvin" 2>/dev/null || true
-                fi
-                _tmp_calvin_lnk="${REPO_DIR}/data/.calvin.${HOST_TAG}.$$.${RANDOM}.linktmp"
-                if ln -s "${_WORK_REAL}/calvin_data" "${_tmp_calvin_lnk}" 2>/dev/null; then
-                    if ! mv -Tn "${_tmp_calvin_lnk}" "${REPO_DIR}/data/calvin" 2>/dev/null; then
-                        rm -f "${_tmp_calvin_lnk}" 2>/dev/null || true
-                        if [ ! -e "${REPO_DIR}/data/calvin" ]; then
-                            ln -s "${_WORK_REAL}/calvin_data" "${REPO_DIR}/data/calvin" 2>/dev/null || true
-                        fi
-                    fi
-                fi
-            fi
-            ;;
-    esac
-fi
 
 if command -v flock >/dev/null 2>&1; then
     _LAUNCHER_LOCK="/tmp/actionsketch_launcher_$(id -u)_${HOST_TAG}.lock"
@@ -503,26 +482,74 @@ fi
 EFF_RUN_TAG="${CLI_RUN_TAG:-${RUN_TAG:-}}"
 EFF_CHAIN_WORK_ROOT="${WORK_ROOT}"
 
-if [ "${CLI_PLAN_ONLY}" != "1" ] && [ "${RUN_ACTIONSKETCH}" = "1" ] && ! venv_is_ready; then
-    if [ "${AUTO_SETUP_UV}" = "1" ]; then
-        acquire_bootstrap_lock
-        trap release_bootstrap_lock EXIT INT TERM
-        if ! venv_is_ready; then
-            log_msg "[STEP] Virtual environment missing or incomplete at ${VENV_DIR}; running scripts/setup_uv.sh..."
-            VENV_DIR="${VENV_DIR}" SETUP_BASELINES="${SHOULD_CHAIN_BASELINES}" bash "${SCRIPT_DIR}/setup_uv.sh" 2>&1 | tee -a "${MASTER_LOG}"
+ensure_actionsketch_preflight() {
+    [ "${RUN_ACTIONSKETCH}" = "1" ] || return 0
+    [ "${CLI_PLAN_ONLY}" != "1" ] || return 0
+    case "${_WORK_REAL}/" in
+        "${_REPO_REAL}/"*) ;;
+        *)
+            if [ ! -e "${REPO_DIR}/data/calvin" ]; then
+                mkdir -p "${REPO_DIR}/data" "${_WORK_REAL}/calvin_data"
+                if [ -L "${REPO_DIR}/data/calvin" ]; then
+                    rm -f "${REPO_DIR}/data/calvin" 2>/dev/null || true
+                fi
+                _tmp_calvin_lnk="${REPO_DIR}/data/.calvin.${HOST_TAG}.$$.${RANDOM}.linktmp"
+                if ln -s "${_WORK_REAL}/calvin_data" "${_tmp_calvin_lnk}" 2>/dev/null; then
+                    if ! mv -Tn "${_tmp_calvin_lnk}" "${REPO_DIR}/data/calvin" 2>/dev/null; then
+                        rm -f "${_tmp_calvin_lnk}" 2>/dev/null || true
+                        if [ ! -e "${REPO_DIR}/data/calvin" ]; then
+                            ln -s "${_WORK_REAL}/calvin_data" "${REPO_DIR}/data/calvin" 2>/dev/null || true
+                        fi
+                    fi
+                fi
+            fi
+            ;;
+    esac
+    if ! venv_is_ready; then
+        if [ "${AUTO_SETUP_UV}" = "1" ]; then
+            acquire_bootstrap_lock
+            trap release_bootstrap_lock EXIT INT TERM
+            if ! venv_is_ready; then
+                log_msg "[STEP] Virtual environment missing or incomplete at ${VENV_DIR}; running scripts/setup_uv.sh..."
+                VENV_DIR="${VENV_DIR}" SETUP_BASELINES="${SHOULD_CHAIN_BASELINES}" bash "${SCRIPT_DIR}/setup_uv.sh" 2>&1 | tee -a "${MASTER_LOG}"
+            fi
+            release_bootstrap_lock
+            trap - EXIT INT TERM
+            if [ -d "${VENV_DIR}/bin" ]; then
+                export PATH="${VENV_DIR}/bin:${PATH}"
+            fi
+        elif [ "${ALLOW_UNVERIFIED_VENV}" = "1" ] && [ -x "${PYTHON_BIN}" ]; then
+            log_msg "[WARN] ALLOW_UNVERIFIED_VENV=1: continuing without verified .actionsketch_uv_ready.json stamp at ${VENV_DIR}."
+        else
+            log_msg "[ERROR] Virtual environment at ${VENV_DIR} is missing, incomplete, or out-of-date vs pyproject.toml. Run: bash scripts/setup_uv.sh (or set AUTO_SETUP_UV=1)."
+            exit 1
         fi
-        release_bootstrap_lock
-        trap - EXIT INT TERM
-        if [ -d "${VENV_DIR}/bin" ]; then
-            export PATH="${VENV_DIR}/bin:${PATH}"
-        fi
-    elif [ "${ALLOW_UNVERIFIED_VENV}" = "1" ] && [ -x "${PYTHON_BIN}" ]; then
-        log_msg "[WARN] ALLOW_UNVERIFIED_VENV=1: continuing without verified .actionsketch_uv_ready.json stamp at ${VENV_DIR}."
-    else
-        log_msg "[ERROR] Virtual environment at ${VENV_DIR} is missing, incomplete, or out-of-date vs pyproject.toml. Run: bash scripts/setup_uv.sh (or set AUTO_SETUP_UV=1)."
-        exit 1
     fi
-fi
+    if ! command -v zstd >/dev/null 2>&1; then
+        if "${PYTHON_BIN}" -c "import zstandard" >/dev/null 2>&1; then
+            log_msg "[CHECK] zstd CLI not in PATH; using Python zstandard streaming fallback."
+        else
+            log_msg "[ERROR] Missing required command: zstd (and Python zstandard package is not installed)"
+            exit 1
+        fi
+    fi
+    "${PYTHON_BIN}" -c "
+import sys, torch, torchvision, pytorch_lightning
+t_ver = str(torch.__version__)
+tv_ver = str(torchvision.__version__)
+if not t_ver.startswith('2.8.0'):
+    raise RuntimeError(f'Expected torch==2.8.0 (cu129), found {t_ver}')
+if not tv_ver.startswith('0.23.0'):
+    raise RuntimeError(f'Expected torchvision==0.23.0 (cu129), found {tv_ver}')
+if not torch.cuda.is_available():
+    raise RuntimeError('CUDA is not available in virtual environment!')
+need = int(sys.argv[1])
+found = torch.cuda.device_count()
+if found < need:
+    raise RuntimeError(f'Need >= {need} CUDA GPUs, found {found}')
+print(f'LAUNCH_PREFLIGHT_OK: python={sys.version.split()[0]} torch={t_ver} torchvision={tv_ver} cuda={torch.version.cuda} pl={pytorch_lightning.__version__} gpus={found}')
+" "${NUM_GPUS}" 2>&1 | tee -a "${MASTER_LOG}"
+}
 
 BASE_PY_BIN="${REPO_DIR}/baselines/.venv_train/bin/python"
 if [ ! -x "${BASE_PY_BIN}" ]; then
@@ -734,16 +761,6 @@ if [ "${CLI_PLAN_ONLY}" != "1" ]; then
             exit 1
         fi
     done
-    if [ "${RUN_ACTIONSKETCH}" = "1" ]; then
-        if ! command -v zstd >/dev/null 2>&1; then
-            if "${PYTHON_BIN}" -c "import zstandard" >/dev/null 2>&1; then
-                log_msg "[CHECK] zstd CLI not in PATH; using Python zstandard streaming fallback."
-            else
-                log_msg "[ERROR] Missing required command: zstd (and Python zstandard package is not installed)"
-                exit 1
-            fi
-        fi
-    fi
 fi
 
 AVAIL_GB="$(df -P -BG "${WORK_ROOT}" 2>/dev/null | awk 'NR==2 {gsub(/G/,"",$4); print $4}' || true)"
@@ -783,24 +800,7 @@ if [ "${SHOULD_CHAIN_BASELINES}" = "1" ] && [ -x "${REPO_DIR}/baselines/.venv_tr
 fi
 
 if [ "${CLI_PLAN_ONLY}" != "1" ]; then
-    if [ "${RUN_ACTIONSKETCH}" = "1" ]; then
-        "${PYTHON_BIN}" -c "
-import sys, torch, torchvision, pytorch_lightning
-t_ver = str(torch.__version__)
-tv_ver = str(torchvision.__version__)
-if not t_ver.startswith('2.8.0'):
-    raise RuntimeError(f'Expected torch==2.8.0 (cu129), found {t_ver}')
-if not tv_ver.startswith('0.23.0'):
-    raise RuntimeError(f'Expected torchvision==0.23.0 (cu129), found {tv_ver}')
-if not torch.cuda.is_available():
-    raise RuntimeError('CUDA is not available in virtual environment!')
-need = int(sys.argv[1])
-found = torch.cuda.device_count()
-if found < need:
-    raise RuntimeError(f'Need >= {need} CUDA GPUs, found {found}')
-print(f'LAUNCH_PREFLIGHT_OK: python={sys.version.split()[0]} torch={t_ver} torchvision={tv_ver} cuda={torch.version.cuda} pl={pytorch_lightning.__version__} gpus={found}')
-" "${NUM_GPUS}" 2>&1 | tee -a "${MASTER_LOG}"
-    elif [ "${SHOULD_CHAIN_BASELINES}" = "1" ] && [ -x "${BASE_PY_BIN}" ]; then
+    if [ "${SHOULD_CHAIN_BASELINES}" = "1" ] && [ -x "${BASE_PY_BIN}" ]; then
         "${BASE_PY_BIN}" -c "
 import sys, torch, torchvision
 if not torch.cuda.is_available():
@@ -925,6 +925,8 @@ if [ "${SHOULD_CHAIN_BASELINES}" = "1" ]; then
     fi
     if [ "${BASELINE_OFFLINE_CALIB}" = "1" ]; then
         _PLAN_BASE_PREVIEW+=(--include-offline-calib-ablation)
+    elif [ "${BASELINE_OFFLINE_CALIB}" = "0" ]; then
+        _PLAN_BASE_PREVIEW+=(--no-include-offline-calib-ablation)
     fi
     if [ "${OFFLINE_CLUSTER}" = "1" ]; then
         _PLAN_BASE_PREVIEW+=(--offline-assets --local-only)
@@ -1045,6 +1047,7 @@ if [ "${CLI_PLAN_ONLY}" = "1" ]; then
 fi
 
 run_actionsketch_phase() {
+    ensure_actionsketch_preflight
     export SWANLAB_MODE="${SWANLAB_MODE:-offline}"
     export SWANLAB_ON_ONLINE_ERROR="${SWANLAB_ON_ONLINE_ERROR:-offline}"
     export SWANLAB_LOG_DIR="${_USER_SWANLAB_DIR:-${EFF_CHAIN_WORK_ROOT}/swanlog}"
@@ -1175,7 +1178,9 @@ run_baselines_phase() {
                 "${EFF_CHAIN_WORK_ROOT}/baselines_work/packs" \
                 "${REPO_DIR}/DATA/ActionSketch/benchmarks/robocasa_mimicgen/packs" \
                 "${REPO_DIR}/DATA/ActionSketch/benchmarks/packs" \
-                "${EFF_CHAIN_WORK_ROOT}/baselines_data/packs"; do
+                "${EFF_CHAIN_WORK_ROOT}/baselines_data/packs" \
+                "${_AS_LINK_PARENT:+${_AS_LINK_PARENT}/packs}" \
+                "${_AS_LINK_GRANDPARENT:+${_AS_LINK_GRANDPARENT}/packs}"; do
                 if [ -n "${_cand_pk}" ] && _packs_all_ready "${_cand_pk}"; then
                     _FOUND_PACKS="$(readlink -f "${_cand_pk}" 2>/dev/null || printf '%s' "${_cand_pk}")"
                     break
@@ -1209,7 +1214,11 @@ run_baselines_phase() {
                     "${REPO_DIR}/baselines/DATA/packs_v63" \
                     "${REPO_DIR}/DATA/baseline_packs" \
                     "${REPO_DIR}/DATA/ActionSketch/benchmarks/robocasa_mimicgen/packs_v63" \
-                    "${REPO_DIR}/DATA/ActionSketch/benchmarks/packs_v63"; do
+                    "${REPO_DIR}/DATA/ActionSketch/benchmarks/packs_v63" \
+                    "${_AS_LINK_PARENT:+${_AS_LINK_PARENT}/packs_v63}" \
+                    "${_AS_LINK_PARENT:+${_AS_LINK_PARENT}/baseline_packs}" \
+                    "${_AS_LINK_GRANDPARENT:+${_AS_LINK_GRANDPARENT}/packs_v63}" \
+                    "${_AS_LINK_GRANDPARENT:+${_AS_LINK_GRANDPARENT}/baseline_packs}"; do
                     if [ -n "${_cand_ar}" ]; then
                         if [ -d "${_cand_ar}/mg12" ] && [ -d "${_cand_ar}/rc24_shards" ]; then
                             _FOUND_ARCH="$(readlink -f "${_cand_ar}" 2>/dev/null || printf '%s' "${_cand_ar}")"
@@ -1222,6 +1231,18 @@ run_baselines_phase() {
                 done
                 if [ -n "${_FOUND_ARCH}" ] && [ -f "${REPO_DIR}/baselines/scripts/assemble_packs.py" ]; then
                     if [ "${_IS_PRIMARY_NODE}" = "1" ]; then
+                        _BASE_CONTRACT_F="${EFF_CHAIN_WORK_ROOT}/baselines_work/${BASE_TAG}/contract.json"
+                        if [ -f "${_BASE_CONTRACT_F}" ]; then
+                            _SAVED_RC_ACT="$("${BASE_PY_BIN}" -c "import json, pathlib, sys; print(json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')).get('rc_action_mode', ''))" "${_BASE_CONTRACT_F}" 2>/dev/null || true)"
+                            if [ -n "${_SAVED_RC_ACT}" ] && [ "${_SAVED_RC_ACT}" != "${BASELINE_RC_ACTION_MODE}" ]; then
+                                log_msg "[ERROR] Existing contract at ${_BASE_CONTRACT_F} uses rc_action_mode=${_SAVED_RC_ACT}, refusing to overwrite packs with ${BASELINE_RC_ACTION_MODE}. Choose a new RUN_TAG."
+                                exit 1
+                            fi
+                        fi
+                        if [ -L "${BASE_PACKS_DST}" ]; then
+                            log_msg "[ERROR] Refusing to assemble packs through symlink ${BASE_PACKS_DST}; unlink it or choose a new RUN_TAG."
+                            exit 1
+                        fi
                         mkdir -p "${BASE_PACKS_DST}"
                         rm -f "${_PACKS_FAIL_MARK}" "${_PACKS_DONE_MARK}" "${BASE_PACKS_DST}/.packs_assembled_${BASELINE_RC_MODE}_${BASELINE_RC_ACTION_MODE}.done" 2>/dev/null || true
                         printf '%s %s %s\n' "${BASE_TAG}" "${HOST_TAG}" "$$" > "${_PACKS_START_MARK}.tmp" && mv -f "${_PACKS_START_MARK}.tmp" "${_PACKS_START_MARK}"
@@ -1292,6 +1313,8 @@ run_baselines_phase() {
     fi
     if [ "${BASELINE_OFFLINE_CALIB}" = "1" ]; then
         BASE_CMD+=(--include-offline-calib-ablation)
+    elif [ "${BASELINE_OFFLINE_CALIB}" = "0" ]; then
+        BASE_CMD+=(--no-include-offline-calib-ablation)
     fi
     BASE_PRUNE_ENV="0"
     if [ "${OFFLINE_CLUSTER}" = "1" ]; then

@@ -70,6 +70,7 @@ done
 if [[ "${TRAIN_ONLY}" == "1" ]]; then
     required=(train)
     export AS_BASELINE_SKIP_EGL_ENV=1
+    export AS_BASELINE_SKIP_DISK_CHECK="${AS_BASELINE_SKIP_DISK_CHECK:-1}"
 else
     if [[ -n "${__EGL_VENDOR_LIBRARY_FILENAMES:-}" ]]; then
         _all_egl_ok=1
@@ -111,6 +112,7 @@ else
         TRAIN_ONLY=1
         required=(train)
         export AS_BASELINE_SKIP_EGL_ENV=1
+        export AS_BASELINE_SKIP_DISK_CHECK="${AS_BASELINE_SKIP_DISK_CHECK:-1}"
         unset EGL_PLATFORM LIBGL_ALWAYS_SOFTWARE
         set -- "$@" --train-only
     fi
