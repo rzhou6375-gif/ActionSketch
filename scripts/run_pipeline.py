@@ -4265,15 +4265,16 @@ class ActionSketchH100Pipeline:
             "PYTHONUNBUFFERED": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
-        _egl_vendor, _egl_backend = _resolve_egl_vendor_info()
-        if _egl_vendor:
-            env["__EGL_VENDOR_LIBRARY_FILENAMES"] = _egl_vendor
-        if _egl_backend == "mesa":
-            env["EGL_PLATFORM"] = "surfaceless"
-            env["LIBGL_ALWAYS_SOFTWARE"] = "1"
-            env["LP_NUM_THREADS"] = os.environ.get("LP_NUM_THREADS", "4")
-            env.pop("EGL_VISIBLE_DEVICE", None)
-            env.pop("EGL_VISIBLE_DEVICES", None)
+        if not self._is_train_only_no_egl():
+            _egl_vendor, _egl_backend = _resolve_egl_vendor_info()
+            if _egl_vendor:
+                env["__EGL_VENDOR_LIBRARY_FILENAMES"] = _egl_vendor
+            if _egl_backend == "mesa":
+                env["EGL_PLATFORM"] = "surfaceless"
+                env["LIBGL_ALWAYS_SOFTWARE"] = "1"
+                env["LP_NUM_THREADS"] = os.environ.get("LP_NUM_THREADS", "4")
+                env.pop("EGL_VISIBLE_DEVICE", None)
+                env.pop("EGL_VISIBLE_DEVICES", None)
         for _passthru in (
             "ACTIONSKETCH_LOCAL_CKPT_DIR",
             "ACTIONSKETCH_NAS_PREFIXES",
@@ -6144,23 +6145,31 @@ class ActionSketchH100Pipeline:
             try:
                 cur_c = self._verify_stage0_contracts()
                 val_lnk = self.repo_dir / "data" / "calvin" / "validation"
+                perm_val_chk = self.work_dir / "calvin_validation"
+                if (not val_lnk.is_dir()) and (perm_val_chk / "ep_start_end_ids.npy").is_file():
+                    ensure_symlink_or_replace(perm_val_chk.resolve(), val_lnk, allow_replace=True, archive_root=self.archive_dir)
                 if (
                     cur_c["stage0_fingerprint"] == self.state["stage0"].get("stage0_fingerprint")
                     and self._has_complete_local_models()
-                    and val_lnk.is_dir()
+                    and (val_lnk.is_dir() or self._is_train_only_no_egl())
                 ):
-                    c_env = self.repo_dir / "third_party" / "calvin" / "calvin_env"
-                    c_mod = self.repo_dir / "third_party" / "calvin" / "calvin_models"
-                    if not (c_env.is_dir() and c_mod.is_dir()):
-                        raise FileNotFoundError(f"Missing unpacked CALVIN directories under {self.repo_dir / 'third_party' / 'calvin'}")
-                    ok_imp, _ = self._verify_calvin_imports(c_env, c_mod)
-                    if not ok_imp:
-                        print("[Stage 0] Current Python env lacks editable CALVIN imports; reinstalling editables...", flush=True)
-                        self._install_calvin_editables(c_env, c_mod)
-                        ok_imp2, err_imp2 = self._verify_calvin_imports(c_env, c_mod)
-                        if not ok_imp2:
-                            raise RuntimeError(f"CALVIN editable reinstall failed on resume:\n{err_imp2}")
                     if not self._is_train_only_no_egl():
+                        c_env = self.repo_dir / "third_party" / "calvin" / "calvin_env"
+                        c_mod = self.repo_dir / "third_party" / "calvin" / "calvin_models"
+                        if not (c_env.is_dir() and c_mod.is_dir()):
+                            self._stage_predownloaded_hf_assets()
+                            c_tar = self.downloads_dir / "env" / "calvin-yliu-cs.tar.gz"
+                            if c_tar.is_file():
+                                c_env, c_mod = self._unpack_calvin_code(c_tar)
+                            else:
+                                raise FileNotFoundError(f"Missing unpacked CALVIN directories under {self.repo_dir / 'third_party' / 'calvin'}")
+                        ok_imp, _ = self._verify_calvin_imports(c_env, c_mod)
+                        if not ok_imp:
+                            print("[Stage 0] Current Python env lacks editable CALVIN imports; reinstalling editables...", flush=True)
+                            self._install_calvin_editables(c_env, c_mod)
+                            ok_imp2, err_imp2 = self._verify_calvin_imports(c_env, c_mod)
+                            if not ok_imp2:
+                                raise RuntimeError(f"CALVIN editable reinstall failed on resume:\n{err_imp2}")
                         self._run_parallel_egl_smoke_or_fallback("plugin")
                         if not self._is_train_only_no_egl():
                             self._run_parallel_egl_smoke_or_fallback("calvin_env", val_dir=val_lnk)
@@ -6192,19 +6201,22 @@ class ActionSketchH100Pipeline:
         if not seq_dst.is_file():
             raise FileNotFoundError(f"Missing official sequences json at {seq_dst}")
 
-        calvin_tar = self.downloads_dir / "env" / "calvin-yliu-cs.tar.gz"
-        if not calvin_tar.is_file() and not (self.repo_dir / "third_party" / "calvin" / "calvin_env").is_dir():
-            raise FileNotFoundError(f"Missing {calvin_tar}")
-        if calvin_tar.is_file():
-            calvin_env_dir, calvin_models_dir = self._unpack_calvin_code(calvin_tar)
-        else:
-            calvin_env_dir = self.repo_dir / "third_party" / "calvin" / "calvin_env"
-            calvin_models_dir = self.repo_dir / "third_party" / "calvin" / "calvin_models"
-            ok_imp, err_txt = self._verify_calvin_imports(calvin_env_dir, calvin_models_dir)
-            if not ok_imp:
-                raise RuntimeError(f"Existing CALVIN imports failed!\n{err_txt}")
+        calvin_env_dir = self.repo_dir / "third_party" / "calvin" / "calvin_env"
+        calvin_models_dir = self.repo_dir / "third_party" / "calvin" / "calvin_models"
+        if not self._is_train_only_no_egl():
+            calvin_tar = self.downloads_dir / "env" / "calvin-yliu-cs.tar.gz"
+            if not calvin_tar.is_file() and not calvin_env_dir.is_dir():
+                raise FileNotFoundError(f"Missing {calvin_tar}")
+            if calvin_tar.is_file():
+                calvin_env_dir, calvin_models_dir = self._unpack_calvin_code(calvin_tar)
+            else:
+                ok_imp, err_txt = self._verify_calvin_imports(calvin_env_dir, calvin_models_dir)
+                if not ok_imp:
+                    raise RuntimeError(f"Existing CALVIN imports failed!\n{err_txt}")
 
-        self._run_parallel_egl_smoke_or_fallback("plugin")
+            self._run_parallel_egl_smoke_or_fallback("plugin")
+        else:
+            print("[Stage 0] Zero-EGL train-only mode: deferring CALVIN PyBullet/EGL package imports to evaluation node.", flush=True)
 
         if not bool(self.args.skip_hf_download):
             if not self._has_complete_local_models():

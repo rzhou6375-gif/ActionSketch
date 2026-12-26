@@ -554,7 +554,17 @@ if [ -n "${__EGL_VENDOR_LIBRARY_FILENAMES:-}" ]; then
         unset __EGL_VENDOR_LIBRARY_FILENAMES
     fi
 fi
-if [ "${RUN_ACTIONSKETCH}" = "1" ] && [ -x "${PYTHON_BIN}" ]; then
+_SKIP_SHELL_EGL_PROBE="0"
+if [ "${ACTIONSKETCH_EVAL_DEFERRED}" != "1" ] && [ "${BASELINE_EVAL_DEFERRED}" != "1" ]; then
+    if { [ "${RUN_ACTIONSKETCH}" != "1" ] || [ "${ACTIONSKETCH_TRAIN_ONLY_NO_EGL}" = "1" ]; } && { [ "${SHOULD_CHAIN_BASELINES}" != "1" ] || [ "${BASELINE_TRAIN_ONLY}" = "1" ]; }; then
+        _SKIP_SHELL_EGL_PROBE="1"
+    fi
+fi
+if [ "${_SKIP_SHELL_EGL_PROBE}" = "1" ]; then
+    _egl_probe=""
+    EGL_BACKEND="none"
+    EGL_VENDOR_JSON=""
+elif [ "${RUN_ACTIONSKETCH}" = "1" ] && [ -x "${PYTHON_BIN}" ]; then
     _egl_probe="$("${PYTHON_BIN}" -c "import os, pathlib, sys; sys.path.insert(0, sys.argv[1]); from actionsketch.eval_utils import resolve_egl_vendor_info; p, b = resolve_egl_vendor_info(); ok = bool(p) and all(pathlib.Path(x).is_file() for x in p.split(os.pathsep) if x); print(b + '|' + (p if ok else ''))" "${REPO_DIR}" 2>/dev/null || true)"
 elif [ -x "${BASE_PY_BIN}" ] && [ -f "${REPO_DIR}/baselines/scripts/cluster.py" ]; then
     _egl_probe="$("${BASE_PY_BIN}" -c "import os, pathlib, sys; sys.path.insert(0, sys.argv[1]); from scripts.cluster import resolve_egl_vendor_info; p, b = resolve_egl_vendor_info(); ok = bool(p) and all(pathlib.Path(x).is_file() for x in p.split(os.pathsep) if x); print(b + '|' + (p if ok else ''))" "${REPO_DIR}/baselines" 2>/dev/null || true)"
