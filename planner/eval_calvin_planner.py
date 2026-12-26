@@ -240,6 +240,11 @@ def _run_worker_clean(args):
     refresh_interval = int(spec["refresh_interval"])
     init_temp = float(spec["init_temp"])
 
+    if args.gripper_decode_rule == "p64_ge_0p5" and args.decode_mode != "1step_direct":
+        raise ValueError("--gripper-decode-rule p64_ge_0p5 is only valid with --decode-mode 1step_direct")
+
+    from actionsketch.schema import decode_b1_from_action_logits_fp64
+
     active_chain_ref = [-1]
 
     @torch.inference_mode()
@@ -324,7 +329,11 @@ def _run_worker_clean(args):
             input_ids[:, FUTURE_SLICE[0] : FUTURE_SLICE[1]] = torch.where(f_remask, MASK_ID, f_pred + VISUAL_OFFSET)
 
         bins_np = act_local[0].cpu().numpy().reshape(10, 7)
-        return bins_to_native_calvin16(bins_np, q01_eff, q99_eff)
+        actions_out = bins_to_native_calvin16(bins_np, q01_eff, q99_eff)
+        if args.gripper_decode_rule == "p64_ge_0p5":
+            _, g_hard_10, _ = decode_b1_from_action_logits_fp64(last_la)
+            actions_out[:, 6] = g_hard_10[0].detach().cpu().numpy().astype(np.float64)
+        return actions_out
 
     from actionsketch.schema import derive_chunk_stream_seeds_v8
 
@@ -450,6 +459,7 @@ def _run_worker_clean(args):
                 "config_sha256": ckpt_info["config_sha256"],
                 "model_safetensors_sha256": ckpt_info["model_safetensors_sha256"],
                 "decode_mode": args.decode_mode,
+                "grip_hard_decode": str(args.gripper_decode_rule),
                 "assigned_chain_ids": chain_ids,
                 "elapsed_s": round(time.perf_counter() - t0, 1),
                 "call_lat_ms": call_lat_ms,
@@ -522,6 +532,7 @@ def run_coordinator(args):
                 "--run-id", run_id,
                 "--checkpoint", ckpt_info["checkpoint"],
                 "--decode-mode", args.decode_mode,
+                "--gripper-decode-rule", str(args.gripper_decode_rule),
                 "--output", str(args.output),
                 "--sequences-json", str(args.sequences_json),
                 "--action-stats", str(args.action_stats),
@@ -570,6 +581,7 @@ def run_coordinator(args):
             doc.get("run_id") != run_id
             or doc.get("sequences_sha256") != expected_seq_sha
             or doc.get("decode_mode") != args.decode_mode
+            or doc.get("grip_hard_decode") != str(args.gripper_decode_rule)
             or doc.get("config_sha256") != ckpt_info["config_sha256"]
             or doc.get("model_safetensors_sha256") != ckpt_info["model_safetensors_sha256"]
         ):
@@ -603,6 +615,7 @@ def run_coordinator(args):
         "export_meta": ckpt_info["export_meta"],
         "sequences_sha256": expected_seq_sha,
         "decode_mode": args.decode_mode,
+        "grip_hard_decode": str(args.gripper_decode_rule),
         "sampler_protocol": {
             "sampling_rounds": spec["sampling_rounds"],
             "actual_forward_count": spec["actual_forward_count"],
@@ -649,6 +662,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--checkpoint", type=Path, required=True)
     p.add_argument("--decode-mode", choices=tuple(MODE_SPECS.keys()), default="1step_direct")
+    p.add_argument("--gripper-decode-rule", choices=("argmax_ge8", "p64_ge_0p5"), default="argmax_ge8")
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--num-chains", type=int, default=1000)
     p.add_argument("--num-workers", type=int, default=8)

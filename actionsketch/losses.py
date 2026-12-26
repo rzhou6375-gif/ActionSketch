@@ -365,7 +365,12 @@ def compute_v8_paired_bridge_loss(
         t_tau = torch.where(use_diag, diag_val, t_tau)
 
         dual_h = bool(getattr(model.cfg, "dual_horizon_10_5", False))
-        g_soft_10 = compute_soft_grip_from_p_open(p_open_10)
+        p_open_eff = p_open_10
+        if dual_h:
+            slot_idx_p = torch.arange(HORIZON, device=dev).unsqueeze(0)
+            slot_valid_p = (~is_pair5[:, None]) | (slot_idx_p >= SUFFIX_LEN)
+            p_open_eff = torch.where(slot_valid_p, p_open_10, torch.full_like(p_open_10, 0.5))
+        g_soft_10 = compute_soft_grip_from_p_open(p_open_eff)
         g_cond_keep: Optional[torch.Tensor] = None
         if float(m_d_drop_prob) > 0.0:
             g_cond_keep = torch.rand((B,), device=dev, generator=generator) >= float(m_d_drop_prob)
@@ -568,7 +573,7 @@ def compute_v8_paired_bridge_loss(
         return {
             "loss": total_loss,
             "loss_F": loss_F.detach(),
-            "loss_F_pair_sum": loss_F_row.detach().sum(),
+            "loss_F_pair_sum": (loss_F_row * has_any_v).detach().sum(),
             "loss_F_wm_sum": zero_s,
             "loss_A_sum": err_A_sum_local,
             "loss_A_scalar_sum": loss_A_scalar_sum,
@@ -582,6 +587,8 @@ def compute_v8_paired_bridge_loss(
             "n_act_p0_head5": n_act_p0_head5,
             "n_act_p0_tail5": n_act_p0_tail5,
             "loss_g_sum": zero_s,
+            "n_f_valid": n_f_local,
+            "n_f_global": n_f_global.detach(),
             "n_paired": n_act_rows_local,
             "n_pair0": is_pair0.float().sum().detach(),
             "n_pair5": is_pair5.float().sum().detach(),

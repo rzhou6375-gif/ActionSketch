@@ -396,7 +396,7 @@ def run_offline_holdout_diagnostics_v8(
             froz_f: bool = False,
             live_off: bool = False,
             fread_off: bool = False,
-        ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
             fp, ap = model.sample_coupled_ode(
                 F_0=f0_in, A_D_10=ad10_in, p_open_10=po10_in, Z_cur=zc_in, state_cond=st_in, phase_bit=ph_in,
                 lang_kv_f=lkv_f, lang_kv_a=lkv_a, lang_valid=instr_valid,
@@ -703,6 +703,7 @@ def main() -> None:
     ap.add_argument("--log-every", type=int, default=100)
     ap.add_argument("--save-every", type=int, default=0)
     ap.add_argument("--keep-last-ckpts", type=int, default=0)
+    ap.add_argument("--allow-ablation-schema", type=int, default=0, choices=(0, 1))
     args = ap.parse_args()
     holdout_path: Optional[Path] = Path(args.holdout_json_path) if str(args.holdout_json_path).strip() else None
 
@@ -812,6 +813,21 @@ def main() -> None:
         raise ValueError("--single-tau-cond 1 requires 100% diagonal tau sampling (p_diag + snr_diag_prob + uniform_diag_prob == 1.0)!")
     if (float(args.snr_diag_prob) > 0.0 or float(args.uniform_diag_prob) > 0.0) and bool(args.shared_continuous_tau):
         raise ValueError("Cannot combine --snr-diag-prob > 0 or --uniform-diag-prob > 0 with --shared-continuous-tau 1!")
+    if not bool(args.allow_ablation_schema):
+        if (
+            (not bool(args.dual_horizon_10_5))
+            or (not bool(args.single_tau_cond))
+            or (not bool(args.use_grip_uncertainty_2d))
+            or (not bool(args.use_future_intent_kv))
+            or (not bool(args.use_action_live_vis_kv))
+            or str(args.action_lambda_emb_mode) != "bell_log2"
+            or abs(float(args.sigma_a_scale) - 1.0) > 1e-9
+        ):
+            raise ValueError(
+                "V3.1 locked schema requires dual_horizon_10_5=1, single_tau_cond=1, use_grip_uncertainty_2d=1, "
+                "use_future_intent_kv=1, use_action_live_vis_kv=1, action_lambda_emb_mode='bell_log2', and sigma_a_scale=1.0 "
+                "(pass --allow-ablation-schema 1 for non-V3.1 ablations)!"
+            )
 
     enforce_no_tf32_strict()
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
@@ -1430,10 +1446,10 @@ def main() -> None:
             rng_aug.set_state(my_rng["rng_aug"].cpu())
             rng_loss.set_state(my_rng["rng_loss"].cpu())
             rng_eef.set_state(my_rng["rng_eef"].cpu())
-            if "rng_hist" in my_rng:
-                rng_hist.set_state(my_rng["rng_hist"].cpu())
-            if "rng_phase" in my_rng:
-                rng_phase.set_state(my_rng["rng_phase"].cpu())
+            if ("rng_hist" not in my_rng) or (my_rng["rng_hist"] is None) or ("rng_phase" not in my_rng) or (my_rng["rng_phase"] is None):
+                raise KeyError(f"--resume V3.1 checkpoint rng_ranks[{rank}] missing required rng_hist/rng_phase state!")
+            rng_hist.set_state(my_rng["rng_hist"].cpu())
+            rng_phase.set_state(my_rng["rng_phase"].cpu())
             if "torch_cpu" in my_rng:
                 torch.set_rng_state(my_rng["torch_cpu"].cpu())
             if "torch_cuda" in my_rng and my_rng["torch_cuda"] is not None and device.type == "cuda":
@@ -1722,15 +1738,22 @@ def main() -> None:
                     dist.all_reduce(finite_flag, op=dist.ReduceOp.MIN)
                     if int(finite_flag.item()) == 0:
                         raise FloatingPointError(f"Non-finite loss across ranks at step={g_step}")
-                    loss.backward()
-                _clip_kw = {"error_if_nonfinite": True}
-                if bool(args.deterministic_train):
-                    _clip_kw["foreach"] = False
-                gnorm_f = torch.nn.utils.clip_grad_norm_(future_params, args.grad_clip, **_clip_kw)
-                gnorm_a = torch.nn.utils.clip_grad_norm_(action_params, args.grad_clip, **_clip_kw)
-                opt.step()
-                if ema is not None:
-                    ema.update(model)
+                    has_global_valid = (float(out["n_f_global"].item()) > 0.0) or (float(out["n_paired_global"].item()) > 0.0)
+                    if has_global_valid:
+                        loss.backward()
+                if has_global_valid:
+                    _clip_kw = {"error_if_nonfinite": True}
+                    if bool(args.deterministic_train):
+                        _clip_kw["foreach"] = False
+                    gnorm_f = torch.nn.utils.clip_grad_norm_(future_params, args.grad_clip, **_clip_kw)
+                    gnorm_a = torch.nn.utils.clip_grad_norm_(action_params, args.grad_clip, **_clip_kw)
+                    opt.step()
+                    if ema is not None:
+                        ema.update(model)
+                else:
+                    opt.zero_grad(set_to_none=True)
+                    gnorm_f = torch.zeros((), device=device, dtype=torch.float32)
+                    gnorm_a = torch.zeros((), device=device, dtype=torch.float32)
 
                 acc[0] += out["loss_F"].to(torch.float64)
                 acc[1] += out["loss_F_pair_sum"].to(torch.float64)
@@ -1751,6 +1774,7 @@ def main() -> None:
                 acc[16] += out["loss_A_p0_tail5_sum"].to(torch.float64)
                 acc[17] += out["n_act_p0_head5"].to(torch.float64)
                 acc[18] += out["n_act_p0_tail5"].to(torch.float64)
+                acc[19] += out["n_f_valid"].to(torch.float64)
                 dp_cum[0] += out["n_pair0"].to(torch.float64)
                 dp_cum[1] += out["n_act_p0"].to(torch.float64)
                 dp_cum[2] += out["n_pair5"].to(torch.float64)
@@ -1764,7 +1788,7 @@ def main() -> None:
                     dist.all_reduce(g_acc, op=dist.ReduceOp.SUM)
                     if rank == 0:
                         lF_m = float(g_acc[0].item()) / max(1.0, float(g_acc[7].item()))
-                        lFp_m = float(g_acc[1].item()) / max(1.0, float(g_acc[5].item()))
+                        lFp_m = float(g_acc[1].item()) / max(1.0, float(g_acc[19].item()))
                         lA_m = float(g_acc[3].item()) / max(1.0, float(g_acc[5].item()))
                         gf_m = float(gnorm_f_acc.item()) / max(1, gnorm_n)
                         ga_m = float(gnorm_a_acc.item()) / max(1, gnorm_n)

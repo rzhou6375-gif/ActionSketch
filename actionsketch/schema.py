@@ -78,14 +78,35 @@ TAU_MAX_FP32: float = float(np.nextafter(np.float32(1.0), np.float32(0.0)))
 MID1_EULER_CANONICAL_GRID: str = "k4_front"
 MID1_EULER_EVAL_TIMES: Tuple[float, ...] = (0.0, 0.125, 0.25, 0.625)
 
-CORE_SOURCE_FILES_V8: Tuple[str, ...] = (
+TRAIN_SOURCE_FILES_V8: Tuple[str, ...] = (
     "actionsketch/schema.py",
     "actionsketch/ttok.py",
     "actionsketch/model.py",
     "actionsketch/losses.py",
     "actionsketch/calvin_dataset.py",
     "scripts/train_af.py",
+)
+EVAL_SOURCE_FILES_V8: Tuple[str, ...] = (
+    "actionsketch/schema.py",
+    "actionsketch/ttok.py",
+    "actionsketch/model.py",
+    "actionsketch/gripper.py",
+    "actionsketch/frontends.py",
+    "actionsketch/eval_utils.py",
     "scripts/eval_calvin.py",
+)
+CORE_SOURCE_FILES_V8: Tuple[str, ...] = TRAIN_SOURCE_FILES_V8
+
+FROZEN_PREDECESSOR_V31_SOURCE_SHAS_V8: Tuple[Dict[str, str], ...] = (
+    {
+        "actionsketch/schema.py": "be2b228ba7994d439b64e4a8bfcde074ec8f19f5140f3221705b29f800e23afb",
+        "actionsketch/calvin_dataset.py": "0e11af509004c5b4254cc3adf773039404d70ed3811061511c42fe3f556c724b",
+        "actionsketch/ttok.py": "3d0524a41ad6a1253290d015bea8a4c4191ffdf0f09eb09ca292eb9a17c0fa94",
+        "actionsketch/model.py": "4c4fd803a22130010e4cccb2910ae696748c55d0c13c7d586389a75d1aeab23c",
+        "actionsketch/losses.py": "944a9abddb8274135601d9a732c7c5530b800f1c07e0d9e6dba47457e30f95bd",
+        "scripts/train_af.py": "e89bd0dcda1e0139e76d05994ca15b260010472342b3b68629538dbfbfa6562f",
+        "scripts/eval_calvin.py": "f5a4d6d52e2b0a9b7e9819f934e1bbdda04edb8220b1fbbcbc3ed5946d024123",
+    },
 )
 
 SCHEMA_SPEC_V8: Dict[str, Any] = {
@@ -122,16 +143,33 @@ def enforce_no_tf32_strict() -> None:
         )
 
 
-def compute_source_files_sha256_v8(script_dir: Path) -> Dict[str, str]:
+def _hash_source_file_list_lf(script_dir: Path, files: Tuple[str, ...]) -> Dict[str, str]:
     root = Path(script_dir).resolve()
     if not (root / "actionsketch").is_dir() and (root.parent / "actionsketch").is_dir():
         root = root.parent
     out: Dict[str, str] = {}
-    for fn in CORE_SOURCE_FILES_V8:
+    for fn in files:
         p = root / fn
         if p.is_file():
-            out[fn] = hashlib.sha256(p.read_bytes()).hexdigest()
+            raw = p.read_bytes().replace(b"\r\n", b"\n")
+            out[fn] = hashlib.sha256(raw).hexdigest()
     return out
+
+
+def compute_source_files_sha256_v8(script_dir: Path) -> Dict[str, str]:
+    return _hash_source_file_list_lf(script_dir, TRAIN_SOURCE_FILES_V8)
+
+
+def compute_eval_source_files_sha256_v8(script_dir: Path) -> Dict[str, str]:
+    return _hash_source_file_list_lf(script_dir, EVAL_SOURCE_FILES_V8)
+
+
+def is_accepted_completed_af_source_sha256_v8(ck_source_sha: Any, script_dir: Path) -> bool:
+    if not isinstance(ck_source_sha, dict) or not ck_source_sha:
+        return False
+    if ck_source_sha == compute_source_files_sha256_v8(script_dir):
+        return True
+    return any(ck_source_sha == frozen for frozen in FROZEN_PREDECESSOR_V31_SOURCE_SHAS_V8)
 
 
 def sinusoidal_1d_fp64(

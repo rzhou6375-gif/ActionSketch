@@ -59,6 +59,7 @@ from actionsketch.gripper import (
     GripperDualPhaseLossWrapper,
     SEED_ALGO_VERSION_V2,
     SEED_ALGO_VERSION_V3,
+    af_ode_contract_v2_matches,
     build_af_ode_contract_v2_for_gripper,
     build_af_ode_contract_v3_online_for_gripper,
     build_gripper_optimizer_param_groups,
@@ -1411,13 +1412,24 @@ def evaluate_dual_phase_holdout_u3_online(
             "bce_p0_sum": 0.0, "bce_p0_head5_sum": 0.0, "bce_p5_sum": 0.0,
             "slots_p0": 0, "slots_p0_head5": 0, "slots_p5": 0,
             "fixed_p0": 0, "broken_p0": 0, "fixed_p5": 0, "broken_p5": 0,
+            "n_windows_p0": 0, "n_windows_p5": 0,
+            "n_locked_slots_p0": 0, "n_locked_slots_p5": 0,
+            "n_locked_wrong_p0": 0, "n_locked_wrong_p5": 0,
+            "unlocked_fixed_p0": 0, "unlocked_broken_p0": 0,
+            "unlocked_fixed_p5": 0, "unlocked_broken_p5": 0,
             "n_highconf_violations": 0, "dp_infeasible": 0, "n_b1_infeasible": 0, "n_forced_projection": 0,
+            "n_multiflip_out": 0,
         }
         for tag in g_models_by_tag
     }
     dp_only_acc = {
         "fixed_p0": 0, "broken_p0": 0, "fixed_p5": 0, "broken_p5": 0,
-        "n_b1_infeasible": 0, "n_forced_projection": 0,
+        "n_windows_p0": 0, "n_windows_p5": 0,
+        "n_locked_slots_p0": 0, "n_locked_slots_p5": 0,
+        "n_locked_wrong_p0": 0, "n_locked_wrong_p5": 0,
+        "unlocked_fixed_p0": 0, "unlocked_broken_p0": 0,
+        "unlocked_fixed_p5": 0, "unlocked_broken_p5": 0,
+        "dp_infeasible": 0, "n_b1_infeasible": 0, "n_forced_projection": 0, "n_multiflip_out": 0,
     }
     ho_af_l1_p0 = 0.0
     ho_af_cnt_p0 = 0.0
@@ -1495,12 +1507,27 @@ def evaluate_dual_phase_holdout_u3_online(
             ell5_ref = compute_ell_g_prior_from_p_open_fp64(po5)
             d0_u, dst0 = decode_grip_exec5_unanchored_fp64(ell0_ref, ell0_ref, gd0_full, mode="dp", margin_m=dp_margin, tau_g=tau_g, bound_c=4.0)
             d5_u, dst5 = decode_grip_exec5_unanchored_fp64(ell5_ref, ell5_ref, gd5, mode="dp", margin_m=dp_margin, tau_g=tau_g, bound_c=4.0)
+            dp_lock_thr = min(4.0, float(tau_g))
+            dp_l0 = ell0_ref[:, :SUFFIX_LEN].abs() >= dp_lock_thr
+            dp_l5 = ell5_ref.abs() >= dp_lock_thr
+            dp_only_acc["n_windows_p0"] += int(B)
+            dp_only_acc["n_windows_p5"] += int(B)
+            dp_only_acc["n_locked_slots_p0"] += int(dp_l0.sum().item())
+            dp_only_acc["n_locked_slots_p5"] += int(dp_l5.sum().item())
+            dp_only_acc["n_locked_wrong_p0"] += int((dp_l0 & (gd0_exec != gs0_exec)).sum().item())
+            dp_only_acc["n_locked_wrong_p5"] += int((dp_l5 & (gd5 != gs5)).sum().item())
+            dp_only_acc["unlocked_fixed_p0"] += int(((~dp_l0) & (gd0_exec != gs0_exec) & (d0_u == gs0_exec)).sum().item())
+            dp_only_acc["unlocked_broken_p0"] += int(((~dp_l0) & (gd0_exec == gs0_exec) & (d0_u != gs0_exec)).sum().item())
+            dp_only_acc["unlocked_fixed_p5"] += int(((~dp_l5) & (gd5 != gs5) & (d5_u == gs5)).sum().item())
+            dp_only_acc["unlocked_broken_p5"] += int(((~dp_l5) & (gd5 == gs5) & (d5_u != gs5)).sum().item())
             dp_only_acc["fixed_p0"] += int(((gd0_exec != gs0_exec) & (d0_u == gs0_exec)).sum().item())
             dp_only_acc["broken_p0"] += int(((gd0_exec == gs0_exec) & (d0_u != gs0_exec)).sum().item())
             dp_only_acc["fixed_p5"] += int(((gd5 != gs5) & (d5_u == gs5)).sum().item())
             dp_only_acc["broken_p5"] += int(((gd5 == gs5) & (d5_u != gs5)).sum().item())
+            dp_only_acc["dp_infeasible"] += int(dst0["dp_infeasible"]) + int(dst5["dp_infeasible"])
             dp_only_acc["n_b1_infeasible"] += int(dst0["n_b1_infeasible"]) + int(dst5["n_b1_infeasible"])
             dp_only_acc["n_forced_projection"] += int(dst0["n_forced_projection"]) + int(dst5["n_forced_projection"])
+            dp_only_acc["n_multiflip_out"] += int(dst0["n_multiflip_out"]) + int(dst5["n_multiflip_out"])
 
             of0, wv0 = extract_open_frac_fp64_to_fp32(batch["state7_t0_f64"].to(device), batch["state7_t0_valid"].to(device))
             of5, wv5 = extract_open_frac_fp64_to_fp32(batch["state7_t5_f64"].to(device), batch["state7_t5_valid"].to(device))
@@ -1524,6 +1551,19 @@ def evaluate_dual_phase_holdout_u3_online(
                 g5_pred, st5_d = decode_grip_exec5_unanchored_fp64(zg5, ell5, gd5, mode="dp", margin_m=dp_margin, tau_g=tau_g, bound_c=gm.cfg.bound_c)
 
                 a = acc[tag]
+                g_lock_thr = min(float(gm.cfg.bound_c), float(tau_g))
+                gl0 = ell0[:, :SUFFIX_LEN].abs() >= g_lock_thr
+                gl5 = ell5.abs() >= g_lock_thr
+                a["n_windows_p0"] += int(B)
+                a["n_windows_p5"] += int(B)
+                a["n_locked_slots_p0"] += int(gl0.sum().item())
+                a["n_locked_slots_p5"] += int(gl5.sum().item())
+                a["n_locked_wrong_p0"] += int((gl0 & (gd0_exec != gs0_exec)).sum().item())
+                a["n_locked_wrong_p5"] += int((gl5 & (gd5 != gs5)).sum().item())
+                a["unlocked_fixed_p0"] += int(((~gl0) & (gd0_exec != gs0_exec) & (g0_pred == gs0_exec)).sum().item())
+                a["unlocked_broken_p0"] += int(((~gl0) & (gd0_exec == gs0_exec) & (g0_pred != gs0_exec)).sum().item())
+                a["unlocked_fixed_p5"] += int(((~gl5) & (gd5 != gs5) & (g5_pred == gs5)).sum().item())
+                a["unlocked_broken_p5"] += int(((~gl5) & (gd5 == gs5) & (g5_pred != gs5)).sum().item())
                 a["bce_p0_sum"] += float(F.binary_cross_entropy_with_logits(zg0.float(), y0_full, reduction="sum").item())
                 a["bce_p0_head5_sum"] += float(F.binary_cross_entropy_with_logits(zg0[:, :SUFFIX_LEN].float(), y0_exec, reduction="sum").item())
                 a["bce_p5_sum"] += float(F.binary_cross_entropy_with_logits(zg5.float(), y5, reduction="sum").item())
@@ -1534,7 +1574,7 @@ def evaluate_dual_phase_holdout_u3_online(
                 a["broken_p0"] += int(((gd0_exec == gs0_exec) & (g0_pred != gs0_exec)).sum().item())
                 a["fixed_p5"] += int(((gd5 != gs5) & (g5_pred == gs5)).sum().item())
                 a["broken_p5"] += int(((gd5 == gs5) & (g5_pred != gs5)).sum().item())
-                for k in ("n_highconf_violations", "dp_infeasible", "n_b1_infeasible", "n_forced_projection"):
+                for k in ("n_highconf_violations", "dp_infeasible", "n_b1_infeasible", "n_forced_projection", "n_multiflip_out"):
                     a[k] += int(st0_d[k]) + int(st5_d[k])
     finally:
         os.close(fd)
@@ -1563,18 +1603,45 @@ def evaluate_dual_phase_holdout_u3_online(
                 "bce_p0_head5_exact": bce0_h5,
                 "bce_p5_exact": bce5,
                 "bce_total_exact": 0.5 * (bce0 + bce5),
+                "n_windows_p0": a["n_windows_p0"],
+                "n_windows_p5": a["n_windows_p5"],
+                "n_locked_slots_p0": a["n_locked_slots_p0"],
+                "n_locked_slots_p5": a["n_locked_slots_p5"],
+                "n_locked_wrong_p0": a["n_locked_wrong_p0"],
+                "n_locked_wrong_p5": a["n_locked_wrong_p5"],
+                "unlocked_fixed_p0": a["unlocked_fixed_p0"],
+                "unlocked_broken_p0": a["unlocked_broken_p0"],
+                "unlocked_fixed_p5": a["unlocked_fixed_p5"],
+                "unlocked_broken_p5": a["unlocked_broken_p5"],
                 "n_highconf_violations": a["n_highconf_violations"],
                 "dp_infeasible": a["dp_infeasible"],
                 "n_b1_infeasible": a["n_b1_infeasible"],
                 "n_forced_projection": a["n_forced_projection"],
+                "n_multiflip_out": a["n_multiflip_out"],
             }
         }
     dp_only_summary = {
+        "fixed_p0": dp_only_acc["fixed_p0"],
+        "broken_p0": dp_only_acc["broken_p0"],
+        "fixed_p5": dp_only_acc["fixed_p5"],
+        "broken_p5": dp_only_acc["broken_p5"],
         "net_fixes_p0": dp_only_acc["fixed_p0"] - dp_only_acc["broken_p0"],
         "net_fixes_p5": dp_only_acc["fixed_p5"] - dp_only_acc["broken_p5"],
         "net_fixes_total": (dp_only_acc["fixed_p0"] - dp_only_acc["broken_p0"]) + (dp_only_acc["fixed_p5"] - dp_only_acc["broken_p5"]),
+        "n_windows_p0": dp_only_acc["n_windows_p0"],
+        "n_windows_p5": dp_only_acc["n_windows_p5"],
+        "n_locked_slots_p0": dp_only_acc["n_locked_slots_p0"],
+        "n_locked_slots_p5": dp_only_acc["n_locked_slots_p5"],
+        "n_locked_wrong_p0": dp_only_acc["n_locked_wrong_p0"],
+        "n_locked_wrong_p5": dp_only_acc["n_locked_wrong_p5"],
+        "unlocked_fixed_p0": dp_only_acc["unlocked_fixed_p0"],
+        "unlocked_broken_p0": dp_only_acc["unlocked_broken_p0"],
+        "unlocked_fixed_p5": dp_only_acc["unlocked_fixed_p5"],
+        "unlocked_broken_p5": dp_only_acc["unlocked_broken_p5"],
+        "dp_infeasible": dp_only_acc["dp_infeasible"],
         "n_b1_infeasible": dp_only_acc["n_b1_infeasible"],
         "n_forced_projection": dp_only_acc["n_forced_projection"],
+        "n_multiflip_out": dp_only_acc["n_multiflip_out"],
     }
     is_pure_full = len(store.base.holdout_window_indices) == 0
     ho_mae_p0 = ho_af_l1_p0 / max(1.0, ho_af_cnt_p0)
@@ -1598,6 +1665,28 @@ def evaluate_dual_phase_holdout_u3_online(
         "checkpoints": out_ckpts,
     }
     return res_doc, ho_mae_p0, ho_mae_p5
+
+
+def _verify_ckpt_buffers(model: torch.nn.Module, ck_model_sd: Any, label: str) -> None:
+    if not isinstance(ck_model_sd, dict):
+        raise KeyError(f"{label} checkpoint missing model state_dict for persisted buffer check!")
+    persisted_bufs = set(model.state_dict().keys()) - {k for k, _ in model.named_parameters()}
+    for bname, buf in model.named_buffers():
+        if bname not in persisted_bufs:
+            continue
+        if bname not in ck_model_sd:
+            raise KeyError(f"{label} checkpoint missing persisted buffer {bname!r}!")
+        bv = ck_model_sd[bname]
+        if tuple(bv.shape) != tuple(buf.shape):
+            raise ValueError(f"{label} buffer shape mismatch for {bname!r}: {tuple(bv.shape)} != {tuple(buf.shape)}")
+        if bv.is_floating_point():
+            if not torch.isfinite(bv).all():
+                raise ValueError(f"{label} non-finite buffer {bname!r}!")
+            if not torch.allclose(bv.to(dtype=buf.dtype, device="cpu"), buf.detach().cpu(), rtol=0.0, atol=1e-6):
+                raise ValueError(f"{label} persisted buffer {bname!r} diverged from model config!")
+        else:
+            if not torch.equal(bv.to(dtype=buf.dtype, device="cpu"), buf.detach().cpu()):
+                raise ValueError(f"{label} persisted non-float buffer {bname!r} diverged from model config!")
 
 
 def main() -> None:
@@ -1644,6 +1733,7 @@ def main() -> None:
     ap.add_argument("--save-fracs", type=str, default="")
     ap.add_argument("--seed", type=int, default=2026)
     ap.add_argument("--deterministic-train", type=int, default=1, choices=(0, 1))
+    ap.add_argument("--eval-only-existing-ckpts", type=int, default=0, choices=(0, 1))
     ap.add_argument("--log-every", type=int, default=100)
     args = ap.parse_args()
 
@@ -1655,6 +1745,12 @@ def main() -> None:
         raise ValueError(f"--static-view-drop must be in [0, 1], got {args.static_view_drop!r}!")
     if bool(args.u3_online) and bool(args.build_c1_cache_only):
         raise ValueError("--u3-online 1 does not use C1 disk cache and cannot combine with --build-c1-cache-only 1!")
+    if bool(args.u3_online) and bool(args.use_proprio_width):
+        raise ValueError("--u3-online 1 forbids --use-proprio-width 1 (V3.1 G is strictly zero-proprioception)!")
+    if bool(args.eval_only_existing_ckpts) and (not bool(args.u3_online)):
+        raise ValueError("--eval-only-existing-ckpts 1 requires --u3-online 1!")
+    if bool(args.eval_only_existing_ckpts) and bool(args.build_c1_cache_only):
+        raise ValueError("--eval-only-existing-ckpts 1 cannot combine with --build-c1-cache-only 1!")
 
     if int(args.epochs) not in (1, 2):
         raise ValueError(f"--epochs must be in {{1, 2}} (6-group seed domain), got {args.epochs!r}!")
@@ -1708,8 +1804,11 @@ def main() -> None:
     if hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
         torch.backends.cuda.enable_cudnn_sdp(False)
 
-    dist.init_process_group(backend="nccl", timeout=datetime.timedelta(minutes=120))
-    dist_active = True
+    use_dist = (not bool(args.eval_only_existing_ckpts)) or ("RANK" in os.environ and "WORLD_SIZE" in os.environ)
+    dist_active = False
+    if use_dist:
+        dist.init_process_group(backend="nccl", timeout=datetime.timedelta(minutes=120))
+        dist_active = True
     try:
         from actionsketch.ckpt_io import stage_ckpt_for_load
 
@@ -1753,6 +1852,7 @@ def main() -> None:
         if c1_refine_p5:
             validate_af_ckpt_for_paired_p5(af_ck, af_cfg)
         af_model = AFv8PairedBridgeFlowModel(af_cfg).to(device=device, dtype=torch.float32)
+        _verify_ckpt_buffers(af_model, af_ck.get("model"), "AF")
         if "ema" not in af_ck or not isinstance(af_ck["ema"], dict) or "shadow" not in af_ck["ema"]:
             raise KeyError("AF checkpoint missing ema.shadow!")
         af_sh = af_ck["ema"]["shadow"]
@@ -1848,6 +1948,190 @@ def main() -> None:
         stacking_ratio_p5 = 1.0
         if use_u3_online:
             tr_win_idx, ho_win_idx = _canonical_split_indices(store, args.split)
+            if bool(args.eval_only_existing_ckpts):
+                if dist_active:
+                    dist.barrier()
+                    dist.destroy_process_group()
+                    dist_active = False
+                if rank != 0:
+                    return
+                ckpt_dir = out_dir / "checkpoints"
+                if not ckpt_dir.is_dir():
+                    raise FileNotFoundError(f"Missing existing gripper checkpoints dir: {ckpt_dir}")
+                cand_paths: List[Tuple[int, Path]] = []
+                for p in sorted(ckpt_dir.glob("gripper_v2_step_*.pt")):
+                    stem_s = p.stem.split("gripper_v2_step_")[-1]
+                    if not stem_s.isdigit():
+                        raise ValueError(f"Malformed gripper checkpoint filename: {p.name}")
+                    cand_paths.append((int(stem_s), p))
+                cand_paths.sort(key=lambda x: x[0])
+                if len(cand_paths) != len(save_fracs_parsed):
+                    raise ValueError(
+                        f"--eval-only-existing-ckpts found {len(cand_paths)} checkpoints vs expected {len(save_fracs_parsed)} from save_fracs={save_fracs_parsed}!"
+                    )
+                g_models: Dict[str, AFv8GripperRefiner] = {}
+                steps_map: Dict[str, int] = {}
+                recorded_ws_set: set[int] = set()
+                observed_bsz: Optional[int] = None
+                observed_proprio: Optional[bool] = None
+                for st_n, cp in cand_paths:
+                    staged_cp = stage_ckpt_for_load(cp)
+                    ck_g = torch.load(str(staged_cp), map_location="cpu", weights_only=False)
+                    if ck_g.get("schema_sha256") != SCHEMA_SHA256_V8:
+                        raise ValueError(f"Existing gripper ckpt {cp.name} schema_sha256 mismatch!")
+                    if ck_g.get("gripper_schema_version") != GRIPPER_SCHEMA_VERSION_V3 or (not bool(ck_g.get("u3_online", False))):
+                        raise ValueError(f"Existing gripper ckpt {cp.name} is not V3 U3-Online!")
+                    if ck_g.get("frontend_manifest") != actual_frontend_manifest:
+                        raise ValueError(f"Existing gripper ckpt {cp.name} frontend_manifest mismatch!")
+                    if ck_g.get("af_weights_sha256") != af_weights_sha256:
+                        raise ValueError(f"Existing gripper ckpt {cp.name} af_weights_sha256 mismatch!")
+                    if not af_ode_contract_v2_matches(ck_g.get("af_ode_contract"), af_ode_contract):
+                        raise ValueError(f"Existing gripper ckpt {cp.name} af_ode_contract mismatch!")
+                    if int(ck_g.get("step", -1)) != int(st_n):
+                        raise ValueError(f"Existing gripper ckpt {cp.name} internal step {ck_g.get('step')} != {st_n}!")
+                    ck_g_cfg_raw = ck_g.get("cfg") or {}
+                    ck_g_args_raw = ck_g.get("args") if isinstance(ck_g.get("args"), dict) else {}
+                    ck_proprio = bool(ck_g_cfg_raw.get("use_proprio_width", False))
+                    if ck_proprio != bool(args.use_proprio_width):
+                        raise ValueError(
+                            f"Existing gripper ckpt {cp.name} use_proprio_width={ck_proprio} != requested {bool(args.use_proprio_width)}!"
+                        )
+                    if observed_proprio is None:
+                        observed_proprio = ck_proprio
+                    elif observed_proprio != ck_proprio:
+                        raise ValueError(f"Existing gripper ckpt {cp.name} inconsistent use_proprio_width across checkpoints!")
+                    if str(ck_g_args_raw.get("alpha_aug_mode", "online_range")) != str(args.alpha_aug_mode):
+                        raise ValueError(
+                            f"Existing gripper ckpt {cp.name} alpha_aug_mode={ck_g_args_raw.get('alpha_aug_mode')!r} != {args.alpha_aug_mode!r}!"
+                        )
+                    ck_bsz = int(ck_g_args_raw.get("batch_size", args.batch_size))
+                    if observed_bsz is None:
+                        observed_bsz = ck_bsz
+                    elif observed_bsz != ck_bsz:
+                        raise ValueError(f"Existing gripper ckpt {cp.name} batch_size={ck_bsz} != {observed_bsz}!")
+                    if isinstance(ck_g.get("world_size"), int) and (not isinstance(ck_g.get("world_size"), bool)) and int(ck_g["world_size"]) >= 1:
+                        recorded_ws_set.add(int(ck_g["world_size"]))
+                    gm = AFv8GripperRefiner(AFv8GripperConfig(**ck_g["cfg"])).to(device=device, dtype=torch.float32)
+                    _verify_ckpt_buffers(gm, ck_g.get("model"), f"Existing Gripper step={st_n}")
+                    g_sh = ck_g["ema"]["shadow"]
+                    g_params = dict(gm.named_parameters())
+                    if set(g_sh.keys()) != set(g_params.keys()):
+                        raise KeyError(f"Existing gripper EMA key mismatch at step={st_n}!")
+                    with torch.no_grad():
+                        for k, p in g_params.items():
+                            gv = g_sh[k]
+                            if tuple(gv.shape) != tuple(p.shape) or gv.dtype != torch.float32 or (not torch.isfinite(gv).all()):
+                                raise ValueError(f"Invalid existing gripper EMA tensor {k} at step={st_n}!")
+                            p.copy_(gv.to(device=device, dtype=torch.float32))
+                    gm.eval().requires_grad_(False)
+                    tag = f"step_{st_n:06d}"
+                    g_models[tag] = gm
+                    steps_map[tag] = st_n
+                eff_bsz = int(observed_bsz if observed_bsz is not None else args.batch_size)
+                actual_steps = [st_n for st_n, _ in cand_paths]
+                if len(recorded_ws_set) > 1:
+                    raise ValueError(f"Existing gripper checkpoints disagree on world_size: {sorted(recorded_ws_set)}!")
+                if len(recorded_ws_set) == 1:
+                    rec_world_size = next(iter(recorded_ws_set))
+                else:
+                    matched_ws = []
+                    for cand_ws in range(1, 257):
+                        spe_c = len(tr_win_idx) // (eff_bsz * cand_ws)
+                        if spe_c <= 0:
+                            break
+                        exp_c = sorted({max(1, int(math.ceil(f * spe_c))) for f in save_fracs_parsed})
+                        if exp_c == actual_steps:
+                            matched_ws.append(cand_ws)
+                    if len(matched_ws) != 1:
+                        raise ValueError(
+                            f"Cannot uniquely infer training world_size from existing save_steps={actual_steps} "
+                            f"(n_train={len(tr_win_idx)}, bsz={eff_bsz}, matched={matched_ws})!"
+                        )
+                    rec_world_size = matched_ws[0]
+                spe_verify = len(tr_win_idx) // (eff_bsz * rec_world_size)
+                exp_steps_verify = sorted({max(1, int(math.ceil(f * spe_verify))) for f in save_fracs_parsed})
+                if actual_steps != exp_steps_verify:
+                    raise ValueError(
+                        f"Existing gripper save_steps={actual_steps} != expected {exp_steps_verify} "
+                        f"for n_train={len(tr_win_idx)}, bsz={eff_bsz}, world_size={rec_world_size}!"
+                    )
+                ho_res, ho_mae_p0, ho_mae_p5 = evaluate_dual_phase_holdout_u3_online(
+                    g_models,
+                    af_model,
+                    dino,
+                    ttok,
+                    store,
+                    wte_gpu,
+                    device,
+                    ho_win_indices=ho_win_idx,
+                    ode_grid=ODE_GRIDS_V8[args.ode_grid],
+                    ode_solver=args.ode_solver,
+                    noise_scale_f=args.noise_scale_f,
+                    noise_scale_a_p0=args.noise_scale_a_p0,
+                    noise_scale_a_p5=args.noise_scale_a_p5,
+                    refine_p0=c1_refine_p0,
+                    refine_p5=c1_refine_p5,
+                    antithetic_samples=int(args.antithetic_samples),
+                    eval_alpha_p0=(float(args.res_alpha_p0) if bool(args.refine_p0) else 0.0),
+                    eval_alpha_p5=(float(args.res_alpha_p5) if bool(args.refine_p5) else 0.0),
+                )
+                n_tr_diag = min(len(ho_win_idx), len(tr_win_idx))
+                tr_diag_pos = np.unique(np.linspace(0, len(tr_win_idx) - 1, num=n_tr_diag, dtype=np.int64))
+                tr_diag_idx = tr_win_idx[tr_diag_pos]
+                tr_mae_clean_p0, tr_mae_clean_p5 = measure_clean_af_mae_u3_online(
+                    af_model,
+                    dino,
+                    ttok,
+                    store,
+                    wte_gpu,
+                    device,
+                    win_indices=tr_diag_idx,
+                    ode_grid=ODE_GRIDS_V8[args.ode_grid],
+                    ode_solver=args.ode_solver,
+                    noise_scale_f=args.noise_scale_f,
+                    noise_scale_a_p0=args.noise_scale_a_p0,
+                    noise_scale_a_p5=args.noise_scale_a_p5,
+                    refine_p0=c1_refine_p0,
+                    refine_p5=c1_refine_p5,
+                    antithetic_samples=int(args.antithetic_samples),
+                )
+                stacking_ratio_p0 = ho_mae_p0 / max(1e-12, tr_mae_clean_p0)
+                stacking_ratio_p5 = ho_mae_p5 / max(1e-12, tr_mae_clean_p5)
+                ho_res["tr_af_mae_p0_clean"] = float(tr_mae_clean_p0)
+                ho_res["tr_af_mae_p5_clean"] = float(tr_mae_clean_p5)
+                ho_res["tr_af_mae_p0_online_aug"] = None
+                ho_res["tr_af_mae_p5_online_aug"] = None
+                ho_res["diag_backfilled_from_existing_ckpts"] = True
+                for tag, st_n in steps_map.items():
+                    ho_res["checkpoints"][tag]["step"] = st_n
+                gate = select_gripper_v2_fixed_dp_gate(
+                    eval_scope=ho_res["eval_scope"],
+                    checkpoints_res=ho_res["checkpoints"],
+                    stacking_ratio_p0=float(stacking_ratio_p0),
+                    stacking_ratio_p5=float(stacking_ratio_p5),
+                    max_stacking_mae_ratio=1.25,
+                    full_split_diag=full_split_diag,
+                    fixed_decode_key=str(ho_res["fixed_decode_key"]),
+                )
+                ho_res["stacking_ratio_p0_requested_epochs"] = float(stacking_ratio_p0)
+                ho_res["stacking_ratio_p5_requested_epochs"] = float(stacking_ratio_p5)
+                ho_res["schema_sha256"] = SCHEMA_SHA256_V8
+                ho_res["af_weights_sha256"] = af_weights_sha256
+                ho_res["af_checkpoint_file_sha256"] = af_checkpoint_file_sha256
+                ho_res["trained_file_sha256"] = {cp.name: _sha256_file_stream(cp) for _, cp in cand_paths}
+                ho_res["af_ode_contract"] = af_ode_contract
+                ho_res["use_proprio_width"] = bool(observed_proprio)
+                ho_res["alpha_aug_mode"] = str(args.alpha_aug_mode)
+                ho_res["u3_online"] = True
+                ho_res["world_size"] = int(rec_world_size)
+                ho_res["resume_capability"] = "eval_snapshot_only_restart_on_mid_epoch_interrupt"
+                ho_res["selection_gate"] = gate
+                sum_name = "gripper_v2_diag_summary.json" if full_split_diag else "gripper_v2_holdout_summary.json"
+                tmp_sum = out_dir / f".{sum_name}.tmp"
+                tmp_sum.write_text(json.dumps(ho_res, indent=2), encoding="utf-8")
+                os.replace(str(tmp_sum), str(out_dir / sum_name))
+                print(f"[Gripper v2 DIAG BACKFILL -> {sum_name}] {json.dumps(gate)}", flush=True)
+                return
             af_is_unc = str(getattr(af_cfg, "action_target_mode", "aff6_unclipped")) == "aff6_unclipped"
             if af_is_unc:
                 from actionsketch.schema import compute_aff6_phys_bounds_fp64
@@ -1941,6 +2225,8 @@ def main() -> None:
         wb_logger = None
         if rank == 0:
             ckpt_dir.mkdir(parents=True, exist_ok=True)
+            (out_dir / "gripper_v2_diag_summary.json").unlink(missing_ok=True)
+            (out_dir / "gripper_v2_holdout_summary.json").unlink(missing_ok=True)
             metrics_f = (out_dir / "metrics.jsonl").open("a", encoding="utf-8")
             wb_dir_env = os.environ.get("SWANLAB_LOG_DIR", "").strip()
             wb_logger = OptionalWandbLogger(
@@ -2162,6 +2448,8 @@ def main() -> None:
                                 "cfg": asdict(g_cfg),
                                 "args": vars(args),
                                 "step": int(g_step),
+                                "world_size": int(world_size),
+                                "resume_capability": "eval_snapshot_only_restart_on_mid_epoch_interrupt",
                                 "model": {k: v.detach().cpu().to(torch.float32) for k, v in g_model.state_dict().items()},
                                 "ema": ema.state_dict(),
                             },
@@ -2184,6 +2472,7 @@ def main() -> None:
                 staged_cp = stage_ckpt_for_load(cp)
                 ck_g = torch.load(str(staged_cp), map_location="cpu", weights_only=False)
                 gm = AFv8GripperRefiner(AFv8GripperConfig(**ck_g["cfg"])).to(device=device, dtype=torch.float32)
+                _verify_ckpt_buffers(gm, ck_g.get("model"), f"Saved Gripper step={st_n}")
                 g_sh = ck_g["ema"]["shadow"]
                 g_params = dict(gm.named_parameters())
                 if set(g_sh.keys()) != set(g_params.keys()):
@@ -2283,6 +2572,7 @@ def main() -> None:
             ho_res["alpha_aug_mode"] = str(args.alpha_aug_mode)
             ho_res["u3_online"] = bool(use_u3_online)
             ho_res["world_size"] = int(world_size)
+            ho_res["resume_capability"] = "eval_snapshot_only_restart_on_mid_epoch_interrupt"
             ho_res["selection_gate"] = gate
             sum_name = "gripper_v2_diag_summary.json" if full_split_diag else "gripper_v2_holdout_summary.json"
             tmp_sum = out_dir / f".{sum_name}.tmp"

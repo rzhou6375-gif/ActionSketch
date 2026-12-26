@@ -682,9 +682,15 @@ def af_ode_contract_v2_matches(ckpt_contract: Any, eval_contract: Any) -> bool:
                 return False
         if ckpt_contract.get("refine_p5") is not True or ckpt_contract.get("u3_online") is not True:
             return False
-        p0_rng = ckpt_contract.get("res_alpha_p0_range", [0.0, 1.0])
-        p5_rng = ckpt_contract.get("res_alpha_p5_range", [0.5, 1.2])
-        nsa_sup = ckpt_contract.get("noise_scale_a_support", [0.75, 1.0])
+        if (
+            "res_alpha_p0_range" not in ckpt_contract
+            or "res_alpha_p5_range" not in ckpt_contract
+            or "noise_scale_a_support" not in ckpt_contract
+        ):
+            return False
+        p0_rng = ckpt_contract["res_alpha_p0_range"]
+        p5_rng = ckpt_contract["res_alpha_p5_range"]
+        nsa_sup = ckpt_contract["noise_scale_a_support"]
         if (
             (not isinstance(p0_rng, list))
             or len(p0_rng) != 2

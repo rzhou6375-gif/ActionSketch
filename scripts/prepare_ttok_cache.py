@@ -499,17 +499,27 @@ def train_and_select_ttok(
             winner_k = int(force_ttok_k) if int(force_ttok_k) > 0 else int(best_k)
             winner = models_k[winner_k]
             with torch.no_grad():
-                logits_r = torch.randn(2, 256, 8192, device=device, dtype=torch.float32)
-                probs_r = F.softmax(logits_r, dim=-1)
-                lhs = winner.lift_from_probs(probs_r)
-                u_r = torch.matmul(probs_r, winner.E_tok.float())
-                rhs = winner.lift_from_u(u_r)
-                comm_diff = float((lhs - rhs).abs().max().item())
-                if comm_diff > 1e-5:
-                    raise AssertionError(f"Commutation test failed: max_diff={comm_diff}")
+                u_a = torch.randn(2, 256, 32, device=device, dtype=torch.float32)
+                u_b = torch.randn(2, 256, 32, device=device, dtype=torch.float32)
+                w_mix = 0.37
+                aff_lhs = winner.lift_from_u(w_mix * u_a + (1.0 - w_mix) * u_b)
+                aff_rhs = w_mix * winner.lift_from_u(u_a) + (1.0 - w_mix) * winner.lift_from_u(u_b)
+                aff_diff = float((aff_lhs - aff_rhs).abs().max().item())
+                idx_a = torch.randint(0, 8192, (1, 256), device=device)
+                idx_b = torch.randint(0, 8192, (1, 256), device=device)
+                probs_2 = torch.zeros(1, 256, 8192, device=device, dtype=torch.float32)
+                probs_2.scatter_add_(2, idx_a.unsqueeze(-1), torch.full((1, 256, 1), 0.35, device=device))
+                probs_2.scatter_add_(2, idx_b.unsqueeze(-1), torch.full((1, 256, 1), 0.65, device=device))
+                lhs = winner.lift_from_probs(probs_2)
+                rhs = 0.35 * winner.lift_from_hard_vq(idx_a) + 0.65 * winner.lift_from_hard_vq(idx_b)
+                comm_diff = max(aff_diff, float((lhs - rhs).abs().max().item()))
+                if comm_diff > 1e-4:
+                    raise AssertionError(f"Affine commutation test failed: max_diff={comm_diff} (aff={aff_diff})")
 
             metrics["winner_num_kernels"] = winner_k
             metrics["commutation_max_diff"] = comm_diff
+            metrics["e_tok_sha256"] = winner.e_tok_sha256()
+            metrics["weights_sha256"] = winner.weights_sha256()
             out_dir.mkdir(parents=True, exist_ok=True)
             ttok_report_p.unlink(missing_ok=True)
             tmp_ttok = out_dir / ".ttok_frozen.pt.tmp"

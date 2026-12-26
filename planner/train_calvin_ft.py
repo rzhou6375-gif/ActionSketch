@@ -343,7 +343,7 @@ def _prune_rolling_checkpoints(ckpt_root: Path, retention: int, keep_step: int |
         print(f"[CALVIN-FT-CKPT] Pruned old rolling DCP {old_d.name}", flush=True)
 
 
-def _export_hf_291(model, config, tokenizer, export_dir: Path, meta: dict, namespace_contract: dict, rank: int, torch, dist) -> None:
+def _export_hf_291(model, config, tokenizer, export_dir: Path, meta: dict, namespace_contract: dict, rank: int, torch, dist, init_dir: Path | None = None, tok_dir: Path | None = None) -> None:
     from safetensors.torch import save_file
     from torch.distributed.checkpoint.state_dict import StateDictOptions, get_model_state_dict
 
@@ -374,6 +374,15 @@ def _export_hf_291(model, config, tokenizer, export_dir: Path, meta: dict, names
             stm_p = tmp_dir / "special_tokens_map.json"
             if not stm_p.is_file():
                 stm_p.write_text(json.dumps(tokenizer.special_tokens_map, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            ct_p = tmp_dir / "chat_template.jinja"
+            if not ct_p.is_file():
+                ct_str = getattr(tokenizer, "chat_template", None)
+                if isinstance(ct_str, str) and ct_str.strip():
+                    ct_p.write_text(ct_str, encoding="utf-8")
+                elif tok_dir is not None and (Path(tok_dir) / "chat_template.jinja").is_file():
+                    shutil.copy2(Path(tok_dir) / "chat_template.jinja", ct_p)
+                elif init_dir is not None and (Path(init_dir) / "chat_template.jinja").is_file():
+                    shutil.copy2(Path(init_dir) / "chat_template.jinja", ct_p)
             save_file(clean_sd, str(tmp_dir / "model.safetensors"), metadata={"format": "pt"})
             files_manifest = {}
             for fp in sorted(tmp_dir.rglob("*")):
@@ -1068,7 +1077,7 @@ def main() -> None:
                     model, model.config, tokenizer, exp_target_dir,
                     meta=_make_export_meta(start_step, prior_successful_updates, prior_skipped_steps),
                     namespace_contract=namespace_contract,
-                    rank=rank, torch=torch, dist=dist,
+                    rank=rank, torch=torch, dist=dist, init_dir=init_dir, tok_dir=staged_tok_dir,
                 )
         primary_exp_dir = export_root / f"epoch-{primary_export_epoch}"
         if start_step == total_steps and prior_skipped_steps == 0 and prior_successful_updates == total_steps and rank == 0:
@@ -1370,11 +1379,14 @@ def main() -> None:
                     grad_dtypes = {p.grad.dtype for p in model.parameters() if p.grad is not None}
                     opt_dtypes = {v["exp_avg"].dtype for v in optimizer.state.values()}
                     ln_delta = (model.model.transformer.ln_f.weight.to_local() - ln_f_before).abs().max().item()
-                    if grad_dtypes != {torch.float32} or opt_dtypes != {torch.float32} or ln_delta <= 0.0:
-                        raise AssertionError(f"FP32 precision check failed: grad={grad_dtypes}, opt={opt_dtypes}, delta={ln_delta}")
+                    if mp_policy.reduce_dtype != reduce_dtype or grad_dtypes != {torch.float32} or opt_dtypes != {torch.float32} or ln_delta <= 0.0:
+                        raise AssertionError(
+                            f"Precision check failed: mp_reduce={mp_policy.reduce_dtype} (expected {reduce_dtype}), "
+                            f"grad={grad_dtypes}, opt={opt_dtypes}, delta={ln_delta}"
+                        )
                     fp32_update_checked = True
                     if rank == 0:
-                        print(f"[CALVIN-FT-VERIFY] FP32 master/grad/AdamW precision PASSED (ln_f_delta={ln_delta:.3e})", flush=True)
+                        print(f"[CALVIN-FT-VERIFY] FP32 master/grad/AdamW + {reduce_dtype_str} reduce precision PASSED (ln_f_delta={ln_delta:.3e})", flush=True)
 
             dt_s = time.perf_counter() - t_s0
             all_step_times.append(dt_s)
@@ -1486,7 +1498,7 @@ def main() -> None:
                         model, model.config, tokenizer, export_root / exp_name,
                         meta=_make_export_meta(committed, successful_updates, cumulative_skipped_steps),
                         namespace_contract=namespace_contract,
-                        rank=rank, torch=torch, dist=dist,
+                        rank=rank, torch=torch, dist=dist, init_dir=init_dir, tok_dir=staged_tok_dir,
                     )
             if emergency_stop:
                 if rank == 0:
@@ -1503,7 +1515,7 @@ def main() -> None:
             model, model.config, tokenizer, export_root / f"step-{final_committed:08d}",
             meta=_make_export_meta(final_committed, successful_updates, cumulative_skipped_steps),
             namespace_contract=namespace_contract,
-            rank=rank, torch=torch, dist=dist,
+            rank=rank, torch=torch, dist=dist, init_dir=init_dir, tok_dir=staged_tok_dir,
         )
 
     dist.barrier()

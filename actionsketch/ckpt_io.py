@@ -426,7 +426,7 @@ def _evict_lru_if_needed(cache_root: Path, needed_bytes: int, active_key: str) -
             for _mtime, sz, key, d in all_cands:
                 if not d.exists():
                     continue
-                if enforce_grace and (now_s - _mtime) < DEFAULT_EVICT_GRACE_S:
+                if enforce_grace and (now_s - _mtime) < DEFAULT_EVICT_GRACE_S and _entry_source_intact(meta_root, key, d.name):
                     continue
                 try:
                     free_b = shutil.disk_usage(str(cache_root)).free
@@ -442,10 +442,9 @@ def _evict_lru_if_needed(cache_root: Path, needed_bytes: int, active_key: str) -
                         continue
                     if _has_live_pin(meta_root, key):
                         continue
-                    if not _entry_source_intact(meta_root, key, d.name):
-                        continue
+                    is_orphan = not _entry_source_intact(meta_root, key, d.name)
                     lu = meta_root / f"{key}.last_used"
-                    if enforce_grace:
+                    if enforce_grace and (not is_orphan):
                         try:
                             cur_mtime = lu.stat().st_mtime if lu.exists() else d.stat().st_mtime
                         except OSError:
@@ -512,8 +511,6 @@ def prune_unpinned_cache(cache_dir: Optional[Union[str, Path]] = None) -> Tuple[
             if not got_lock:
                 continue
             if _has_live_pin(meta_root, key):
-                continue
-            if not _entry_source_intact(meta_root, key, d.name):
                 continue
             sz = _dir_size_bytes(d)
             try:

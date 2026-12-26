@@ -128,7 +128,7 @@ def _p0p5_cfg_matches_ode(a: Optional[Dict[str, Any]], b: Optional[Dict[str, Any
                     not any(abs(float(x) - s) <= 1e-9 for s in sup_vals) for x in b["noise_scale_a_support"]
                 ):
                     return False
-            p5_rng = a.get("res_alpha_p5_range", [0.5, 1.2])
+            p5_rng = a.get("res_alpha_p5_range")
             raw_b_a5 = b.get("res_alpha_p5")
             if isinstance(raw_b_a5, bool) or raw_b_a5 is None or (not isinstance(p5_rng, list)) or len(p5_rng) != 2:
                 return False
@@ -136,9 +136,9 @@ def _p0p5_cfg_matches_ode(a: Optional[Dict[str, Any]], b: Optional[Dict[str, Any
             if (not math.isfinite(vb_a5)) or vb_a5 < float(p5_rng[0]) - 1e-9 or vb_a5 > float(p5_rng[1]) + 1e-9:
                 return False
             if b.get("alpha_aug_mode") == "online_range":
-                bp0 = b.get("res_alpha_p0_range", [0.0, 1.0])
-                bp5 = b.get("res_alpha_p5_range", [0.5, 1.2])
-                ap0 = a.get("res_alpha_p0_range", [0.0, 1.0])
+                bp0 = b.get("res_alpha_p0_range")
+                bp5 = b.get("res_alpha_p5_range")
+                ap0 = a.get("res_alpha_p0_range")
                 if (
                     (not isinstance(ap0, list))
                     or (not isinstance(bp0, list))
@@ -163,7 +163,7 @@ def _p0p5_cfg_matches_ode(a: Optional[Dict[str, Any]], b: Optional[Dict[str, Any
                     return False
                 if not _nsa_covered(a.get("noise_scale_a_p0"), b.get("noise_scale_a_p0")):
                     return False
-                p0_rng = a.get("res_alpha_p0_range", [0.0, 1.0])
+                p0_rng = a.get("res_alpha_p0_range")
                 raw_b_a0 = b.get("res_alpha_p0")
                 if isinstance(raw_b_a0, bool) or raw_b_a0 is None or (not isinstance(p0_rng, list)) or len(p0_rng) != 2:
                     return False
@@ -376,7 +376,22 @@ def atomic_write_text(path: Path, text: str) -> None:
     os.replace(str(tmp), str(path))
 
 
+_SHA256_LARGE_CACHE_LOCK = threading.Lock()
+_SHA256_LARGE_CACHE: Dict[Tuple[str, int, int, int], str] = {}
+
+
 def sha256_file(path: Path, chunk_bytes: int = 8 << 20) -> str:
+    try:
+        st = path.stat()
+    except OSError:
+        st = None
+    cache_key: Optional[Tuple[str, int, int, int]] = None
+    if st is not None and int(st.st_size) >= (16 << 20):
+        cache_key = (str(path.resolve()), int(st.st_size), int(st.st_mtime_ns), int(getattr(st, "st_ino", 0)))
+        with _SHA256_LARGE_CACHE_LOCK:
+            cached = _SHA256_LARGE_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
     h = hashlib.sha256()
     with path.open("rb") as f:
         while True:
@@ -384,7 +399,11 @@ def sha256_file(path: Path, chunk_bytes: int = 8 << 20) -> str:
             if not b:
                 break
             h.update(b)
-    return h.hexdigest()
+    digest = h.hexdigest()
+    if cache_key is not None:
+        with _SHA256_LARGE_CACHE_LOCK:
+            _SHA256_LARGE_CACHE[cache_key] = digest
+    return digest
 
 
 def _is_valid_sha256(val: Any) -> bool:
@@ -1810,6 +1829,20 @@ def _load_chain_completed_map(
     expected_seed: Optional[int] = None,
     expected_decode_mode: Optional[str] = None,
 ) -> Tuple[str, Dict[int, int]]:
+    seq_sha, comp_map, _ = _load_chain_records_map(
+        eval_dir,
+        expected_seed=expected_seed,
+        expected_decode_mode=expected_decode_mode,
+    )
+    return seq_sha, comp_map
+
+
+def _load_chain_records_map(
+    eval_dir: Path,
+    *,
+    expected_seed: Optional[int] = None,
+    expected_decode_mode: Optional[str] = None,
+) -> Tuple[str, Dict[int, int], Dict[int, List[Dict[str, Any]]]]:
     sum_p = eval_dir / "SIM_SUMMARY.json"
     summary = json.loads(sum_p.read_text(encoding="utf-8"))
     run_id = str(summary.get("run_id", ""))
@@ -1820,6 +1853,7 @@ def _load_chain_completed_map(
     if not worker_files:
         raise FileNotFoundError(f"No worker JSONs for run_id={run_id} in {eval_dir}")
     out: Dict[int, int] = {}
+    tr_out: Dict[int, List[Dict[str, Any]]] = {}
     for wf in worker_files:
         doc = json.loads(wf.read_text(encoding="utf-8"))
         if doc.get("run_id") != run_id or doc.get("sequences_sha256") != seq_sha:
@@ -1843,7 +1877,10 @@ def _load_chain_completed_map(
             if not (0 <= raw_comp <= 5):
                 raise ValueError(f"Out-of-range completed={raw_comp} for chain {raw_ci} in {eval_dir}")
             out[raw_ci] = raw_comp
-    return seq_sha, out
+            raw_tr = c.get("task_results")
+            if isinstance(raw_tr, list):
+                tr_out[raw_ci] = [t for t in raw_tr if isinstance(t, dict)]
+    return seq_sha, out, tr_out
 
 
 def _validate_eval_summary_1000(
@@ -1908,15 +1945,35 @@ def _validate_eval_summary_1000(
                 raise ValueError(
                     f"[{label}] decode_mode mismatch: {summary.get('decode_mode')!r} != {expected_identity.get('decode_mode')!r}"
                 )
-            exp_ckpt = expected_identity.get("checkpoint")
-            if exp_ckpt and str(Path(str(summary.get("checkpoint", ""))).resolve()) != str(Path(str(exp_ckpt)).resolve()):
-                raise ValueError(
-                    f"[{label}] planner checkpoint mismatch: {summary.get('checkpoint')!r} != {exp_ckpt!r}"
-                )
+            exp_ghd = str(expected_identity.get("grip_hard_decode", "argmax_ge8"))
+            got_ghd = str(summary.get("grip_hard_decode", "argmax_ge8"))
+            if got_ghd != exp_ghd:
+                raise ValueError(f"[{label}] planner grip_hard_decode mismatch: {got_ghd!r} != {exp_ghd!r}")
             exp_sha = expected_identity.get("model_safetensors_sha256")
             if exp_sha and summary.get("model_safetensors_sha256") != exp_sha:
                 raise ValueError(
                     f"[{label}] planner weights SHA mismatch: {summary.get('model_safetensors_sha256')!r} != {exp_sha!r}"
+                )
+            exp_ckpt = expected_identity.get("checkpoint")
+            if exp_ckpt:
+                got_ckpt_p = Path(str(summary.get("checkpoint", "")))
+                exp_ckpt_p = Path(str(exp_ckpt))
+                if str(got_ckpt_p.resolve()) != str(exp_ckpt_p.resolve()):
+                    if not (exp_sha and got_ckpt_p.name == exp_ckpt_p.name):
+                        raise ValueError(
+                            f"[{label}] planner checkpoint mismatch: {summary.get('checkpoint')!r} != {exp_ckpt!r}"
+                        )
+        elif kind == "planner_only_af_harness":
+            mm_po = summary.get("model_meta") or {}
+            ec_po = summary.get("eval_config") or {}
+            if str(ec_po.get("eval_mode", "")) != "planner_only_p64_ge_0p5":
+                raise ValueError(f"[{label}] expected eval_mode='planner_only_p64_ge_0p5', got {ec_po.get('eval_mode')!r}")
+            if str(ec_po.get("grip_hard_decode", "")) != "p64_ge_0p5":
+                raise ValueError(f"[{label}] expected grip_hard_decode='p64_ge_0p5', got {ec_po.get('grip_hard_decode')!r}")
+            exp_p_sha = expected_identity.get("planner_weights_sha256")
+            if exp_p_sha and mm_po.get("planner_weights_sha256") != exp_p_sha:
+                raise ValueError(
+                    f"[{label}] planner_only planner_weights_sha256 mismatch: {mm_po.get('planner_weights_sha256')!r} != {exp_p_sha!r}"
                 )
         elif kind == "af":
             if int(summary.get("seed", -999999)) != int(expected_identity["seed"]):
@@ -1928,15 +1985,17 @@ def _validate_eval_summary_1000(
                 )
             mm = summary.get("model_meta") or {}
             ec = summary.get("eval_config") or {}
-            exp_af = str(Path(str(expected_identity["af_ckpt"])).resolve())
-            got_af = str(Path(str(mm.get("checkpoint", ""))).resolve()) if mm.get("checkpoint") else ""
-            if got_af != exp_af:
-                raise ValueError(f"[{label}] AF checkpoint mismatch: {got_af!r} != {exp_af!r}")
             exp_ckpt_fsha = expected_identity.get("checkpoint_file_sha256")
             if exp_ckpt_fsha:
                 got_fsha = mm.get("checkpoint_file_sha256")
                 if got_fsha != exp_ckpt_fsha:
                     raise ValueError(f"[{label}] AF checkpoint_file_sha256 mismatch: {got_fsha!r} != {exp_ckpt_fsha!r}")
+            exp_af_p = Path(str(expected_identity["af_ckpt"]))
+            got_af_raw = str(mm.get("checkpoint", "") or "")
+            got_af_p = Path(got_af_raw) if got_af_raw else None
+            if got_af_p is None or str(got_af_p.resolve()) != str(exp_af_p.resolve()):
+                if not (exp_ckpt_fsha and got_af_p is not None and got_af_p.name == exp_af_p.name):
+                    raise ValueError(f"[{label}] AF checkpoint mismatch: {got_af_raw!r} != {str(exp_af_p.resolve())!r}")
             exp_af_sha = expected_identity.get("af_weights_sha256")
             if exp_af_sha:
                 if mm.get("af_weights_sha256") != exp_af_sha:
@@ -1970,8 +2029,6 @@ def _validate_eval_summary_1000(
             got_g = str(ec.get("gripper_checkpoint", "") or "")
             if bool(exp_g) != bool(got_g):
                 raise ValueError(f"[{label}] gripper_checkpoint presence mismatch: {got_g!r} vs {exp_g!r}")
-            if exp_g and str(Path(got_g).resolve()) != str(Path(exp_g).resolve()):
-                raise ValueError(f"[{label}] gripper_checkpoint path mismatch: {got_g!r} != {exp_g!r}")
             exp_g_sha = expected_identity.get("gripper_file_sha256")
             if exp_g:
                 if ec.get("gripper_use_ema") is not True:
@@ -1982,6 +2039,9 @@ def _validate_eval_summary_1000(
                         raise ValueError(
                             f"[{label}] gripper_file_sha256 mismatch: {g_meta.get('gripper_file_sha256')!r} != {exp_g_sha!r}"
                         )
+                if str(Path(got_g).resolve()) != str(Path(exp_g).resolve()):
+                    if not (exp_g_sha and Path(got_g).name == Path(exp_g).name):
+                        raise ValueError(f"[{label}] gripper_checkpoint path mismatch: {got_g!r} != {exp_g!r}")
             if exp_g or bool(expected_identity["gripper_dp_only"]):
                 for fk in ("gripper_dp_margin", "gripper_tau_g"):
                     got_v = float(ec.get(fk, float("nan")))
@@ -1990,6 +2050,48 @@ def _validate_eval_summary_1000(
                         raise ValueError(f"[{label}] eval_config.{fk}={got_v!r} != expected {exp_v!r}")
                 if str(ec.get("gripper_decode_mode", "")) != "dp":
                     raise ValueError(f"[{label}] expected gripper_decode_mode='dp', got {ec.get('gripper_decode_mode')!r}")
+            exp_eval_src_sha = expected_identity.get("eval_source_files_sha256")
+            if exp_eval_src_sha:
+                if summary.get("eval_source_files_sha256") != exp_eval_src_sha:
+                    raise ValueError(
+                        f"[{label}] eval_source_files_sha256 mismatch: {summary.get('eval_source_files_sha256')!r} != {exp_eval_src_sha!r}"
+                    )
+            for str_k in ("sdpa_backend_eval", "soft_gate_mode", "gripper_phase_mode"):
+                if str_k in expected_identity:
+                    if str(ec.get(str_k, "")) != str(expected_identity[str_k]):
+                        raise ValueError(f"[{label}] eval_config.{str_k}={ec.get(str_k)!r} != expected {expected_identity[str_k]!r}")
+            for bool_k in (
+                "compile_ode",
+                "compile_dino",
+                "compile_planner",
+                "stale_vision",
+                "freeze_future_ode",
+                "disable_action_live_kv",
+                "disable_action_future_read",
+            ):
+                if bool_k in expected_identity:
+                    if ec.get(bool_k) is not bool(expected_identity[bool_k]):
+                        raise ValueError(f"[{label}] eval_config.{bool_k}={ec.get(bool_k)!r} != expected {expected_identity[bool_k]!r}")
+            if "antithetic_samples" in expected_identity:
+                got_as = ec.get("antithetic_samples")
+                if isinstance(got_as, bool) or (not isinstance(got_as, int)) or got_as != int(expected_identity["antithetic_samples"]):
+                    raise ValueError(
+                        f"[{label}] eval_config.antithetic_samples={got_as!r} != expected {expected_identity['antithetic_samples']!r}"
+                    )
+            if "antithetic_weight" in expected_identity:
+                got_aw = float(ec.get("antithetic_weight", float("nan")))
+                exp_aw = float(expected_identity["antithetic_weight"])
+                if (not math.isfinite(got_aw)) or abs(got_aw - exp_aw) > 1e-9:
+                    raise ValueError(f"[{label}] eval_config.antithetic_weight={got_aw!r} != expected {exp_aw!r}")
+            if "action_lambda_override" in expected_identity:
+                exp_alo = expected_identity["action_lambda_override"]
+                got_alo = ec.get("action_lambda_override")
+                if exp_alo is None:
+                    if got_alo is not None:
+                        raise ValueError(f"[{label}] eval_config.action_lambda_override={got_alo!r} != None")
+                else:
+                    if (not isinstance(got_alo, (int, float))) or isinstance(got_alo, bool) or abs(float(got_alo) - float(exp_alo)) > 1e-9:
+                        raise ValueError(f"[{label}] eval_config.action_lambda_override={got_alo!r} != {exp_alo!r}")
 
     return round(tot_comp / 1000.0, 4), tot_comp
 
@@ -2007,6 +2109,12 @@ def compute_paired_bootstrap_across_seeds(
     per_seed_delta: Dict[str, float] = {}
     ref_seq_sha: Optional[str] = None
     expected_cids: Optional[List[int]] = None
+    total_rescued_subtasks = 0
+    total_harmed_subtasks = 0
+    total_rescued_chain_pairs = 0
+    total_harmed_chain_pairs = 0
+    total_tied_chain_pairs = 0
+    shared_step_deltas: List[float] = []
     if shared_single_ref:
         if len(ref_eval_dirs) != 1:
             raise ValueError(f"shared_single_ref=True requires exactly 1 reference entry, got {len(ref_eval_dirs)}")
@@ -2024,8 +2132,8 @@ def compute_paired_bootstrap_across_seeds(
             if sk not in ref_eval_dirs:
                 raise KeyError(f"Multi-seed reference missing matching seed {sk} for paired bootstrap!")
             r_key = sk
-        c_sha, c_map = _load_chain_completed_map(Path(cand_eval_dirs[sk]))
-        r_sha, r_map = _load_chain_completed_map(Path(ref_eval_dirs[r_key]))
+        c_sha, c_map, c_tr_map = _load_chain_records_map(Path(cand_eval_dirs[sk]))
+        r_sha, r_map, r_tr_map = _load_chain_records_map(Path(ref_eval_dirs[r_key]))
         if c_sha != r_sha:
             raise ValueError(f"Sequence SHA mismatch on seed {sk}: {c_sha} != {r_sha}")
         if set(c_map.keys()) != set(r_map.keys()) or len(c_map) != 1000:
@@ -2040,6 +2148,26 @@ def compute_paired_bootstrap_across_seeds(
         elif ref_seq_sha != c_sha:
             raise ValueError("Sequence SHA changed across seeds!")
         s_diffs = np.asarray([float(c_map[ci] - r_map[ci]) for ci in cids], dtype=np.float64)
+        for ci in cids:
+            dv = int(c_map[ci] - r_map[ci])
+            if dv > 0:
+                total_rescued_chain_pairs += 1
+                total_rescued_subtasks += dv
+            elif dv < 0:
+                total_harmed_chain_pairs += 1
+                total_harmed_subtasks += (-dv)
+            else:
+                total_tied_chain_pairs += 1
+            c_trs = c_tr_map.get(ci) or []
+            r_trs = r_tr_map.get(ci) or []
+            if c_trs and r_trs:
+                c_by_si = {int(t.get("subtask_idx", -1)): t for t in c_trs if bool(t.get("success"))}
+                r_by_si = {int(t.get("subtask_idx", -1)): t for t in r_trs if bool(t.get("success"))}
+                for si_k in sorted(set(c_by_si.keys()) & set(r_by_si.keys())):
+                    cs_v = c_by_si[si_k].get("steps")
+                    rs_v = r_by_si[si_k].get("steps")
+                    if isinstance(cs_v, (int, float)) and isinstance(rs_v, (int, float)):
+                        shared_step_deltas.append(float(cs_v) - float(rs_v))
         per_seed_delta[sk] = round(float(s_diffs.mean()), 4)
         seed_diff_matrix.append(s_diffs)
     mat = np.stack(seed_diff_matrix, axis=0)
@@ -2059,6 +2187,17 @@ def compute_paired_bootstrap_across_seeds(
         "lcb95_onesided": round(float(np.percentile(means, 5.0)), 4),
         "mean_net_subtasks_per_seed": round(float(chain_cluster_diffs.sum()), 2),
         "total_net_subtasks_all_seeds": int(round(float(mat.sum()))),
+        "rescued_subtasks_all_seeds": int(total_rescued_subtasks),
+        "harmed_subtasks_all_seeds": int(total_harmed_subtasks),
+        "seed_chain_pairs_rescued_tied_harmed": [
+            int(total_rescued_chain_pairs),
+            int(total_tied_chain_pairs),
+            int(total_harmed_chain_pairs),
+        ],
+        "shared_success_subtask_pairs": int(len(shared_step_deltas)),
+        "shared_success_mean_step_delta": (
+            round(float(np.mean(shared_step_deltas)), 3) if shared_step_deltas else None
+        ),
         "chain_cluster_wins_ties_losses": [
             int((chain_cluster_diffs > 0).sum()),
             int((chain_cluster_diffs == 0).sum()),
@@ -2316,6 +2455,7 @@ def _verify_af_ckpt_integrity(
     expected_total_steps: Optional[int] = None,
     repo_dir: Optional[Path] = None,
     expected_det: Optional[bool] = None,
+    allow_source_migration: bool = False,
 ) -> bool:
     if (not ckpt_path.is_file()) or ckpt_path.stat().st_size < 1024:
         return False
@@ -2424,12 +2564,20 @@ def _verify_af_ckpt_integrity(
                 try:
                     if str(repo_dir) not in sys.path:
                         sys.path.insert(0, str(repo_dir))
-                    from actionsketch.schema import SCHEMA_SHA256_V8, compute_source_files_sha256_v8
+                    from actionsketch.schema import (
+                        SCHEMA_SHA256_V8,
+                        compute_source_files_sha256_v8,
+                        is_accepted_completed_af_source_sha256_v8,
+                    )
 
                     if ck.get("schema_sha256") != SCHEMA_SHA256_V8:
                         return False
-                    if ck.get("source_sha256") != compute_source_files_sha256_v8(repo_dir / "scripts"):
-                        return False
+                    if bool(allow_source_migration):
+                        if not is_accepted_completed_af_source_sha256_v8(ck.get("source_sha256"), repo_dir / "scripts"):
+                            return False
+                    else:
+                        if ck.get("source_sha256") != compute_source_files_sha256_v8(repo_dir / "scripts"):
+                            return False
                 except Exception:
                     return False
         if expected_spec is not None:
@@ -2646,39 +2794,44 @@ def _verified_g_files(paths: Sequence[Path], expected: dict) -> bool:
     )
 
 
-def _planner_run_matches_normative_contract(
+def _planner_contract_status(
     run_dir: Path,
     *,
     preset_path: Path,
     lr: float,
     min_lr: float,
     tseed: int,
-) -> bool:
+) -> Tuple[bool, str]:
     rc_p = run_dir / "RUN-CONTRACT.json"
     if not rc_p.is_file():
-        return False
+        return False, "missing_contract"
     try:
         rc_doc = json.loads(rc_p.read_text(encoding="utf-8"))
         rc = rc_doc.get("contract", rc_doc) if isinstance(rc_doc, dict) else None
         if not isinstance(rc, dict):
-            return False
+            return False, "read_or_schema_error"
+    except Exception:
+        return False, "read_or_schema_error"
 
-        def _exact_int(d: Dict[str, Any], k: str) -> Optional[int]:
-            v = d.get(k)
-            return v if (type(v) is int) else None
+    def _exact_int(d: Dict[str, Any], k: str) -> Optional[int]:
+        v = d.get(k)
+        return v if (type(v) is int) else None
 
-        def _exact_float(d: Dict[str, Any], k: str) -> Optional[float]:
-            v = d.get(k)
-            if isinstance(v, bool) or (not isinstance(v, (int, float))):
-                return None
-            fv = float(v)
-            return fv if math.isfinite(fv) else None
+    def _exact_float(d: Dict[str, Any], k: str) -> Optional[float]:
+        v = d.get(k)
+        if isinstance(v, bool) or (not isinstance(v, (int, float))):
+            return None
+        fv = float(v)
+        return fv if math.isfinite(fv) else None
 
+    try:
         if preset_path.is_file():
             pr = json.loads(preset_path.read_text(encoding="utf-8"))
             if "preset_sha256" in rc:
+                if not isinstance(rc.get("preset_sha256"), str):
+                    return False, "read_or_schema_error"
                 if str(rc.get("preset_sha256")) != sha256_file(preset_path):
-                    return False
+                    return False, "scientific_drift"
             tr = pr.get("training", {})
             rt = pr.get("runtime", {})
             pm = pr.get("prompt", {})
@@ -2693,55 +2846,108 @@ def _planner_run_matches_normative_contract(
             ):
                 if pr_k in tr:
                     ev = _exact_int(rc, rc_k)
-                    if ev is None or ev != int(tr[pr_k]):
-                        return False
+                    if ev is None:
+                        return False, "read_or_schema_error"
+                    if ev != int(tr[pr_k]):
+                        return False, "scientific_drift"
             for rk in ("allow_tf32", "deterministic"):
                 if rk in rt:
-                    if (rk not in rc) or (type(rc[rk]) is not bool) or (rc[rk] is not bool(rt[rk])):
-                        return False
+                    if (rk not in rc) or (type(rc[rk]) is not bool):
+                        return False, "read_or_schema_error"
+                    if rc[rk] is not bool(rt[rk]):
+                        return False, "scientific_drift"
             if "compile_blocks" in rt:
                 cb_v = rc.get("compile_blocks_effective")
-                if (type(cb_v) is not bool) or (cb_v is not bool(rt["compile_blocks"])):
-                    return False
+                if type(cb_v) is not bool:
+                    return False, "read_or_schema_error"
+                if cb_v is not bool(rt["compile_blocks"]):
+                    return False, "scientific_drift"
             if "reduce_dtype" in rt:
+                if not isinstance(rc.get("reduce_dtype"), str):
+                    return False, "read_or_schema_error"
                 if str(rc.get("reduce_dtype", "")) != str(rt["reduce_dtype"]):
-                    return False
+                    return False, "scientific_drift"
             if "state_dropout" in pm:
                 sd_v = _exact_float(rc, "state_dropout")
-                if sd_v is None or abs(sd_v - float(pm["state_dropout"])) > 1e-12:
-                    return False
+                if sd_v is None:
+                    return False, "read_or_schema_error"
+                if abs(sd_v - float(pm["state_dropout"])) > 1e-12:
+                    return False, "scientific_drift"
             if isinstance(dc, dict) and dc:
                 rc_dc = rc.get("dccm")
                 if not isinstance(rc_dc, dict):
-                    return False
+                    return False, "read_or_schema_error"
                 for dk in ("coupling_budget", "interior_share", "alpha_interior", "alpha_boundary", "min_noise_scale", "min_simplex_weight"):
                     if dk in dc:
                         key = "coupling_budget_lambda" if dk == "coupling_budget" else dk
                         if key != dk and dk in rc_dc and key in rc_dc:
-                            if _exact_float(rc_dc, dk) != _exact_float(rc_dc, key):
-                                return False
+                            v_short = _exact_float(rc_dc, dk)
+                            v_long = _exact_float(rc_dc, key)
+                            if v_short is None or v_long is None or abs(v_short - v_long) > 1e-12:
+                                return False, "read_or_schema_error"
                         dv = _exact_float(rc_dc, key if key in rc_dc else dk)
-                        if dv is None or abs(dv - float(dc[dk])) > 1e-12:
-                            return False
-                if "loss_mode" in dc and str(rc_dc.get("loss_mode", "")) != str(dc["loss_mode"]):
-                    return False
+                        if dv is None:
+                            return False, "read_or_schema_error"
+                        if abs(dv - float(dc[dk])) > 1e-12:
+                            return False, "scientific_drift"
+                if "loss_mode" in dc:
+                    if not isinstance(rc_dc.get("loss_mode"), str):
+                        return False, "read_or_schema_error"
+                    if str(rc_dc.get("loss_mode", "")) != str(dc["loss_mode"]):
+                        return False, "scientific_drift"
                 for bk in ("radial_beta_a", "radial_beta_b"):
                     if bk in dc:
                         bv = _exact_float(rc, bk)
-                        if bv is None or abs(bv - float(dc[bk])) > 1e-12:
-                            return False
+                        if bv is None:
+                            return False, "read_or_schema_error"
+                        if abs(bv - float(dc[bk])) > 1e-12:
+                            return False, "scientific_drift"
         pk_lr = _exact_float(rc, "peak_lr")
         mn_lr = _exact_float(rc, "min_lr")
-        if pk_lr is None or abs(pk_lr - float(lr)) > 1e-12:
-            return False
-        if mn_lr is None or abs(mn_lr - float(min_lr)) > 1e-12:
-            return False
+        if pk_lr is None or mn_lr is None:
+            return False, "read_or_schema_error"
+        if abs(pk_lr - float(lr)) > 1e-12 or abs(mn_lr - float(min_lr)) > 1e-12:
+            return False, "scientific_drift"
         ts_v = _exact_int(rc, "train_seed")
-        if ts_v is None or ts_v != int(tseed):
-            return False
-        return True
+        if ts_v is None:
+            return False, "read_or_schema_error"
+        if ts_v != int(tseed):
+            return False, "scientific_drift"
+        return True, "ok"
     except Exception:
-        return False
+        return False, "read_or_schema_error"
+
+
+def _planner_run_matches_normative_contract(
+    run_dir: Path,
+    *,
+    preset_path: Path,
+    lr: float,
+    min_lr: float,
+    tseed: int,
+) -> bool:
+    ok, _ = _planner_contract_status(run_dir, preset_path=preset_path, lr=lr, min_lr=min_lr, tseed=tseed)
+    return ok
+
+
+def _rebase_state_paths(obj: Any, old_root: str, new_root: str) -> Any:
+    old_n = old_root.rstrip("/\\")
+    new_n = new_root.rstrip("/\\")
+    if not old_n or old_n == new_n:
+        return obj
+    if isinstance(obj, str):
+        if obj == old_n:
+            return new_n
+        if obj.startswith(old_n + "/") or obj.startswith(old_n + "\\"):
+            rest = obj[len(old_n) + 1 :]
+            sep = "\\" if ("\\" in new_n and "/" not in new_n) else "/"
+            return new_n + sep + rest.replace("\\", sep).replace("/", sep)
+        return obj
+    if isinstance(obj, list):
+        return [_rebase_state_paths(x, old_n, new_n) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _rebase_state_paths(v, old_n, new_n) for k, v in obj.items()}
+    return obj
 
 
 def _af_candidate_spec(
@@ -2888,7 +3094,7 @@ def build_stage3_core_portfolio() -> List[Dict[str, Any]]:
     sel_env = os.environ.get("AF_STAGE3_CANDIDATES", "").strip()
     if not sel_env:
         return full_specs
-    wanted = [x.strip() for x in sel_env.split(",") if x.strip()]
+    wanted = [x.strip().lower() for x in sel_env.split(",") if x.strip()]
     by_n = {sp["name"]: sp for sp in full_specs}
     unknown = [w for w in wanted if w not in by_n]
     if unknown:
@@ -3568,11 +3774,25 @@ class ActionSketchH100Pipeline:
                 print(f"[WARN] {msg}", flush=True)
                 st["repo_git_sha_history"].append({"utc": _utc_now(), "from": locked_sha, "to": cur_sha})
             st.setdefault("locked_repo_git_sha", cur_sha)
+            explicit_rebase = str(getattr(self.args, "rebase_work_root", "") or "").strip()
+            prev_wd = explicit_rebase or str(st.get("work_dir", "") or "").strip()
+            cur_wd = str(self.work_dir)
+            if prev_wd and prev_wd != cur_wd and (bool(explicit_rebase) or bool(getattr(self.args, "eval_deferred", False))):
+                st = _rebase_state_paths(st, prev_wd, cur_wd)
+                st["work_dir"] = cur_wd
+                st.setdefault("work_dir_rebase_history", []).append(
+                    {"utc": _utc_now(), "from": prev_wd, "to": cur_wd, "explicit": bool(explicit_rebase)}
+                )
+                atomic_write_json(self.state_path, st)
+                print(f"[REBASE] Rebased state work_dir paths: {prev_wd} -> {cur_wd}", flush=True)
+            else:
+                st.setdefault("work_dir", cur_wd)
             return st
         tag = self.args.run_tag.strip() if self.args.run_tag else f"h100_{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d_%H%M%S')}"
         st = {
             "schema_version": 4,
             "run_tag": tag,
+            "work_dir": str(self.work_dir),
             "locked_repo_git_sha": cur_sha,
             "repo_git_sha": cur_sha,
             "repo_git_sha_history": [],
@@ -4174,9 +4394,7 @@ class ActionSketchH100Pipeline:
                     resolved_cmd.append("--resume-latest")
             else:
                 if r1_dir.exists():
-                    aborted_r1 = _archive_path_safe(r1_dir, self.archive_dir, f"reclaimed_s1_{job_id}_r{reclaims}")
-                    if aborted_r1 is not None:
-                        self._prune_planner_dcp(aborted_r1, prune_exports=False)
+                    _archive_path_safe(r1_dir, self.archive_dir, f"reclaimed_s1_{job_id}_r{reclaims}")
                 resolved_cmd = [tok for tok in resolved_cmd if tok != "--resume-latest"]
 
         if reclaims > 0 and reclaim_af_dir and reclaim_af_step > 0:
@@ -6364,31 +6582,34 @@ class ActionSketchH100Pipeline:
             run_dir = self.runs_dir / "stage1_planner" / name
             ep2_dir = run_dir / "exports" / "epoch-2"
             preset_p = self.repo_dir / "configs" / "planner_calvin_ft_v1_ep2.json"
+            s1_st_ok, s1_st_reason = _planner_contract_status(
+                run_dir, preset_path=preset_p, lr=lr, min_lr=min_lr, tseed=tseed
+            )
             s1_contract_ok = (
                 (run_dir / "TRAINING-COMPLETE.json").is_file()
                 and ep2_dir.is_dir()
                 and (
-                    (not (run_dir / "RUN-CONTRACT.json").is_file() and (not preset_p.is_file()))
-                    or _planner_run_matches_normative_contract(
-                        run_dir, preset_path=preset_p, lr=lr, min_lr=min_lr, tseed=tseed
-                    )
+                    (s1_st_reason == "missing_contract" and (not preset_p.is_file()))
+                    or s1_st_ok
                 )
             )
             if not s1_contract_ok:
                 if (run_dir / "TRAINING-COMPLETE.json").is_file():
-                    print(f"[Stage 1 CONTRACT DRIFT] Archiving stale planner run {run_dir} (RUN-CONTRACT mismatch).", flush=True)
-                    _archive_path_safe(run_dir, self.archive_dir, f"contract_drift_s1_{name}")
+                    print(
+                        f"[Stage 1 CONTRACT STATUS={s1_st_reason}] Archiving stale planner run {run_dir} (preserving DCP in archive).",
+                        flush=True,
+                    )
+                    _archive_path_safe(run_dir, self.archive_dir, f"contract_{s1_st_reason}_s1_{name}")
                 has_valid_dcp = _has_valid_completed_planner_dcp(run_dir, int(self.slot_size), archive_root=self.archive_dir)
-                if has_valid_dcp and preset_p.is_file() and (
-                    not _planner_run_matches_normative_contract(
+                if has_valid_dcp and preset_p.is_file():
+                    dcp_ok, dcp_reason = _planner_contract_status(
                         run_dir, preset_path=preset_p, lr=lr, min_lr=min_lr, tseed=tseed
                     )
-                ):
-                    has_valid_dcp = False
+                    if not dcp_ok:
+                        print(f"[Stage 1 DCP CONTRACT STATUS={dcp_reason}] Refusing incompatible DCP resume at {run_dir}.", flush=True)
+                        has_valid_dcp = False
                 if run_dir.exists() and (not has_valid_dcp or (run_dir / "TRAINING-DEGRADED-COMPLETE.json").is_file()):
-                    aborted_dst = _archive_path_safe(run_dir, self.archive_dir, f"aborted_s1_{name}")
-                    if aborted_dst is not None:
-                        self._prune_planner_dcp(aborted_dst, prune_exports=False)
+                    _archive_path_safe(run_dir, self.archive_dir, f"aborted_s1_{name}")
                     has_valid_dcp = False
                 cmd_tail = [
                     "-m", "planner.train_calvin_ft",
@@ -6420,8 +6641,16 @@ class ActionSketchH100Pipeline:
                 )
             if not ep2_dir.is_dir():
                 raise FileNotFoundError(f"Expected epoch-2 export at {ep2_dir}")
-            self._prune_planner_dcp(run_dir, prune_exports=False)
+            for _req_ep2 in ("COMPLETED.json", "config.json", "model.safetensors"):
+                if not (ep2_dir / _req_ep2).is_file():
+                    raise FileNotFoundError(f"Verified Planner export missing {_req_ep2} under {ep2_dir}; preserving DCP.")
             planner_weights_sha = _read_planner_export_weights_sha(ep2_dir)
+            actual_ep2_sha = sha256_file(ep2_dir / "model.safetensors")
+            if actual_ep2_sha != planner_weights_sha:
+                raise RuntimeError(
+                    f"Planner export model.safetensors SHA mismatch ({actual_ep2_sha} != {planner_weights_sha}); preserving DCP."
+                )
+            self._prune_planner_dcp(run_dir, prune_exports=False)
             ensure_symlink_or_replace(
                 ep2_dir,
                 self.repo_dir / "checkpoints" / "planner_calvin",
@@ -6441,8 +6670,18 @@ class ActionSketchH100Pipeline:
                     "locked_total_completed": None,
                 }
             )
+            s1_to_uploads: List[Tuple[Path, str]] = [
+                (ep2_dir / "COMPLETED.json", "checkpoints/planner_locked/COMPLETED.json"),
+                (ep2_dir / "config.json", "checkpoints/planner_locked/config.json"),
+            ]
+            if bool(self.args.upload_planner_weights):
+                for fn in FALLBACK_PLANNER_FILES:
+                    fp = ep2_dir / fn
+                    if fp.is_file() and fn not in ("COMPLETED.json", "config.json"):
+                        s1_to_uploads.append((fp, f"checkpoints/planner_locked/{fn}"))
             self._save_and_report(
-                f"Stage 1 TRAIN-ONLY LOCKED {name} (sha={planner_weights_sha[:12]}; CALVIN eval deferred)"
+                f"Stage 1 TRAIN-ONLY LOCKED {name} (sha={planner_weights_sha[:12]}; CALVIN eval deferred)",
+                extra_uploads=s1_to_uploads,
             )
             self._log_wandb_summary(
                 run_name="stage1_train_only",
@@ -6519,10 +6758,43 @@ class ActionSketchH100Pipeline:
                     and l_tot_i >= 4550
                 )
             ):
-                print(
-                    f"[Stage 1] Already locked planner: {self.state['stage1']['locked_planner_ckpt']} (avg_len={l_avg:.4f})",
-                    flush=True,
+                l_ep2 = Path(self.state["stage1"]["locked_planner_ckpt"])
+                l_ev_dir_str = str(self.state["stage1"].get("locked_eval_dir", "") or "")
+                l_ev_dir = Path(l_ev_dir_str) if l_ev_dir_str else None
+                eval_verified_ok = False
+                if l_ev_dir is not None and (l_ev_dir / "SIM_SUMMARY.json").is_file():
+                    try:
+                        v_avg, v_tot = _validate_eval_summary_1000(
+                            json.loads((l_ev_dir / "SIM_SUMMARY.json").read_text(encoding="utf-8")),
+                            f"stage1_resume_{l_name}",
+                            eval_dir=l_ev_dir,
+                            expected_sequences_sha=self._canonical_sequences_sha(),
+                            expected_identity=self._planner_eval_identity(l_ep2),
+                        )
+                        if v_tot == l_tot_i:
+                            eval_verified_ok = True
+                    except Exception as ev_exc:
+                        print(f"[Stage 1 RESUME] Locked eval summary invalid/corrupt ({ev_exc}); re-evaluating Planner only.", flush=True)
+                if eval_verified_ok:
+                    print(
+                        f"[Stage 1] Already locked planner: {self.state['stage1']['locked_planner_ckpt']} (avg_len={l_avg:.4f})",
+                        flush=True,
+                    )
+                    return
+                re_eval_dir = l_ev_dir if l_ev_dir is not None else (l_ep2.parents[1] / "eval_1step_direct_ep2")
+                if re_eval_dir.exists():
+                    _archive_path_safe(re_eval_dir, self.archive_dir, f"corrupt_s1_eval_{l_name}")
+                re_avg, re_tot, _ = self._eval_planner_1step(l_ep2, re_eval_dir, tag=l_name)
+                if re_tot < min_comp:
+                    raise RuntimeError(f"Re-eval of locked planner {l_name} scored {re_avg:.4f} (< {min_comp / 1000.0:.3f} floor).")
+                self.state["stage1"].update(
+                    {
+                        "locked_eval_dir": str(re_eval_dir),
+                        "locked_avg_len": re_avg,
+                        "locked_total_completed": re_tot,
+                    }
                 )
+                self._save_and_report(f"Stage 1 re-evaluated locked planner {l_name}: total={re_tot}/5000 avg_len={re_avg:.4f}")
                 return
             if getattr(self.args, "eval_deferred", False):
                 raise RuntimeError("Deferred evaluation cannot retrain an unlocked Planner")
@@ -6596,26 +6868,26 @@ class ActionSketchH100Pipeline:
                     run_dir = self.runs_dir / "stage1_planner" / name
                     preset_p = self.repo_dir / "configs" / "planner_calvin_ft_v1_ep2.json"
                     if (run_dir / "TRAINING-COMPLETE.json").is_file():
-                        if (
-                            (not (run_dir / "RUN-CONTRACT.json").is_file() and (not preset_p.is_file()))
-                            or _planner_run_matches_normative_contract(
-                                run_dir, preset_path=preset_p, lr=lr, min_lr=min_lr, tseed=tseed
-                            )
-                        ):
-                            continue
-                        print(f"[Stage 1 CONTRACT DRIFT] Archiving stale planner run {run_dir} (RUN-CONTRACT mismatch).", flush=True)
-                        _archive_path_safe(run_dir, self.archive_dir, f"contract_drift_s1_{name}")
-                    has_valid_dcp = _has_valid_completed_planner_dcp(run_dir, int(self.slot_size), archive_root=self.archive_dir)
-                    if has_valid_dcp and preset_p.is_file() and (
-                        not _planner_run_matches_normative_contract(
+                        s1n_ok, s1n_reason = _planner_contract_status(
                             run_dir, preset_path=preset_p, lr=lr, min_lr=min_lr, tseed=tseed
                         )
-                    ):
-                        has_valid_dcp = False
+                        if (s1n_reason == "missing_contract" and (not preset_p.is_file())) or s1n_ok:
+                            continue
+                        print(
+                            f"[Stage 1 CONTRACT STATUS={s1n_reason}] Archiving stale planner run {run_dir} (preserving DCP in archive).",
+                            flush=True,
+                        )
+                        _archive_path_safe(run_dir, self.archive_dir, f"contract_{s1n_reason}_s1_{name}")
+                    has_valid_dcp = _has_valid_completed_planner_dcp(run_dir, int(self.slot_size), archive_root=self.archive_dir)
+                    if has_valid_dcp and preset_p.is_file():
+                        dcpn_ok, dcpn_reason = _planner_contract_status(
+                            run_dir, preset_path=preset_p, lr=lr, min_lr=min_lr, tseed=tseed
+                        )
+                        if not dcpn_ok:
+                            print(f"[Stage 1 DCP CONTRACT STATUS={dcpn_reason}] Refusing incompatible DCP resume at {run_dir}.", flush=True)
+                            has_valid_dcp = False
                     if run_dir.exists() and (not has_valid_dcp or (run_dir / "TRAINING-DEGRADED-COMPLETE.json").is_file()):
-                        aborted_dst = _archive_path_safe(run_dir, self.archive_dir, f"aborted_s1_{name}")
-                        if aborted_dst is not None:
-                            self._prune_planner_dcp(aborted_dst, prune_exports=False)
+                        _archive_path_safe(run_dir, self.archive_dir, f"aborted_s1_{name}")
                         has_valid_dcp = False
                     cmd_tail = [
                         "-m", "planner.train_calvin_ft",
@@ -6682,6 +6954,15 @@ class ActionSketchH100Pipeline:
                         raise RuntimeError(f"Stage 1 training failed for {name}: {train_res[jid].get('error')}")
                     if not ep2_dir.is_dir():
                         raise FileNotFoundError(f"Expected epoch-2 export at {ep2_dir}")
+                    for _req_ep2_n in ("COMPLETED.json", "config.json", "model.safetensors"):
+                        if not (ep2_dir / _req_ep2_n).is_file():
+                            raise FileNotFoundError(f"Verified Planner export missing {_req_ep2_n} under {ep2_dir}; preserving DCP.")
+                    _exp_ep2_n_sha = _read_planner_export_weights_sha(ep2_dir)
+                    _act_ep2_n_sha = sha256_file(ep2_dir / "model.safetensors")
+                    if _act_ep2_n_sha != _exp_ep2_n_sha:
+                        raise RuntimeError(
+                            f"Planner export model.safetensors SHA mismatch ({_act_ep2_n_sha} != {_exp_ep2_n_sha}); preserving DCP."
+                        )
                     self._prune_planner_dcp(run_dir, prune_exports=False)
                     ready_for_eval.append((idx, name, lr, min_lr, tseed, run_dir, ep2_dir, eval_dir))
                     sum_p = eval_dir / "SIM_SUMMARY.json"
@@ -6883,6 +7164,64 @@ class ActionSketchH100Pipeline:
         tr_doc = json.loads(tt_rep_p.read_text(encoding="utf-8"))
         ud_doc = json.loads(ud_man_p.read_text(encoding="utf-8"))
         _check_stage2_decode_contract(pc_doc, ud_doc, exp_win)
+        pc_files_raw = pc_doc.get("file_sha256")
+        req_pc_files = ("filled_mask.npy", "row_sig_u64.npy", "arg_bins6.npy", "g_D_hard.npy", "p_open.npy", "wte_weight.pt")
+        if not isinstance(pc_files_raw, dict):
+            raise ValueError(f"planner_cache manifest missing file_sha256 map: {pc_man_p}")
+        pc_verified_shas: Dict[str, str] = {}
+        for req_fn in req_pc_files:
+            exp_fsha = pc_files_raw.get(req_fn)
+            fp_pc = planner_cache_dir / req_fn
+            if (not _is_valid_sha256(exp_fsha)) or (not fp_pc.is_file()):
+                raise ValueError(f"planner_cache missing/invalid file or SHA entry for {req_fn}: {fp_pc}")
+            actual_fsha = sha256_file(fp_pc)
+            if actual_fsha != str(exp_fsha):
+                raise ValueError(f"planner_cache payload SHA mismatch for {req_fn}: {actual_fsha} != {exp_fsha}")
+            pc_verified_shas[req_fn] = actual_fsha
+        for extra_fn, extra_sha in sorted(pc_files_raw.items()):
+            if extra_fn in pc_verified_shas:
+                continue
+            fp_ex = planner_cache_dir / str(extra_fn)
+            if (not _is_valid_sha256(extra_sha)) or (not fp_ex.is_file()) or sha256_file(fp_ex) != str(extra_sha):
+                raise ValueError(f"planner_cache extra payload SHA mismatch for {extra_fn}: {fp_ex}")
+            pc_verified_shas[str(extra_fn)] = str(extra_sha)
+        if pc_verified_shas["row_sig_u64.npy"] != str(pc_doc["row_sig_sha256"]):
+            raise ValueError("planner_cache row_sig_u64.npy actual SHA disagrees with manifest row_sig_sha256!")
+        pc_fm = pc_doc.get("frontend_manifest")
+        ud_fm = ud_doc.get("frontend_manifest")
+        if (not isinstance(pc_fm, dict)) or (not isinstance(ud_fm, dict)) or pc_fm != ud_fm:
+            raise ValueError("frontend_manifest missing or mismatch between planner_cache and uD_cache!")
+        p_ck_m = pc_fm.get("planner_ckpt")
+        p_weights_list = p_ck_m.get("weights") if isinstance(p_ck_m, dict) else None
+        pc_planner_w_sha = ""
+        if isinstance(p_weights_list, list):
+            for wf_item in p_weights_list:
+                if isinstance(wf_item, dict) and wf_item.get("name") == "model.safetensors":
+                    pc_planner_w_sha = str(wf_item.get("sha256", ""))
+                    break
+        if (not _is_valid_sha256(pc_planner_w_sha)) or (locked_planner_sha and pc_planner_w_sha != str(locked_planner_sha)):
+            raise ValueError(
+                f"planner_cache frontend_manifest planner model.safetensors SHA ({pc_planner_w_sha!r}) disagrees with locked Stage 1 Planner ({locked_planner_sha!r})!"
+            )
+        ud_etok_sha = ud_doc.get("e_tok_sha256")
+        ud_ttok_w_sha = ud_doc.get("ttok_weights_sha256")
+        if (not _is_valid_sha256(ud_etok_sha)) or (not _is_valid_sha256(ud_ttok_w_sha)):
+            raise ValueError("uD_cache_manifest missing valid e_tok_sha256 or ttok_weights_sha256!")
+        tr_etok_sha = tr_doc.get("e_tok_sha256")
+        tr_ttok_w_sha = tr_doc.get("weights_sha256")
+        if _is_valid_sha256(tr_etok_sha) and _is_valid_sha256(tr_ttok_w_sha):
+            if str(tr_etok_sha) != str(ud_etok_sha):
+                raise ValueError("e_tok_sha256 mismatch between ttok_eval_report and uD_cache!")
+            if str(tr_ttok_w_sha) != str(ud_ttok_w_sha):
+                raise ValueError("ttok_weights_sha256 mismatch between ttok_eval_report and uD_cache!")
+        else:
+            import torch
+
+            ttok_hdr = torch.load(str(ttok_p), map_location="cpu", weights_only=False)
+            if (not isinstance(ttok_hdr, dict)) or str(ttok_hdr.get("e_tok_sha256", "")) != str(ud_etok_sha):
+                raise ValueError("e_tok_sha256 mismatch between ttok_frozen.pt and uD_cache!")
+            if str(ttok_hdr.get("weights_sha256", "")) != str(ud_ttok_w_sha):
+                raise ValueError("ttok_weights_sha256 mismatch between ttok_frozen.pt and uD_cache!")
         exp_ttok_sha = tr_doc.get("ttok_file_sha256")
         if (not _is_valid_sha256(exp_ttok_sha)) or sha256_file(ttok_p) != exp_ttok_sha:
             raise ValueError("ttok_frozen.pt SHA-256 missing or disagrees with ttok_eval_report.json!")
@@ -6955,6 +7294,7 @@ class ActionSketchH100Pipeline:
                 "stage0_fingerprint": cur_s0_fp,
                 "planner_weights_sha256": locked_planner_sha,
                 "planner_cache_manifest_sha256": sha256_file(pc_man_p),
+                "planner_cache_files_sha256": pc_verified_shas,
                 "ttok_eval_report_sha256": sha256_file(tt_rep_p),
                 "ttok_file_sha256": str(exp_ttok_sha),
                 "uD_manifest_sha256": sha256_file(ud_man_p),
@@ -7170,14 +7510,34 @@ class ActionSketchH100Pipeline:
             else (sha256_file(af_ckpt) if af_ckpt.is_file() else "")
         )
         grip_file_sha = sha256_file(gripper_ckpt) if (gripper_ckpt is not None and gripper_ckpt.is_file()) else ""
+        eval_src_sha = ""
+        if (self.repo_dir / "scripts" / "eval_calvin.py").is_file() and (self.repo_dir / "actionsketch" / "schema.py").is_file():
+            if str(self.repo_dir) not in sys.path:
+                sys.path.insert(0, str(self.repo_dir))
+            from actionsketch.schema import compute_eval_source_files_sha256_v8
+
+            eval_src_sha = compute_eval_source_files_sha256_v8(self.repo_dir / "scripts")
         return {
             "kind": "af",
             "seed": int(seed),
             "seed_derivation_version": "bijective63_v2",
             "af_ckpt": str(af_ckpt.resolve()),
             "checkpoint_file_sha256": af_file_sha,
+            "eval_source_files_sha256": eval_src_sha,
             "ode_grid": "k4_front",
             "ode_solver": "euler",
+            "antithetic_samples": 1,
+            "antithetic_weight": 0.5,
+            "action_lambda_override": None,
+            "sdpa_backend_eval": "math",
+            "compile_ode": False,
+            "compile_dino": False,
+            "compile_planner": False,
+            "stale_vision": False,
+            "freeze_future_ode": False,
+            "disable_action_live_kv": False,
+            "disable_action_future_read": False,
+            "soft_gate_mode": "off",
             "refine_p0": bool(refine_p0),
             "refine_p5": bool(refine_p5),
             "res_alpha_p0": float(res_alpha_p0),
@@ -7186,6 +7546,7 @@ class ActionSketchH100Pipeline:
             "noise_scale_a_p0": float(noise_scale_a_p0),
             "noise_scale_a_p5": float(noise_scale_a_p5),
             "gripper_dp_only": bool(gripper_dp_only),
+            "gripper_phase_mode": ("p0_p5" if (gripper_ckpt is not None or bool(gripper_dp_only)) else "p5_only"),
             "gripper_ckpt": (str(gripper_ckpt.resolve()) if gripper_ckpt is not None else ""),
             "gripper_file_sha256": grip_file_sha,
             "gripper_dp_margin": float(gripper_dp_margin),
@@ -7648,6 +8009,7 @@ class ActionSketchH100Pipeline:
                             expected_total_steps=exp_st_c,
                             repo_dir=self.repo_dir,
                             expected_det=det_flag,
+                            allow_source_migration=True,
                         )
                     )
                     if live_ckpt_ok or pruned_ok:
@@ -7923,6 +8285,7 @@ class ActionSketchH100Pipeline:
                                 expected_total_steps=expected_final_step,
                                 repo_dir=self.repo_dir,
                                 expected_det=bool(getattr(self.args, "af_deterministic_train", 1)),
+                                allow_source_migration=True,
                             )
                         )
                     ):
@@ -8070,10 +8433,12 @@ class ActionSketchH100Pipeline:
                                 expected_total_steps=exp_step,
                                 repo_dir=self.repo_dir,
                                 expected_det=det_flag,
+                                allow_source_migration=True,
                             )
                         )
                     except Exception:
                         final_ok = False
+                spec_meta[-1] = (sp, run_dir, exp_step, final_ckpt, diag_p, final_ok)
                 if not final_ok:
                     train_jobs.append(
                         self._build_af_train_job(
@@ -8087,7 +8452,7 @@ class ActionSketchH100Pipeline:
             if train_jobs:
                 self._dispatch_parallel_jobs(train_jobs, batch_label="stage3_train_only_no_egl")
             trained_recs: List[Dict[str, Any]] = []
-            for sp, run_dir, exp_step, final_ckpt, diag_p in spec_meta:
+            for sp, run_dir, exp_step, final_ckpt, diag_p, was_reused in spec_meta:
                 cname = str(sp["name"])
                 if (not final_ckpt.is_file()) or (not diag_p.is_file()):
                     raise FileNotFoundError(f"Expected Stage 3 train-only AF checkpoint or diag missing for {cname}: {final_ckpt}")
@@ -8099,6 +8464,7 @@ class ActionSketchH100Pipeline:
                     expected_total_steps=exp_step,
                     repo_dir=self.repo_dir,
                     expected_det=det_flag,
+                    allow_source_migration=bool(was_reused),
                 ):
                     raise RuntimeError(f"Stage 3 train-only AF checkpoint failed integrity check: {final_ckpt}")
                 ck_sha = sha256_file(final_ckpt)
@@ -8143,8 +8509,14 @@ class ActionSketchH100Pipeline:
                     "stage3_rescue_gain_margin_locked": float(getattr(self.args, "af_rescue_gain_margin", 0.011)),
                 }
             )
+            s3_to_uploads: List[Tuple[Path, str]] = [
+                (Path(r["ckpt_path"]), f"checkpoints/stage3_train_only/{r['name']}/{Path(r['ckpt_path']).name}")
+                for r in trained_recs
+                if Path(r["ckpt_path"]).is_file()
+            ]
             self._save_and_report(
-                f"Stage 3 TRAIN-ONLY complete: trained {len(trained_recs)} AF models ({', '.join(r['name'] for r in trained_recs)}; CALVIN eval deferred)"
+                f"Stage 3 TRAIN-ONLY complete: trained {len(trained_recs)} AF models ({', '.join(r['name'] for r in trained_recs)}; CALVIN eval deferred)",
+                extra_uploads=s3_to_uploads,
             )
             self._log_wandb_summary(
                 run_name="stage3_train_only",
@@ -8303,6 +8675,7 @@ class ActionSketchH100Pipeline:
                     expected_total_steps=int(l_rec.get("expected_final_step", -1)) if isinstance(l_rec, dict) else None,
                     repo_dir=self.repo_dir,
                     expected_det=bool(getattr(self.args, "af_deterministic_train", 1)),
+                    allow_source_migration=True,
                 )
                 and (l_tot is not None and int(l_tot) >= catastrophic_subtasks)
             ):
@@ -8892,8 +9265,24 @@ class ActionSketchH100Pipeline:
                 ):
                     try:
                         _gsum_doc = json.loads(g_sum_c.read_text(encoding="utf-8"))
+                        _ck_m_to = _gsum_doc.get("checkpoints") if isinstance(_gsum_doc, dict) else None
+                        _schema_ok_to = True
+                        if (self.repo_dir / "actionsketch" / "schema.py").is_file():
+                            if str(self.repo_dir) not in sys.path:
+                                sys.path.insert(0, str(self.repo_dir))
+                            from actionsketch.schema import SCHEMA_SHA256_V8
+
+                            _schema_ok_to = (_gsum_doc.get("schema_sha256") == SCHEMA_SHA256_V8)
                         _gsum_ok = (
                             isinstance(_gsum_doc, dict)
+                            and isinstance(_ck_m_to, dict)
+                            and all(
+                                isinstance(_ck_m_to.get(f"step_{int(st):06d}"), dict)
+                                and _ck_m_to[f"step_{int(st):06d}"].get("step") == int(st)
+                                for st in expected_save_steps
+                            )
+                            and int(_gsum_doc.get("world_size", -1)) == int(self.slot_size)
+                            and _schema_ok_to
                             and _gsum_doc.get("use_proprio_width") is False
                             and _gsum_doc.get("u3_online") is True
                             and str(_gsum_doc.get("alpha_aug_mode", "")) == "online_range"
@@ -8913,6 +9302,54 @@ class ActionSketchH100Pipeline:
                     continue
                 if prev_g_ok:
                     continue
+                if (not g_sum_c.is_file()) and all(p.is_file() for p in exp_ckpts_c):
+                    try:
+                        self._run_monitored(
+                            [
+                                self.python_exe,
+                                "scripts/train_gripper.py",
+                                "--af-checkpoint", str(af_ckpt_c),
+                                "--stage1-dir", str(stage2_dir),
+                                "--ref-cache-dir", str(planner_cache_dir),
+                                "--planner-checkpoint", str(locked_planner),
+                                "--dino-dir", str(self.repo_dir / "models" / "dinov3"),
+                                "--calvin-stats-path", str(self.repo_dir / "data" / "calvin" / "CALVIN_ABC.json"),
+                                "--holdout-json-path", "",
+                                "--out-dir", str(g_cand_dir),
+                                "--refine-p0", str(int(p_cfg["refine_p0"])),
+                                "--refine-p5", str(int(p_cfg["refine_p5"])),
+                                "--res-alpha-p0", f"{float(p_cfg['res_alpha_p0']):g}",
+                                "--res-alpha-p5", f"{float(p_cfg['res_alpha_p5']):g}",
+                                "--noise-scale-f", f"{float(p_cfg['noise_scale_f']):g}",
+                                "--noise-scale-a-p0", f"{float(p_cfg['noise_scale_a_p0']):g}",
+                                "--noise-scale-a-p5", f"{float(p_cfg['noise_scale_a_p5']):g}",
+                                "--ode-grid", "k4_front",
+                                "--ode-solver", "euler",
+                                "--antithetic-samples", "1",
+                                "--split", "full",
+                                "--allow-full-split-diag", "1",
+                                "--epochs", "2",
+                                "--save-fracs", "1.0,1.5,2.0",
+                                "--use-proprio-width", "0",
+                                "--u3-online", "1",
+                                "--alpha-aug-mode", "online_range",
+                                "--deterministic-train", "1",
+                                "--eval-only-existing-ckpts", "1",
+                            ],
+                            cwd=self.repo_dir,
+                            log_path=self.logs_dir / f"stage5_backfill_diag_{cname}.log",
+                            env=self._base_env(gpu_slot=getattr(self, "gpu_slots", [["0"]])[0][:1], slot_idx=0, cache_tag_extra=f"s5_bf_{cname}"),
+                            stage_label=f"stage5_backfill_diag_{cname}",
+                            stall_timeout_s=1800.0,
+                        )
+                        if _g_writer_record(
+                            g_sum_c, str(cand.get("ckpt_sha256", "")), expected_save_steps,
+                            int(self.slot_size), p_cfg, exp_ckpts_c
+                        ):
+                            print(f"[Stage 5 TRAIN-ONLY] Backfilled missing diag summary for {cname} without retraining.", flush=True)
+                            continue
+                    except Exception as bf_exc:
+                        print(f"[Stage 5 TRAIN-ONLY WARN] Diag backfill failed for {cname} ({bf_exc}); will retrain cleanly.", flush=True)
                 if g_cand_dir.is_dir():
                     _archive_path_safe(g_cand_dir, self.archive_dir, f"stale_gripper_{cname}")
                 grip_jobs.append(
@@ -8992,21 +9429,66 @@ class ActionSketchH100Pipeline:
                     ],
                 }
             self.state["stage5_train_only_grippers"] = trained_grippers
+            def _rel_to_work(path_str: str) -> str:
+                try:
+                    return str(Path(path_str).resolve().relative_to(self.work_dir.resolve())).replace("\\", "/")
+                except Exception:
+                    return str(path_str)
+
+            pc_man_p_to = planner_cache_dir / "cache_manifest.json"
+            pc_files_to = json.loads(pc_man_p_to.read_text(encoding="utf-8")).get("file_sha256", {}) if pc_man_p_to.is_file() else {}
+            ud_npy_to = stage2_dir / "uD_cache_calvin" / "u_D.npy"
+            ud_man_to = stage2_dir / "uD_cache_calvin" / "uD_cache_manifest.json"
+            ud_sha_to = json.loads(ud_man_to.read_text(encoding="utf-8")).get("u_D_sha256", "") if ud_man_to.is_file() else ""
+            pyproj_p = self.repo_dir / "pyproject.toml"
+            cal_stats_p = self.repo_dir / "data" / "calvin" / "CALVIN_ABC.json"
+            s1_ep2_p = Path(str(self.state["stage1"]["locked_planner_ckpt"]))
+            s1_extra_shas = {
+                fn: sha256_file(s1_ep2_p / fn)
+                for fn in ("COMPLETED.json", "config.json")
+                if (s1_ep2_p / fn).is_file()
+            }
+            for cname_g, tg_rec in trained_grippers.items():
+                tg_rec["rel_g_run_dir"] = _rel_to_work(tg_rec["g_run_dir"])
+                tg_rec["rel_summary_path"] = _rel_to_work(tg_rec["summary_path"])
+                for cp_it in tg_rec["checkpoints"]:
+                    cp_it["rel_path"] = _rel_to_work(cp_it["path"])
             manifest = {
                 "mode": "train_only_no_egl",
                 "run_tag": self.state["run_tag"],
+                "work_dir": str(self.work_dir),
+                "relative_paths_root": str(self.work_dir),
                 "repo_git_sha": self._get_repo_git_sha(),
                 "completed_utc": _utc_now(),
                 "egl_fallback_reason": self.state.get("egl_fallback_reason", "explicit_train_only_no_egl"),
+                "env_deps": {
+                    "python_version": sys.version.split()[0],
+                    "pyproject_sha256": sha256_file(pyproj_p) if pyproj_p.is_file() else "",
+                },
+                "stage0_assets": {
+                    "stage0_fingerprint": self.state["stage0"].get("stage0_fingerprint", ""),
+                    "n_total_windows": int(self.state["stage0"].get("n_total_windows", 0)),
+                    "sequences_sha256": self._canonical_sequences_sha(),
+                    "calvin_stats_sha256": sha256_file(cal_stats_p) if cal_stats_p.is_file() else "",
+                },
                 "stage1_planner": {
                     "locked_name": self.state["stage1"]["locked_name"],
                     "locked_planner_ckpt": self.state["stage1"]["locked_planner_ckpt"],
+                    "rel_locked_planner_ckpt": _rel_to_work(self.state["stage1"]["locked_planner_ckpt"]),
                     "locked_planner_weights_sha256": self.state["stage1"]["locked_planner_weights_sha256"],
+                    "aux_file_sha256": s1_extra_shas,
                 },
                 "stage2_full_assets": {
                     "stage2_fingerprint": self.state["stage2"]["stage2_fingerprint"],
+                    "planner_cache_dir": str(planner_cache_dir),
+                    "rel_planner_cache_dir": _rel_to_work(str(planner_cache_dir)),
+                    "planner_cache_files_sha256": pc_files_to,
                     "ttok_path": self.state["stage2"]["ttok_path"],
+                    "rel_ttok_path": _rel_to_work(self.state["stage2"]["ttok_path"]),
                     "ttok_file_sha256": self.state["stage2"]["ttok_file_sha256"],
+                    "uD_npy_path": str(ud_npy_to),
+                    "rel_uD_npy_path": _rel_to_work(str(ud_npy_to)),
+                    "u_D_sha256": ud_sha_to,
                     "selected_k": self.state["stage2"]["selected_k"],
                     "sigma_f_full": self.state["stage2"]["sigma_f_full"],
                     "snr_ref_unclipped_full": self.state["stage2"]["snr_ref_unclipped_full"],
@@ -9016,6 +9498,7 @@ class ActionSketchH100Pipeline:
                         "name": c["name"],
                         "design_label": c["design_label"],
                         "ckpt_path": c["ckpt_path"],
+                        "rel_ckpt_path": _rel_to_work(c["ckpt_path"]),
                         "ckpt_sha256": c["ckpt_sha256"],
                         "expected_final_step": c["expected_final_step"],
                         "train_world_size": int(c.get("train_world_size") or self.slot_size),
@@ -9037,9 +9520,18 @@ class ActionSketchH100Pipeline:
                 "gripper_p0p5_cfg": dict(p_cfg),
                 "trained_candidates": list(trained_grippers.keys()),
             }
+            s5_to_uploads: List[Tuple[Path, str]] = [(manifest_p, "TRAIN_ONLY_MANIFEST.json")]
+            for cname_g, tg_rec in trained_grippers.items():
+                sp_u = Path(str(tg_rec["summary_path"]))
+                if sp_u.is_file():
+                    s5_to_uploads.append((sp_u, f"stage5_train_only/{cname_g}/{sp_u.name}"))
+                for cp_it in tg_rec["checkpoints"]:
+                    cp_u = Path(str(cp_it["path"]))
+                    if cp_u.is_file():
+                        s5_to_uploads.append((cp_u, f"checkpoints/stage5_train_only/{cname_g}/{cp_u.name}"))
             self._save_and_report(
                 f"Stage 5 TRAIN-ONLY complete: trained {len(trained_grippers)} Gripper v2 models -> {manifest_p.name}",
-                extra_uploads=[(manifest_p, "TRAIN_ONLY_MANIFEST.json")],
+                extra_uploads=s5_to_uploads,
             )
             self._log_wandb_summary(
                 run_name="stage5_train_only",
@@ -9121,9 +9613,22 @@ class ActionSketchH100Pipeline:
                 )
             except Exception:
                 win_sha_matches_rep = False
+        _dp9_prev = self.state["stage5"].get("dp_only_matched_9seed")
+        _dp9_state_ok = (
+            isinstance(_dp9_prev, dict)
+            and isinstance(win_cfg_prev, dict)
+            and ("dp_margin" in win_cfg_prev)
+            and ("tau_g" in win_cfg_prev)
+            and abs(float(_dp9_prev.get("dp_margin", -999.0)) - float(win_cfg_prev["dp_margin"])) <= 1e-9
+            and abs(float(_dp9_prev.get("tau_g", -999.0)) - float(win_cfg_prev["tau_g"])) <= 1e-9
+            and set((_dp9_prev.get("seed_scores") or {}).keys()) == expected_seed_keys
+            and set((_dp9_prev.get("seed_completed") or {}).keys()) == expected_seed_keys
+            and set((_dp9_prev.get("eval_dirs") or {}).keys()) == expected_seed_keys
+        )
         already_delivered = (
             self.state["stage5"].get("done")
             and win_sha_matches_rep
+            and _dp9_state_ok
             and set(self.state["stage5"].get("final_9seed", {}).keys()) == expected_seed_keys
             and set(self.state["stage5"].get("final_9seed_completed", {}).keys()) == expected_seed_keys
             and cur_deliv_prev in ("DELIVERY_UPLOADED", "DELIVERY_DISABLED")
@@ -9140,6 +9645,7 @@ class ActionSketchH100Pipeline:
         delivery_only_resume = False
         if (
             self.state["stage5"].get("done")
+            and _dp9_state_ok
             and (win_ckpt_prev is not None and win_ckpt_prev.is_file())
             and isinstance(win_cfg_prev, dict)
             and ("dp_margin" in win_cfg_prev)
@@ -9150,6 +9656,7 @@ class ActionSketchH100Pipeline:
             and set(self.state["stage5"].get("final_9seed_eval_dirs", {}).keys()) == expected_seed_keys
         ):
             _s5_edirs_prev = self.state["stage5"].get("final_9seed_eval_dirs") or {}
+            _dp9_edirs_prev = (_dp9_prev.get("eval_dirs") or {}) if isinstance(_dp9_prev, dict) else {}
             _exp_seq_s5 = self._canonical_sequences_sha()
             _all9_ok = True
             _v_final9: Dict[str, float] = {}
@@ -9157,7 +9664,9 @@ class ActionSketchH100Pipeline:
             for _s9 in SEEDS_9:
                 _ev9 = Path(str(_s5_edirs_prev.get(str(_s9), "")))
                 _sum9 = _ev9 / "SIM_SUMMARY.json"
-                if not _sum9.is_file():
+                _dp_ev9 = Path(str(_dp9_edirs_prev.get(str(_s9), "")))
+                _dp_sum9 = _dp_ev9 / "SIM_SUMMARY.json"
+                if (not _sum9.is_file()) or (not _dp_sum9.is_file()):
                     _all9_ok = False
                     break
                 try:
@@ -9178,6 +9687,27 @@ class ActionSketchH100Pipeline:
                             noise_scale_a_p5=float(p_cfg["noise_scale_a_p5"]),
                             gripper_ckpt=win_ckpt_prev,
                             gripper_dp_only=False,
+                            gripper_dp_margin=float(win_cfg_prev["dp_margin"]),
+                            gripper_tau_g=float(win_cfg_prev["tau_g"]),
+                        ),
+                    )
+                    _validate_eval_summary_1000(
+                        json.loads(_dp_sum9.read_text(encoding="utf-8")),
+                        f"stage5_delivery_resume_dp_s{_s9}",
+                        eval_dir=_dp_ev9,
+                        expected_sequences_sha=_exp_seq_s5,
+                        expected_identity=self._af_eval_expected_identity(
+                            af_ckpt=af_ckpt,
+                            seed=_s9,
+                            refine_p0=int(p_cfg["refine_p0"]),
+                            refine_p5=int(p_cfg["refine_p5"]),
+                            res_alpha_p0=float(p_cfg["res_alpha_p0"]),
+                            res_alpha_p5=float(p_cfg["res_alpha_p5"]),
+                            noise_scale_f=float(p_cfg["noise_scale_f"]),
+                            noise_scale_a_p0=float(p_cfg["noise_scale_a_p0"]),
+                            noise_scale_a_p5=float(p_cfg["noise_scale_a_p5"]),
+                            gripper_ckpt=None,
+                            gripper_dp_only=True,
                             gripper_dp_margin=float(win_cfg_prev["dp_margin"]),
                             gripper_tau_g=float(win_cfg_prev["tau_g"]),
                         ),
@@ -9282,6 +9812,8 @@ class ActionSketchH100Pipeline:
             self.state["stage5"]["trained_file_sha256"] = json.loads(
                 g_sum_p.read_text(encoding="utf-8")
             )["trained_file_sha256"]
+            self.state["stage5"]["train_world_size"] = int(saved_g_ws)
+            self.state["stage5"]["expected_save_steps"] = list(expected_save_steps)
             atomic_write_json(self.state_path, self.state)
         if not _promoted_g_valid():
             pre_g_map = self.state.get("stage5_train_only_grippers") or {}
@@ -9332,6 +9864,61 @@ class ActionSketchH100Pipeline:
                         flush=True,
                     )
 
+        if (not _promoted_g_valid()) and (not g_sum_p.is_file()) and all(cp.is_file() for cp in expected_ckpt_paths):
+            try:
+                self._run_monitored(
+                    [
+                        self.python_exe,
+                        "scripts/train_gripper.py",
+                        "--af-checkpoint", str(af_ckpt),
+                        "--stage1-dir", str(stage2_dir),
+                        "--ref-cache-dir", str(planner_cache_dir),
+                        "--planner-checkpoint", str(locked_planner),
+                        "--dino-dir", str(self.repo_dir / "models" / "dinov3"),
+                        "--calvin-stats-path", str(self.repo_dir / "data" / "calvin" / "CALVIN_ABC.json"),
+                        "--holdout-json-path", "",
+                        "--out-dir", str(g_run_dir),
+                        "--refine-p0", str(int(p_cfg["refine_p0"])),
+                        "--refine-p5", str(int(p_cfg["refine_p5"])),
+                        "--res-alpha-p0", f"{float(p_cfg['res_alpha_p0']):g}",
+                        "--res-alpha-p5", f"{float(p_cfg['res_alpha_p5']):g}",
+                        "--noise-scale-f", f"{float(p_cfg['noise_scale_f']):g}",
+                        "--noise-scale-a-p0", f"{float(p_cfg['noise_scale_a_p0']):g}",
+                        "--noise-scale-a-p5", f"{float(p_cfg['noise_scale_a_p5']):g}",
+                        "--ode-grid", "k4_front",
+                        "--ode-solver", "euler",
+                        "--antithetic-samples", "1",
+                        "--split", "full",
+                        "--allow-full-split-diag", "1",
+                        "--epochs", "2",
+                        "--save-fracs", "1.0,1.5,2.0",
+                        "--use-proprio-width", "0",
+                        "--u3-online", "1",
+                        "--alpha-aug-mode", "online_range",
+                        "--deterministic-train", "1",
+                        "--eval-only-existing-ckpts", "1",
+                    ],
+                    cwd=self.repo_dir,
+                    log_path=self.logs_dir / "stage5_backfill_diag_v2.log",
+                    env=self._base_env(gpu_slot=getattr(self, "gpu_slots", [["0"]])[0][:1], slot_idx=0, cache_tag_extra="s5_grip_bf"),
+                    stage_label="stage5_backfill_diag_v2",
+                    stall_timeout_s=1800.0,
+                )
+                if _gripper_diag_summary_valid(g_sum_p, expected_save_steps, saved_g_ws) and _g_writer_record(
+                    g_sum_p, cur_af_sha, expected_save_steps, saved_g_ws, p_cfg, expected_ckpt_paths
+                ):
+                    self.state["stage5"]["trained_file_sha256"] = json.loads(
+                        g_sum_p.read_text(encoding="utf-8")
+                    )["trained_file_sha256"]
+                    self.state["stage5"]["train_world_size"] = int(saved_g_ws)
+                    self.state["stage5"]["expected_save_steps"] = list(expected_save_steps)
+                    atomic_write_json(self.state_path, self.state)
+                    print("[Stage 5] Backfilled missing Gripper diag summary from verified checkpoints without retraining.", flush=True)
+            except Exception as bf_exc:
+                if bool(getattr(self.args, "eval_deferred", False)):
+                    raise RuntimeError(f"Deferred eval Gripper diag backfill failed: {bf_exc}") from bf_exc
+                print(f"[Stage 5 WARN] Gripper diag backfill failed ({bf_exc}); will archive & retrain.", flush=True)
+
         if not _promoted_g_valid():
             if bool(getattr(self.args, "eval_deferred", False)):
                 raise RuntimeError(
@@ -9345,6 +9932,8 @@ class ActionSketchH100Pipeline:
             expected_ckpt_paths = [g_run_dir / "checkpoints" / f"gripper_v2_step_{st:06d}.pt" for st in expected_save_steps]
             self.state["stage5"]["train_world_size"] = int(self.slot_size)
             self.state["stage5"]["expected_save_steps"] = list(expected_save_steps)
+            if g_sum_p.is_file():
+                _archive_path_safe(g_sum_p, self.archive_dir, "stale_gripper_summary")
             if (g_run_dir / "checkpoints").is_dir():
                 _archive_path_safe(g_run_dir / "checkpoints", self.archive_dir, "partial_gripper_ckpts")
             for sub_ev in ("eval_screen", "eval_decode", "eval_final_9seed"):
@@ -9417,7 +10006,9 @@ class ActionSketchH100Pipeline:
                 stall_timeout_s=5400.0,
             )
 
-        if not (_gripper_diag_summary_valid(g_sum_p, expected_save_steps, int(self.state["stage5"]["train_world_size"]))
+        eff_g_ws = int(self.state["stage5"].get("train_world_size") or saved_g_ws)
+        self.state["stage5"]["train_world_size"] = eff_g_ws
+        if not (_gripper_diag_summary_valid(g_sum_p, expected_save_steps, eff_g_ws)
                     and all(p.is_file() for p in expected_ckpt_paths)):
             raise FileNotFoundError(f"Expected Gripper v2 summary or 3 checkpoints missing under {g_run_dir}")
         self.state["stage5"]["trained_file_sha256"] = {
@@ -9564,6 +10155,8 @@ class ActionSketchH100Pipeline:
 
         active_ck_recs = [ck_map[f"{cp.stem}_m0p5_t4"] for cp in expected_ckpt_paths]
         best_g = max(active_ck_recs, key=lambda r: int(r["total_completed_top3"]))
+        best_g_fixed_m0p5_t4 = dict(best_g)
+        self.state["stage5"]["best_g_fixed_m0p5_t4"] = best_g_fixed_m0p5_t4
         best_g_ckpt = Path(best_g["gripper_ckpt"]).resolve(strict=True)
         best_g_ckpt_sha = sha256_file(best_g_ckpt)
 
@@ -9659,6 +10252,89 @@ class ActionSketchH100Pipeline:
         win_dm = float(best_g["dp_margin"])
         win_tg = float(best_g["tau_g"])
         win_cfg_sig = _canon_hash({"gripper_ckpt_sha256": win_g_sha, "dp_margin": win_dm, "tau_g": win_tg})
+
+        m_tag = f"dp_only_m{str(win_dm).replace('.', 'p')}_t{str(win_tg).replace('.', 'p')}"
+        m_acc: Dict[str, Any] = {"scores": {}, "comps": {}, "edirs": {}, "uploads": []}
+        if abs(win_dm - 0.5) <= 1e-9 and abs(win_tg - 4.0) <= 1e-9:
+            dp_base_prev = self.state["stage5"].get("dp_only_baseline")
+            if isinstance(dp_base_prev, dict):
+                m_acc["scores"].update({str(k): float(v) for k, v in (dp_base_prev.get("seed_scores") or {}).items()})
+                m_acc["comps"].update({str(k): int(v) for k, v in (dp_base_prev.get("seed_completed") or {}).items()})
+                m_acc["edirs"].update({str(k): str(v) for k, v in (dp_base_prev.get("eval_dirs") or {}).items()})
+        m_reqs: List[Dict[str, Any]] = []
+        for seed in SEEDS_9:
+            sk = str(int(seed))
+            if sk in m_acc["comps"] and sk in m_acc["edirs"]:
+                continue
+            ev_d = g_run_dir / "eval_control" / f"{m_tag}_s{seed}"
+            ref_af = Path(af_9_edirs[sk]) if sk in af_9_edirs else None
+            m_reqs.append(
+                {
+                    "key": f"{m_tag}_s{seed}",
+                    "af_ckpt": af_ckpt,
+                    "eval_dir": ev_d,
+                    "seed": seed,
+                    "stage_subdir": "stage5_control_matched",
+                    "tag": m_tag,
+                    "refine_p0": int(p_cfg["refine_p0"]),
+                    "refine_p5": int(p_cfg["refine_p5"]),
+                    "res_alpha_p0": float(p_cfg["res_alpha_p0"]),
+                    "res_alpha_p5": float(p_cfg["res_alpha_p5"]),
+                    "noise_scale_f": float(p_cfg["noise_scale_f"]),
+                    "noise_scale_a_p0": float(p_cfg["noise_scale_a_p0"]),
+                    "noise_scale_a_p5": float(p_cfg["noise_scale_a_p5"]),
+                    "gripper_ckpt": None,
+                    "gripper_dp_only": True,
+                    "gripper_dp_margin": win_dm,
+                    "gripper_tau_g": win_tg,
+                    "compare_to": [planner_eval_dir, ref_af],
+                }
+            )
+
+        def _on_matched_dp_done(_rk: str, r: Dict[str, Any], fin: Any) -> None:
+            val, tot_c, _, ups, _ = fin
+            sk = str(int(r["seed"]))
+            m_acc["scores"][sk] = val
+            m_acc["comps"][sk] = tot_c
+            m_acc["edirs"][sk] = str(r["eval_dir"])
+            m_acc["uploads"].extend(ups)
+
+        if m_reqs:
+            self._eval_af_batch_parallel(m_reqs, batch_label="stage5_ctrl_matched", on_req_done=_on_matched_dp_done)
+
+        m_top3_comps = {str(s): int(m_acc["comps"][str(s)]) for s in top3_seeds if str(s) in m_acc["comps"]}
+        m_top3_scores = {str(s): float(m_acc["scores"][str(s)]) for s in top3_seeds if str(s) in m_acc["scores"]}
+        m_top3_edirs = {str(s): str(m_acc["edirs"][str(s)]) for s in top3_seeds if str(s) in m_acc["edirs"]}
+        tot_m3 = int(sum(m_top3_comps.values()))
+        self.state["stage5"]["dp_only_matched_top3"] = {
+            "tag": m_tag,
+            "dp_margin": win_dm,
+            "tau_g": win_tg,
+            "seed_scores": m_top3_scores,
+            "seed_completed": m_top3_comps,
+            "total_completed_top3": tot_m3,
+            "eval_dirs": m_top3_edirs,
+            "mean": round(tot_m3 / 3000.0, 4),
+        }
+        m9_vals = [int(m_acc["comps"][str(s)]) / 1000.0 for s in SEEDS_9]
+        m6_vals = [int(m_acc["comps"][str(s)]) / 1000.0 for s in remaining6_seeds]
+        m9_mean = sum(m9_vals) / float(len(m9_vals))
+        m6_mean = sum(m6_vals) / float(len(m6_vals))
+        self.state["stage5"]["dp_only_matched_9seed"] = {
+            "tag": m_tag,
+            "dp_margin": win_dm,
+            "tau_g": win_tg,
+            "seed_scores": dict(m_acc["scores"]),
+            "seed_completed": dict(m_acc["comps"]),
+            "eval_dirs": dict(m_acc["edirs"]),
+            "mean9": round(m9_mean, 4),
+            "remaining6_mean": round(m6_mean, 4),
+        }
+        self._save_and_report(
+            f"Stage 5 matched control {m_tag}: top3_mean={self.state['stage5']['dp_only_matched_top3']['mean']:.4f} "
+            f"mean9={m9_mean:.4f} rem6={m6_mean:.4f}",
+            extra_uploads=m_acc["uploads"],
+        )
 
         valid_s5 = {str(s) for s in SEEDS_9}
         final_9: Dict[str, float] = {}
@@ -9772,6 +10448,58 @@ class ActionSketchH100Pipeline:
         paired_ci_vs_af_9 = compute_paired_bootstrap_across_seeds(final_9_edirs, af_9_edirs, SEEDS_9, shared_single_ref=False)
         paired_ci_vs_af_rem6 = compute_paired_bootstrap_across_seeds(final_9_edirs, af_9_edirs, remaining6_seeds, shared_single_ref=False)
 
+        def _try_paired_seeds(cand_ed: Any, ref_ed: Any, seed_list: Sequence[int]) -> Optional[Dict[str, Any]]:
+            if not (isinstance(cand_ed, dict) and isinstance(ref_ed, dict)):
+                return None
+            if not all((str(s) in cand_ed and str(s) in ref_ed) for s in seed_list):
+                return None
+            try:
+                return compute_paired_bootstrap_across_seeds(cand_ed, ref_ed, seed_list, shared_single_ref=False)
+            except Exception:
+                return None
+
+        def _dp_rec_matches(rec: Any, dm: float, tg: float) -> bool:
+            if not isinstance(rec, dict):
+                return False
+            try:
+                return abs(float(rec.get("dp_margin", float("nan"))) - float(dm)) <= 1e-9 and abs(
+                    float(rec.get("tau_g", float("nan"))) - float(tg)
+                ) <= 1e-9
+            except Exception:
+                return False
+
+        dp_only_fixed = self.state["stage5"].get("dp_only_baseline")
+        best_g_fixed = self.state["stage5"].get("best_g_fixed_m0p5_t4")
+        raw_dp_m3 = self.state["stage5"].get("dp_only_matched_top3")
+        raw_dp_m9 = self.state["stage5"].get("dp_only_matched_9seed")
+        if _dp_rec_matches(raw_dp_m3, win_dm, win_tg):
+            dp_only_matched = raw_dp_m3
+        elif abs(win_dm - 0.5) <= 1e-9 and abs(win_tg - 4.0) <= 1e-9 and _dp_rec_matches(dp_only_fixed, 0.5, 4.0):
+            dp_only_matched = dp_only_fixed
+        else:
+            dp_only_matched = None
+        dp_only_matched_9 = raw_dp_m9 if _dp_rec_matches(raw_dp_m9, win_dm, win_tg) else None
+        paired_vs_dp_fixed_top3 = _try_paired_seeds(
+            (best_g_fixed or {}).get("eval_dirs"),
+            (dp_only_fixed or {}).get("eval_dirs"),
+            top3_seeds,
+        )
+        paired_vs_dp_matched_top3 = _try_paired_seeds(
+            final_9_edirs,
+            (dp_only_matched or {}).get("eval_dirs"),
+            top3_seeds,
+        )
+        paired_vs_dp_matched_9 = _try_paired_seeds(
+            final_9_edirs,
+            (dp_only_matched_9 or {}).get("eval_dirs"),
+            SEEDS_9,
+        )
+        paired_vs_dp_matched_rem6 = _try_paired_seeds(
+            final_9_edirs,
+            (dp_only_matched_9 or {}).get("eval_dirs"),
+            remaining6_seeds,
+        )
+
         final_report: Dict[str, Any] = {
             "run_tag": self.state["run_tag"],
             "repo_git_sha": self._get_repo_git_sha(),
@@ -9799,6 +10527,8 @@ class ActionSketchH100Pipeline:
             "stage3_af": {
                 "stage3_gate_passed": bool(self.state["stage3"].get("stage3_gate_passed", True)),
                 "stage3_target_mean3": float(self.args.af_target_mean3),
+                "target_avg_len_4p77": float(self.args.af_target_mean3),
+                "hard_gate_4p65": float(STAGE3_CATASTROPHIC_FLOOR_MEAN3),
                 "stage3_selection_status": self.state["stage3"].get("stage3_selection_status"),
                 "stage3_selection_detail": self.state["stage3"].get("stage3_selection_detail"),
                 "stage3_rescue_ran": bool(self.state["stage3"].get("stage3_rescue_ran", False)),
@@ -9837,7 +10567,32 @@ class ActionSketchH100Pipeline:
                 "gripper_ckpt_sha256": win_g_sha,
                 "dp_margin": win_dm,
                 "tau_g": win_tg,
-                "dp_only_control_top3": self.state["stage5"].get("dp_only_baseline"),
+                "dp_only_control_top3": dp_only_fixed,
+                "fixed_dp_m0p5_t4_top3": {
+                    "g_plus_dp": best_g_fixed,
+                    "dp_only": dp_only_fixed,
+                    "paired_bootstrap_g_vs_dp_only": paired_vs_dp_fixed_top3,
+                },
+                "tuned_dp_matched_top3": {
+                    "dp_margin": win_dm,
+                    "tau_g": win_tg,
+                    "g_plus_dp_top3_mean": round(mean_sel3, 4),
+                    "dp_only_matched": dp_only_matched,
+                    "paired_bootstrap_g_vs_dp_only": paired_vs_dp_matched_top3,
+                },
+                "tuned_dp_matched_9seed": {
+                    "dp_margin": win_dm,
+                    "tau_g": win_tg,
+                    "g_plus_dp_9seed_mean": round(mean9, 4),
+                    "g_plus_dp_remaining6_mean": round(mean_rem6, 4),
+                    "dp_only_matched_9seed": dp_only_matched_9,
+                    "paired_bootstrap_g_vs_dp_only_9seed": paired_vs_dp_matched_9,
+                    "paired_bootstrap_g_vs_dp_only_remaining6": paired_vs_dp_matched_rem6,
+                },
+                "seed_protocol_note": (
+                    "All 9 seeds reuse the same 1000 CALVIN chains with distinct ODE noise seeds (not 9000 independent chains); "
+                    "selection_top3 are in-sample selection seeds and remaining6 are locked-config fresh-noise repeats."
+                ),
                 "post_selection_9seed_mean": round(mean9, 4),
                 "post_selection_9seed_std": round(std9, 4),
                 "selection_top3_mean": round(mean_sel3, 4),
@@ -10070,6 +10825,7 @@ class ActionSketchH100Pipeline:
                     expected_total_steps=int(l_rec_4["expected_final_step"]) if l_rec_4.get("expected_final_step") else None,
                     repo_dir=self.repo_dir,
                     expected_det=want_det_4,
+                    allow_source_migration=True,
                 ):
                     raise RuntimeError(
                         f"Cannot run stage {stage_num}: Stage 3 locked AF checkpoint fails integrity or determinism contract!"
@@ -10136,6 +10892,21 @@ class ActionSketchH100Pipeline:
 
     def _run_primary(self) -> None:
         if bool(getattr(self.args, "eval_deferred", False)) and bool(self.state.get("train_only_no_egl", False)):
+            s0_chk = self.state.get("stage0", {})
+            s1_chk = self.state.get("stage1", {})
+            s2_chk = self.state.get("stage2", {})
+            if (
+                (not s0_chk.get("done"))
+                or (not _is_valid_sha256(s0_chk.get("stage0_fingerprint")))
+                or (not s1_chk.get("done"))
+                or (not Path(str(s1_chk.get("locked_planner_ckpt", ""))).is_dir())
+                or (not _is_valid_sha256(s1_chk.get("locked_planner_weights_sha256")))
+                or (not s2_chk.get("done"))
+                or (not _is_valid_sha256(s2_chk.get("stage2_fingerprint")))
+            ):
+                raise RuntimeError(
+                    "Deferred eval preconditions failed before state transition: verified Stage 0/1/2 artifacts are incomplete (pipeline_state.json left unmodified)."
+                )
             self.state["train_only_no_egl"] = False
             atomic_write_json(self.state_path, self.state)
         if bool(getattr(self.args, "train_only_no_egl", False)) and (not bool(getattr(self.args, "eval_deferred", False))):
@@ -10344,6 +11115,7 @@ def parse_args() -> argparse.Namespace:
     ap.add_argument("--train-only-no-egl", action="store_true")
     ap.add_argument("--auto-train-only-on-egl-fail", type=int, default=0, choices=(0, 1))
     ap.add_argument("--eval-deferred", action="store_true")
+    ap.add_argument("--rebase-work-root", type=str, default="")
     ap.add_argument("--skip-ms-upload", action="store_true")
     ap.add_argument("--start-stage", type=int, default=None, choices=(0, 1, 2, 3, 4, 5))
     ap.add_argument("--only-stage", type=int, default=None, choices=(0, 1, 2, 3, 4, 5))

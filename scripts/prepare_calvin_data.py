@@ -274,6 +274,9 @@ def main() -> None:
         torch.cuda.set_device(local_rank)
         device = torch.device(f"cuda:{local_rank}")
         enforce_no_tf32()
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+        torch.use_deterministic_algorithms(True, warn_only=False)
     else:
         device = torch.device("cpu")
 

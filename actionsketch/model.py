@@ -665,7 +665,18 @@ class AFv8PairedBridgeFlowModel(nn.Module):
                     A_D_active = A_D_10[:, SUFFIX_LEN:, :] if ph_val > 0.5 else A_D_10
                 else:
                     A_D_active = A_D_10[:, SUFFIX_LEN:, :] if ph_val > 0.5 else A_D_10[:, :SUFFIX_LEN, :]
-            g_soft_10 = compute_soft_grip_from_p_open(p_open_10.to(device=dev))
+            p_open_dev = p_open_10.to(device=dev)
+            if bool(self.cfg.dual_horizon_10_5):
+                if slot_v is not None:
+                    p_open_dev = torch.where(slot_v, p_open_dev, torch.full_like(p_open_dev, 0.5))
+                elif (isinstance(phase_bit, torch.Tensor) and bool((ph_t > 0.5).all().item())) or (
+                    (not isinstance(phase_bit, torch.Tensor)) and float(phase_bit) > 0.5
+                ):
+                    p_open_dev = torch.cat(
+                        [torch.full_like(p_open_dev[:, :SUFFIX_LEN], 0.5), p_open_dev[:, SUFFIX_LEN:]],
+                        dim=1,
+                    )
+            g_soft_10 = compute_soft_grip_from_p_open(p_open_dev)
             if pe_f is None:
                 pe_f_eff = self.pe_future_zero.to(device=dev, dtype=torch.float32).unsqueeze(0).expand(B, -1, -1)
             else:

@@ -72,6 +72,7 @@ from actionsketch.schema import (
     SCHEMA_VERSION,
     SUFFIX_LEN,
     compute_aff6_phys_bounds_fp64,
+    compute_eval_source_files_sha256_v8,
     compute_source_files_sha256_v8,
     decode_b1_from_action_logits_fp64,
     decode_calvin_action_v8_fp64,
@@ -133,6 +134,233 @@ def _extract_obs_imgs_f32(obs: Dict[str, Any], device: torch.device) -> torch.Te
     s224 = ff.resize_224_bilinear_u8_to_f32(st)
     w224 = ff.resize_224_bilinear_u8_to_f32(wr)
     return torch.cat([s224, w224], dim=0).contiguous()
+
+
+def _init_motion_diag_accum() -> Dict[str, Dict[str, Any]]:
+    def _empty_bucket() -> Dict[str, Any]:
+        return {
+            "n_steps": 0,
+            "eef_disp_sum": 0.0,
+            "sum_delta_sent_6": [0.0] * MOTION_DIM,
+            "sum_delta_ode_6": [0.0] * MOTION_DIM,
+            "sum_delta_alpha_6": [0.0] * MOTION_DIM,
+            "sum_shrink_sent_6": [0.0] * MOTION_DIM,
+            "sum_abs_b1_6": [0.0] * MOTION_DIM,
+            "sum_abs_sent_6": [0.0] * MOTION_DIM,
+            "n_sign_rev_6": [0] * MOTION_DIM,
+            "n_clamp_sat_6": [0] * MOTION_DIM,
+        }
+
+    return {
+        "p0_exec": _empty_bucket(),
+        "p0_unexec_tail": _empty_bucket(),
+        "p5_exec": _empty_bucket(),
+    }
+
+
+def _accum_motion_step(
+    accum: Dict[str, Dict[str, Any]],
+    bucket: str,
+    b1_phys6: np.ndarray,
+    ode_pre6: np.ndarray,
+    alpha_pre6: np.ndarray,
+    sent_phys6: np.ndarray,
+    eef_disp: float = 0.0,
+) -> None:
+    b = accum[bucket]
+    b["n_steps"] += 1
+    b["eef_disp_sum"] += float(eef_disp)
+    for d in range(MOTION_DIM):
+        b1v = float(b1_phys6[d])
+        odev = float(ode_pre6[d])
+        alpv = float(alpha_pre6[d])
+        sntv = float(sent_phys6[d])
+        b["sum_delta_sent_6"][d] += sntv - b1v
+        b["sum_delta_ode_6"][d] += odev - b1v
+        b["sum_delta_alpha_6"][d] += alpv - b1v
+        b["sum_shrink_sent_6"][d] += abs(sntv) - abs(b1v)
+        b["sum_abs_b1_6"][d] += abs(b1v)
+        b["sum_abs_sent_6"][d] += abs(sntv)
+        if b1v * sntv < 0.0:
+            b["n_sign_rev_6"][d] += 1
+        if abs(alpv) > 1.0:
+            b["n_clamp_sat_6"][d] += 1
+
+
+def _aff6_to_phys_preclamp_fp64(
+    a_norm6: torch.Tensor,
+    q01_eff: np.ndarray,
+    q99_eff: np.ndarray,
+    clip_aff6: bool,
+) -> np.ndarray:
+    a6 = a_norm6.detach().cpu().numpy().astype(np.float64, copy=False)
+    a6_eff = np.clip(a6, -1.0, 1.0) if bool(clip_aff6) else a6
+    return q01_eff[:6] + 0.5 * (a6_eff + 1.0) * (q99_eff[:6] - q01_eff[:6])
+
+
+def _verify_ckpt_buffers(model: torch.nn.Module, ck_model_sd: Any, label: str) -> None:
+    if not isinstance(ck_model_sd, dict):
+        raise KeyError(f"{label} checkpoint missing model state_dict for persisted buffer check!")
+    persisted_bufs = set(model.state_dict().keys()) - {k for k, _ in model.named_parameters()}
+    for bname, buf in model.named_buffers():
+        if bname not in persisted_bufs:
+            continue
+        if bname not in ck_model_sd:
+            raise KeyError(f"{label} checkpoint missing persisted buffer {bname!r}!")
+        bv = ck_model_sd[bname]
+        if tuple(bv.shape) != tuple(buf.shape):
+            raise ValueError(f"{label} buffer shape mismatch for {bname!r}: {tuple(bv.shape)} != {tuple(buf.shape)}")
+        if bv.is_floating_point():
+            if not torch.isfinite(bv).all():
+                raise ValueError(f"{label} non-finite buffer {bname!r}!")
+            if not torch.allclose(bv.to(dtype=buf.dtype, device="cpu"), buf.detach().cpu(), rtol=0.0, atol=1e-6):
+                raise ValueError(f"{label} persisted buffer {bname!r} diverged from model config!")
+        else:
+            if not torch.equal(bv.to(dtype=buf.dtype, device="cpu"), buf.detach().cpu()):
+                raise ValueError(f"{label} persisted non-float buffer {bname!r} diverged from model config!")
+
+
+def _init_grip_stats_accum() -> Dict[str, int]:
+    return {
+        "n_windows": 0,
+        "n_locked_slots": 0,
+        "dp_infeasible": 0,
+        "n_b1_infeasible": 0,
+        "n_forced_projection": 0,
+        "n_highconf_violations": 0,
+        "n_boundary_flips": 0,
+        "n_multiflip_out": 0,
+        "n_b1_slot_overrides": 0,
+        "n_b1_seq_overrides": 0,
+        "n_executed_slot_overrides": 0,
+        "n_executed_boundary_flips": 0,
+        "n_g4_plan_exec_mismatch": 0,
+        "n_exec_steps": 0,
+        "n_exec_open": 0,
+        "n_exec_close": 0,
+        "n_exec_opp_4to5": 0,
+        "n_exec_flips_4to5": 0,
+        "n_exec_opp_9to0": 0,
+        "n_exec_flips_9to0": 0,
+        "n_exec_opp_subtask_switch": 0,
+        "n_exec_flips_subtask_switch": 0,
+        "n_exec_p0_windows": 0,
+        "n_exec_p5_windows": 0,
+        "n_exec_p0_multiflip": 0,
+        "n_exec_p5_multiflip": 0,
+    }
+
+
+class PlannerOnlyCALVINController:
+
+    def __init__(
+        self,
+        *,
+        planner: ff.FrozenPlannerDV61,
+        vision_vq: Any,
+        budget_tok: Any,
+        prompt_helper: Any,
+        q01_eff: np.ndarray,
+        q99_eff: np.ndarray,
+        device: torch.device,
+    ) -> None:
+        from mmadavla.data.utils import image_transform
+        from mmadavla.image_layout import merge_multiview_rgb
+
+        self._image_transform = image_transform
+        self._merge_multiview_rgb = merge_multiview_rgb
+        self.planner = planner
+        self.vision_vq = vision_vq
+        self.budget_tok = budget_tok
+        self.prompt_helper = prompt_helper
+        self.q01_eff = np.asarray(q01_eff, dtype=np.float64)
+        self.q99_eff = np.asarray(q99_eff, dtype=np.float64)
+        self.device = device
+        self.refine_p0 = False
+        self.refine_p5 = False
+        self.gripper_model = None
+        self.gripper_dp_only = False
+        self.gripper_phase_mode = "none"
+        self.grip_stats_accum: Dict[str, int] = _init_grip_stats_accum()
+        self.soft_gate_accum: Dict[str, float] = {}
+        self.motion_diag_accum: Dict[str, Dict[str, Any]] = _init_motion_diag_accum()
+        self._last_p0_diag: Optional[Dict[str, np.ndarray]] = None
+        self._last_p5_diag: Optional[Dict[str, np.ndarray]] = None
+
+    @torch.no_grad()
+    def _encode_cur_vq_and_text(self, obs: Dict[str, Any], instr: str) -> Tuple[torch.Tensor, torch.Tensor]:
+        rgb_s = np.asarray(obs["rgb_obs"]["rgb_static"], dtype=np.uint8)
+        rgb_w = np.asarray(obs["rgb_obs"]["rgb_gripper"], dtype=np.uint8)
+        ro = np.asarray(obs["robot_obs"], dtype=np.float64)
+        task_text = cfc.format_calvin_state7_prompt(instr, ro, self.budget_tok, include_source_hz=True).text
+        merged = self._merge_multiview_rgb(third_rgb=rgb_s, gripper_rgb=rgb_w)
+        pix = self._image_transform(merged).unsqueeze(0).to(device=self.device, dtype=torch.float32)
+        with torch.autocast(self.device.type, enabled=False):
+            cur_vq = self.vision_vq.get_code(pix).long()
+            cur_codes = cur_vq + cfc.VISUAL_OFFSET
+        fut = torch.full((1, 256), cfc.MASK_ID, dtype=torch.long, device=self.device)
+        act = torch.full((1, 70), cfc.MASK_ID, dtype=torch.long, device=self.device)
+        input_ids, _ = self.prompt_helper([task_text], cur_codes, fut, act)
+        text_ids = input_ids[:, 259:387].contiguous()
+        return cur_vq, text_ids
+
+    @torch.no_grad()
+    def create_plan_bundle(
+        self,
+        obs: Dict[str, Any],
+        instr: str,
+        *,
+        chunk_seed: Any,
+        last_executed_grip: Optional[float] = None,
+        prev5_state: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    ) -> Tuple[None, np.ndarray, np.ndarray, float]:
+        t0 = time.perf_counter()
+        cur_vq, text_ids = self._encode_cur_vq_and_text(obs, instr)
+        ids = ff.assemble_717_token_template(cur_vq, text_ids, device=self.device)
+        llada = self.planner.model.model
+        with torch.autocast(self.device.type, enabled=False):
+            x = llada.transformer.wte(ids)
+            if llada.config.input_emb_norm:
+                x = x * (llada.config.d_model ** 0.5)
+            for blk in llada.transformer.blocks:
+                x, _ = blk(x, attention_bias=None, layer_past=None, use_cache=False)
+            x_ln = llada.transformer.ln_f(x)
+            del x
+            la = F.linear(x_ln[:, ff.ACTION_SLICE[0] : ff.ACTION_SLICE[1], :], self.planner.w_a)
+            del x_ln
+            if not torch.isfinite(la).all():
+                raise FloatingPointError("Non-finite Planner D action logits!")
+            arg_bins6, g_D_10, _ = decode_b1_from_action_logits_fp64(la)
+            del la
+            A_D_10 = self.planner.centers_16_f64[arg_bins6].to(torch.float32).contiguous()
+        b1_actions_10 = decode_calvin_action_v8_fp64(A_D_10[0], g_D_10[0], self.q01_eff, self.q99_eff)
+        self._last_p0_diag = {
+            "b1_phys": b1_actions_10[:SUFFIX_LEN, :6].copy(),
+            "ode_phys_pre": b1_actions_10[:SUFFIX_LEN, :6].copy(),
+            "alpha_phys_pre": b1_actions_10[:SUFFIX_LEN, :6].copy(),
+        }
+        self._last_p5_diag = {
+            "b1_phys": b1_actions_10[SUFFIX_LEN:HORIZON, :6].copy(),
+            "ode_phys_pre": b1_actions_10[SUFFIX_LEN:HORIZON, :6].copy(),
+            "alpha_phys_pre": b1_actions_10[SUFFIX_LEN:HORIZON, :6].copy(),
+        }
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        return None, b1_actions_10, b1_actions_10[0:SUFFIX_LEN].copy(), dt_ms
+
+    @torch.no_grad()
+    def warmup(self, obs: Dict[str, Any], instr: str) -> None:
+        saved_g = dict(self.grip_stats_accum)
+        saved_m = _init_motion_diag_accum()
+        try:
+            for i in range(2):
+                _, _, _, _ = self.create_plan_bundle(obs, instr, chunk_seed=100 + i)
+        finally:
+            self.grip_stats_accum = saved_g
+            self.motion_diag_accum = saved_m
+            if self.device.type == "cuda":
+                torch.cuda.synchronize()
 
 
 class AFv8CALVINController:
@@ -315,21 +543,10 @@ class AFv8CALVINController:
             raise ValueError("Cannot enable both legacy joint gripper and standalone G-A gripper_model!")
         if self.antithetic_samples == 2 and self.use_joint_grip:
             raise ValueError("--antithetic-samples 2 forbids legacy joint discrete grip head!")
-        self.grip_stats_accum: Dict[str, int] = {
-            "n_windows": 0,
-            "n_locked_slots": 0,
-            "dp_infeasible": 0,
-            "n_b1_infeasible": 0,
-            "n_forced_projection": 0,
-            "n_highconf_violations": 0,
-            "n_boundary_flips": 0,
-            "n_multiflip_out": 0,
-            "n_b1_slot_overrides": 0,
-            "n_b1_seq_overrides": 0,
-            "n_executed_slot_overrides": 0,
-            "n_executed_boundary_flips": 0,
-            "n_g4_plan_exec_mismatch": 0,
-        }
+        self.grip_stats_accum: Dict[str, int] = _init_grip_stats_accum()
+        self.motion_diag_accum: Dict[str, Dict[str, Any]] = _init_motion_diag_accum()
+        self._last_p0_diag: Optional[Dict[str, np.ndarray]] = None
+        self._last_p5_diag: Optional[Dict[str, np.ndarray]] = None
         self.soft_gate_accum: Dict[str, float] = {
             "n_p0": 0.0, "n_p0_outer": 0.0, "n_p0_clip": 0.0, "n_p0_aff_tail": 0.0, "n_p0_trig": 0.0, "sum_p0_mult": 0.0,
             "sum_p0_h": 0.0, "n_p0_outer_sc": 0.0, "sum_p0_b_raw": 0.0, "sum_p0_b_clip": 0.0,
@@ -678,9 +895,35 @@ class AFv8CALVINController:
                 a0_ode64, ad0_full, bins0_full, h_mot_p0, phase_tag="p0", alpha_phase=self.res_alpha_p0
             )
             a0_res64_full = a0_end64_full - ad0_full.to(torch.float64)
+            _p0_ode_pre = _aff6_to_phys_preclamp_fp64(a0_ode64[0], self.q01_eff, self.q99_eff, self.clip_aff6)
+            _p0_alp_pre = _aff6_to_phys_preclamp_fp64(a0_end64_full[0], self.q01_eff, self.q99_eff, self.clip_aff6)
         else:
             a0_end64_full = ad0_full.to(torch.float64)
             a0_res64_full = torch.zeros_like(a0_end64_full)
+            _p0_ode_pre = b1_actions_10[:a0_end64_full.shape[1], :6].copy()
+            _p0_alp_pre = b1_actions_10[:a0_end64_full.shape[1], :6].copy()
+        self._last_p0_diag = {
+            "b1_phys": b1_actions_10[:SUFFIX_LEN, :6].copy(),
+            "ode_phys_pre": _p0_ode_pre[:SUFFIX_LEN].copy(),
+            "alpha_phys_pre": _p0_alp_pre[:SUFFIX_LEN].copy(),
+        }
+        self._last_p5_diag = {
+            "b1_phys": b1_actions_10[SUFFIX_LEN:HORIZON, :6].copy(),
+            "ode_phys_pre": b1_actions_10[SUFFIX_LEN:HORIZON, :6].copy(),
+            "alpha_phys_pre": b1_actions_10[SUFFIX_LEN:HORIZON, :6].copy(),
+        }
+        if self.dual_horizon_10_5 and _p0_alp_pre.shape[0] >= HORIZON:
+            _tail_sent = np.clip(_p0_alp_pre[SUFFIX_LEN:HORIZON], -1.0, 1.0)
+            for _ti in range(SUFFIX_LEN):
+                _accum_motion_step(
+                    self.motion_diag_accum,
+                    "p0_unexec_tail",
+                    b1_actions_10[SUFFIX_LEN + _ti, :6],
+                    _p0_ode_pre[SUFFIX_LEN + _ti],
+                    _p0_alp_pre[SUFFIX_LEN + _ti],
+                    _tail_sent[_ti],
+                    0.0,
+                )
 
         a0_exec64 = a0_end64_full[:, :SUFFIX_LEN, :]
         g_exec_0 = gd0
@@ -780,10 +1023,21 @@ class AFv8CALVINController:
             )
             a_in64 = a_end64
             a_res64 = a_end64 - ad5.to(torch.float64)
+            _p5_b1_phys = decode_calvin_action_v8_fp64(ad5[0], gd5[0], self.q01_eff, self.q99_eff)[:, :6]
+            _p5_ode_pre = _aff6_to_phys_preclamp_fp64(a_ode64[0], self.q01_eff, self.q99_eff, self.clip_aff6)
+            _p5_alp_pre = _aff6_to_phys_preclamp_fp64(a_end64[0], self.q01_eff, self.q99_eff, self.clip_aff6)
         else:
             a_end64 = ad5.to(torch.float64)
             a_in64 = a_end64
             a_res64 = torch.zeros_like(a_end64)
+            _p5_b1_phys = decode_calvin_action_v8_fp64(ad5[0], gd5[0], self.q01_eff, self.q99_eff)[:, :6]
+            _p5_ode_pre = _p5_b1_phys.copy()
+            _p5_alp_pre = _p5_b1_phys.copy()
+        self._last_p5_diag = {
+            "b1_phys": _p5_b1_phys,
+            "ode_phys_pre": _p5_ode_pre,
+            "alpha_phys_pre": _p5_alp_pre,
+        }
 
         if self.gripper_model is not None or self.gripper_dp_only:
             g_dual_h = bool(self.gripper_model is not None and self.gripper_model.cfg.dual_horizon_10_5)
@@ -848,6 +1102,10 @@ class AFv8CALVINController:
     def warmup(self, obs: Dict[str, Any], instr: str) -> None:
         saved_stats = dict(self.grip_stats_accum)
         saved_gate = dict(self.soft_gate_accum)
+        saved_motion = {
+            bk: {k: (list(v) if isinstance(v, list) else v) for k, v in bv.items()}
+            for bk, bv in self.motion_diag_accum.items()
+        }
         try:
             for i in range(4):
                 b, _, exec_a5, _ = self.create_plan_bundle(obs, instr, chunk_seed=100 + i)
@@ -856,6 +1114,7 @@ class AFv8CALVINController:
         finally:
             self.grip_stats_accum = saved_stats
             self.soft_gate_accum = saved_gate
+            self.motion_diag_accum = saved_motion
             if self.device.type == "cuda":
                 torch.cuda.synchronize()
 
@@ -980,259 +1239,396 @@ def _run_worker(args: argparse.Namespace) -> None:
 
     from actionsketch.ckpt_io import stage_ckpt_for_load
 
-    staged_af_ckpt = stage_ckpt_for_load(args.checkpoint.resolve(strict=True))
-    ck = torch.load(str(staged_af_ckpt), map_location="cpu", weights_only=False)
-    if ck.get("schema_sha256") != SCHEMA_SHA256_V8:
-        raise ValueError(f"schema_sha256 mismatch: {ck.get('schema_sha256')} != {SCHEMA_SHA256_V8}")
-    if ck.get("frontend_manifest") != actual_frontend_manifest:
-        raise ValueError("Checkpoint frontend_manifest mismatch vs live Planner/DINO/stats!")
-    cfg_dict = dict(ck["cfg"])
-    if isinstance(cfg_dict.get("sigma_a"), list):
-        cfg_dict["sigma_a"] = tuple(float(x) for x in cfg_dict["sigma_a"])
-    cfg = AFv8Config(**cfg_dict)
-    model = AFv8PairedBridgeFlowModel(cfg).to(device=device, dtype=torch.float32)
-    if args.no_use_ema:
-        model.load_state_dict(ck["model"], strict=True)
+    if bool(args.planner_only):
+        if args.gripper_checkpoint or bool(args.gripper_dp_only):
+            raise ValueError("--planner-only forbids --gripper-checkpoint and --gripper-dp-only!")
+        vision_vq = eu.load_local_magvit(device, magvit_dir=args.magvit_dir)
+        budget_tok, prompt_helper = eu.build_prompt_tools(args.planner_checkpoint, tokenizer_dir=args.tokenizer_dir)
+        planner = ff.FrozenPlannerDV61(
+            ckpt_dir=args.planner_checkpoint, device=device, compile_blocks=(not bool(args.no_compile_planner))
+        )
+        if bool(args.math_sdpa_eval):
+            torch.backends.cuda.enable_flash_sdp(False)
+            torch.backends.cuda.enable_mem_efficient_sdp(False)
+            torch.backends.cuda.enable_math_sdp(True)
+            if hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
+                torch.backends.cuda.enable_cudnn_sdp(False)
+        controller = PlannerOnlyCALVINController(
+            planner=planner,
+            vision_vq=vision_vq,
+            budget_tok=budget_tok,
+            prompt_helper=prompt_helper,
+            q01_eff=q01_eff,
+            q99_eff=q99_eff,
+            device=device,
+        )
+        _p_w_sha = ""
+        _p_ck_m = actual_frontend_manifest.get("planner_ckpt") if isinstance(actual_frontend_manifest, dict) else None
+        if isinstance(_p_ck_m, dict) and isinstance(_p_ck_m.get("weights"), list):
+            for _wf in _p_ck_m["weights"]:
+                if isinstance(_wf, dict) and _wf.get("name") == "model.safetensors" and _wf.get("sha256"):
+                    _p_w_sha = str(_wf["sha256"])
+                    break
+        worker_model_meta: Dict[str, Any] = {
+            "eval_mode": "planner_only_p64_ge_0p5",
+            "planner_checkpoint": str(args.planner_checkpoint.resolve()),
+            "planner_weights_sha256": _p_w_sha,
+            "checkpoint": None,
+            "gripper": None,
+        }
+        worker_config_doc: Dict[str, Any] = {
+            "eval_mode": "planner_only_p64_ge_0p5",
+            "grip_hard_decode": "p64_ge_0p5",
+            "refine_p0": False,
+            "refine_p5": False,
+            "gripper_checkpoint": "",
+            "gripper_dp_only": False,
+            "gripper_phase_mode": "none",
+            "sdpa_backend_eval": ("math" if bool(args.math_sdpa_eval) else "default"),
+            "compile_planner": (not bool(args.no_compile_planner)),
+            "action_step_fp64": bool(args.action_step_fp64),
+            "record_physics": bool(args.record_physics),
+            "save_fail_keyframes": bool(args.save_fail_keyframes),
+            "env_reset_mode": "official_reuse_per_worker",
+            "num_chains": num_chains,
+            "num_workers": int(args.num_workers),
+        }
     else:
-        sh = ck["ema"]["shadow"]
-        params = dict(model.named_parameters())
-        if set(sh.keys()) != set(params.keys()):
-            raise KeyError(f"EMA key mismatch! missing={set(params)-set(sh)}, extra={set(sh)-set(params)}")
-        with torch.no_grad():
-            for k, p in params.items():
-                v = sh[k]
-                if tuple(v.shape) != tuple(p.shape) or v.dtype != torch.float32 or (not torch.isfinite(v).all()):
-                    raise ValueError(f"Invalid EMA tensor for {k}: shape={tuple(v.shape)} dtype={v.dtype}")
-                p.copy_(v.to(device=device, dtype=torch.float32))
-    model.eval().requires_grad_(False)
-
-    ttok_path = Path(args.ttok_path) if args.ttok_path else Path(ck["ttok_path"])
-    ttok, ttok_doc = load_frozen_ttok(str(ttok_path), device=device)
-    if ttok_doc["weights_sha256"] != ck["ttok_weights_sha256"]:
-        raise ValueError("T_tok weights_sha256 mismatch vs AF-v8 checkpoint!")
-
-    vision_vq = eu.load_local_magvit(device, magvit_dir=args.magvit_dir)
-    budget_tok, prompt_helper = eu.build_prompt_tools(args.planner_checkpoint, tokenizer_dir=args.tokenizer_dir)
-    planner = ff.FrozenPlannerDV61(
-        ckpt_dir=args.planner_checkpoint, device=device, compile_blocks=(not bool(args.no_compile_planner))
-    )
-    if bool(args.math_sdpa_eval):
-        torch.backends.cuda.enable_flash_sdp(False)
-        torch.backends.cuda.enable_mem_efficient_sdp(False)
-        torch.backends.cuda.enable_math_sdp(True)
-        if hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
-            torch.backends.cuda.enable_cudnn_sdp(False)
-    dino = ff.FrozenDINOv3FrontendV61(
-        dino_dir=args.dino_dir, device=device, compile_static=(not args.no_compile_dino), dino_precision="fp32"
-    )
-
-    ck_args = ck.get("args", {}) if isinstance(ck.get("args"), dict) else {}
-    if bool(args.refine_p0):
-        validate_af_ckpt_for_dual_phase_p0(ck, cfg)
-    if bool(args.refine_p5):
-        validate_af_ckpt_for_paired_p5(ck, cfg)
-
-    _af_hasher = hashlib.sha256()
-    for _kn in sorted(model.state_dict().keys()):
-        _af_hasher.update(_kn.encode("utf-8"))
-        _af_hasher.update(model.state_dict()[_kn].detach().cpu().to(torch.float32).contiguous().numpy().tobytes())
-    loaded_af_weights_sha256 = _af_hasher.hexdigest()
-
-    gripper_model: Optional[AFv8GripperRefiner] = None
-    gripper_meta: Optional[Dict[str, Any]] = None
-    effective_gripper_phase_mode = "p0_p5" if bool(args.gripper_dp_only) else "p5_only"
-    effective_gripper_schema = "dp_only_dual_phase" if bool(args.gripper_dp_only) else ""
-    effective_gripper_dp_margin = float(args.gripper_dp_margin) if args.gripper_dp_margin is not None else (0.5 if bool(args.gripper_dp_only) else 0.0)
-    if bool(args.gripper_dp_only) and args.gripper_checkpoint:
-        raise ValueError("Cannot pass both --gripper-dp-only and --gripper-checkpoint!")
-    if bool(args.gripper_dp_only) and str(args.gripper_decode_mode) == "shift_late":
-        raise ValueError("--gripper-dp-only with p0_p5 does not support shift_late!")
-    if args.gripper_checkpoint:
-        staged_g_ckpt = stage_ckpt_for_load(Path(args.gripper_checkpoint).resolve(strict=True))
-        g_ck = torch.load(str(staged_g_ckpt), map_location="cpu", weights_only=False)
-        g_schema = g_ck.get("gripper_schema_version")
-        if g_schema not in (GRIPPER_SCHEMA_VERSION, GRIPPER_SCHEMA_VERSION_V2, GRIPPER_SCHEMA_VERSION_V3):
-            raise ValueError(f"unsupported gripper_schema_version={g_schema!r}")
-        is_v3_gripper = (g_schema == GRIPPER_SCHEMA_VERSION_V3)
-        is_v2_gripper = (g_schema == GRIPPER_SCHEMA_VERSION_V2)
-        is_dual_phase_g = is_v2_gripper or is_v3_gripper
-        effective_gripper_schema = str(g_schema)
-        effective_gripper_phase_mode = "p0_p5" if is_dual_phase_g else "p5_only"
-        effective_gripper_dp_margin = float(args.gripper_dp_margin) if args.gripper_dp_margin is not None else (0.5 if is_dual_phase_g else 0.0)
-        if (not math.isfinite(effective_gripper_dp_margin)) or effective_gripper_dp_margin < 0.0:
-            raise ValueError(f"Invalid effective gripper_dp_margin={effective_gripper_dp_margin!r}")
-        if is_dual_phase_g and str(args.gripper_decode_mode) == "shift_late":
-            raise ValueError("--gripper-decode-mode shift_late is unsupported for unanchored dual-phase gripper!")
-        if g_ck.get("schema_sha256") != SCHEMA_SHA256_V8:
-            raise ValueError(f"gripper AF schema_sha256 mismatch: {g_ck.get('schema_sha256')} != {SCHEMA_SHA256_V8}")
-        if g_ck.get("frontend_manifest") != actual_frontend_manifest:
-            raise ValueError("gripper checkpoint frontend_manifest mismatch vs live Planner/DINO/stats!")
-        if (is_dual_phase_g or bool(args.refine_p0) or bool(args.refine_p5)) and (not bool(args.allow_cross_af_gripper)):
-            exp_af_sha = g_ck.get("af_weights_sha256")
-            if (not isinstance(exp_af_sha, str)) or (not exp_af_sha) or exp_af_sha != loaded_af_weights_sha256:
-                raise ValueError(
-                    f"G-A checkpoint af_weights_sha256={exp_af_sha!r} != loaded AF={loaded_af_weights_sha256!r}! "
-                    "Pass --allow-cross-af-gripper for explicit cross-AF ablation."
-                )
-            if g_ck.get("af_cfg") != ck.get("cfg"):
-                raise ValueError("G-A checkpoint af_cfg mismatch vs loaded AF checkpoint!")
-            ode_c = g_ck.get("af_ode_contract")
-            _eff_a_p0 = float(args.res_alpha if float(args.res_alpha_p0) < 0.0 else args.res_alpha_p0)
-            _eff_a_p5 = float(args.res_alpha if float(args.res_alpha_p5) < 0.0 else args.res_alpha_p5)
-            _eff_nsa_p0 = float(args.noise_scale_a if float(args.noise_scale_a_p0) < 0.0 else args.noise_scale_a_p0)
-            _eff_nsa_p5 = float(args.noise_scale_a if float(args.noise_scale_a_p5) < 0.0 else args.noise_scale_a_p5)
-            if str(args.soft_gate_mode) != "off":
-                raise ValueError("--soft-gate-mode alters G-A inputs! Pass --allow-cross-af-gripper explicitly.")
-            if float(args.action_lambda) >= 0.0 or abs(float(args.antithetic_weight) - 0.5) > 1e-12:
-                raise ValueError("--action-lambda / --antithetic-weight alters G-A inputs! Pass --allow-cross-af-gripper explicitly.")
-            if is_v3_gripper:
-                expected_v3 = build_af_ode_contract_v3_online_for_gripper(
-                    ode_grid=str(args.ode_grid),
-                    ode_solver=str(args.ode_solver),
-                    res_alpha_p0=_eff_a_p0,
-                    res_alpha_p5=_eff_a_p5,
-                    noise_scale_f=float(args.noise_scale_f),
-                    noise_scale_a_p0=_eff_nsa_p0,
-                    noise_scale_a_p5=_eff_nsa_p5,
-                    refine_p0=bool(args.refine_p0),
-                    refine_p5=bool(args.refine_p5),
-                    antithetic_samples=int(args.antithetic_samples),
-                    use_ema=(not bool(args.no_use_ema)),
-                    ttok_weights_sha256=str(ck["ttok_weights_sha256"]),
-                    stale_vision=bool(args.stale_vision),
-                    freeze_future_ode=bool(args.freeze_future_ode),
-                    disable_action_live_kv=bool(args.disable_action_live_kv),
-                    disable_action_future_read=bool(args.disable_action_future_read),
-                    gripper_phase_mode="p0_p5",
-                    seed_algo_version=SEED_ALGO_VERSION_V3,
-                )
-                if bool(args.p0_zero_noise) or (not isinstance(ode_c, dict)) or (not af_ode_contract_v2_matches(ode_c, expected_v3)):
-                    raise ValueError(f"v3 af_ode_contract mismatch! ckpt={ode_c!r} vs eval={expected_v3!r}")
-            elif is_v2_gripper:
-                expected_v2 = build_af_ode_contract_v2_for_gripper(
-                    ode_grid=str(args.ode_grid),
-                    ode_solver=str(args.ode_solver),
-                    res_alpha_p0=_eff_a_p0,
-                    res_alpha_p5=_eff_a_p5,
-                    noise_scale_f=float(args.noise_scale_f),
-                    noise_scale_a_p0=_eff_nsa_p0,
-                    noise_scale_a_p5=_eff_nsa_p5,
-                    p0_zero_noise=bool(args.p0_zero_noise),
-                    refine_p0=bool(args.refine_p0),
-                    refine_p5=bool(args.refine_p5),
-                    antithetic_samples=int(args.antithetic_samples),
-                    use_ema=(not bool(args.no_use_ema)),
-                    grip4_mode="state19_v31",
-                    state_mask_profile="full",
-                    executed_g4_source="none",
-                    ttok_weights_sha256=str(ck["ttok_weights_sha256"]),
-                    stale_vision=bool(args.stale_vision),
-                    freeze_future_ode=bool(args.freeze_future_ode),
-                    disable_action_live_kv=bool(args.disable_action_live_kv),
-                    disable_action_future_read=bool(args.disable_action_future_read),
-                    gripper_phase_mode="p0_p5",
-                    seed_algo_version=SEED_ALGO_VERSION_V2,
-                )
-                if (not isinstance(ode_c, dict)) or (not af_ode_contract_v2_matches(ode_c, expected_v2)):
-                    raise ValueError(f"af_ode_contract mismatch! ckpt={ode_c!r} vs eval={expected_v2!r}")
-            else:
-                cur_ode = build_af_ode_contract_for_gripper(
-                    ode_grid=str(args.ode_grid),
-                    ode_solver=str(args.ode_solver),
-                    res_alpha=float(args.res_alpha),
-                    noise_scale_f=float(args.noise_scale_f),
-                    noise_scale_a=float(args.noise_scale_a),
-                    use_ema=(not bool(args.no_use_ema)),
-                    grip4_mode=str(ck_args.get("grip4_mode", "legacy_dup")),
-                    state_mask_profile=str(ck_args.get("state_mask_profile", "full")),
-                    executed_g4_source=str(ck_args.get("executed_g4_source", "planner")),
-                    ttok_weights_sha256=str(ck["ttok_weights_sha256"]),
-                    stale_vision=bool(args.stale_vision),
-                    freeze_future_ode=bool(args.freeze_future_ode),
-                    disable_action_live_kv=bool(args.disable_action_live_kv),
-                    disable_action_future_read=bool(args.disable_action_future_read),
-                    antithetic_samples=int(args.antithetic_samples),
-                    refine_p0=bool(args.refine_p0),
-                )
-                ode_c_norm = dict(ode_c) if isinstance(ode_c, dict) else None
-                if isinstance(ode_c_norm, dict) and ("antithetic_samples" not in ode_c_norm) and ("refine_p0" not in ode_c_norm):
-                    ode_c_norm["antithetic_samples"] = 1
-                    ode_c_norm["refine_p0"] = False
-                if (not isinstance(ode_c_norm, dict)) or ode_c_norm != cur_ode:
-                    raise ValueError(
-                        f"G-A af_ode_contract={ode_c!r} != eval ODE={cur_ode!r}! "
-                        "Pass --allow-cross-af-gripper to override explicitly."
-                    )
-                if (
-                    abs(_eff_a_p0 - float(args.res_alpha)) > 1e-12
-                    or abs(_eff_a_p5 - float(args.res_alpha)) > 1e-12
-                    or abs(_eff_nsa_p0 - float(args.noise_scale_a)) > 1e-12
-                    or abs(_eff_nsa_p5 - float(args.noise_scale_a)) > 1e-12
-                    or bool(args.p0_zero_noise)
-                ):
-                    raise ValueError("Phase-split alpha/noise or --p0-zero-noise alters legacy G-A inputs!")
-        g_cfg = AFv8GripperConfig(**dict(g_ck["cfg"]))
-        gripper_model = AFv8GripperRefiner(g_cfg).to(device=device, dtype=torch.float32)
-        if args.gripper_no_ema:
-            gripper_model.load_state_dict(g_ck["model"], strict=True)
+        if args.checkpoint is None:
+            raise ValueError("--checkpoint is required unless --planner-only is passed!")
+        staged_af_ckpt = stage_ckpt_for_load(args.checkpoint.resolve(strict=True))
+        ck = torch.load(str(staged_af_ckpt), map_location="cpu", weights_only=False)
+        if ck.get("schema_sha256") != SCHEMA_SHA256_V8:
+            raise ValueError(f"schema_sha256 mismatch: {ck.get('schema_sha256')} != {SCHEMA_SHA256_V8}")
+        if ck.get("frontend_manifest") != actual_frontend_manifest:
+            raise ValueError("Checkpoint frontend_manifest mismatch vs live Planner/DINO/stats!")
+        cfg_dict = dict(ck["cfg"])
+        if isinstance(cfg_dict.get("sigma_a"), list):
+            cfg_dict["sigma_a"] = tuple(float(x) for x in cfg_dict["sigma_a"])
+        cfg = AFv8Config(**cfg_dict)
+        model = AFv8PairedBridgeFlowModel(cfg).to(device=device, dtype=torch.float32)
+        _verify_ckpt_buffers(model, ck.get("model"), "AF")
+        if args.no_use_ema:
+            model.load_state_dict(ck["model"], strict=True)
         else:
-            g_sh = g_ck["ema"]["shadow"]
-            g_params = dict(gripper_model.named_parameters())
-            if set(g_sh.keys()) != set(g_params.keys()):
-                raise KeyError("gripper EMA shadow key mismatch!")
+            sh = ck["ema"]["shadow"]
+            params = dict(model.named_parameters())
+            if set(sh.keys()) != set(params.keys()):
+                raise KeyError(f"EMA key mismatch! missing={set(params)-set(sh)}, extra={set(sh)-set(params)}")
             with torch.no_grad():
-                for gk, gp in g_params.items():
-                    gv = g_sh[gk]
-                    if tuple(gv.shape) != tuple(gp.shape) or gv.dtype != torch.float32 or (not torch.isfinite(gv).all()):
-                        raise ValueError(f"Invalid gripper EMA tensor for {gk}!")
-                    gp.copy_(gv.to(device=device, dtype=torch.float32))
-        gripper_model.eval().requires_grad_(False)
-        gripper_meta = {
-            "checkpoint": str(Path(args.gripper_checkpoint).resolve()),
-            "gripper_file_sha256": cfc.sha256_file(staged_g_ckpt),
+                for k, p in params.items():
+                    v = sh[k]
+                    if tuple(v.shape) != tuple(p.shape) or v.dtype != torch.float32 or (not torch.isfinite(v).all()):
+                        raise ValueError(f"Invalid EMA tensor for {k}: shape={tuple(v.shape)} dtype={v.dtype}")
+                    p.copy_(v.to(device=device, dtype=torch.float32))
+        model.eval().requires_grad_(False)
+
+        ttok_path = Path(args.ttok_path) if args.ttok_path else Path(ck["ttok_path"])
+        ttok, ttok_doc = load_frozen_ttok(str(ttok_path), device=device)
+        if ttok_doc["weights_sha256"] != ck["ttok_weights_sha256"]:
+            raise ValueError("T_tok weights_sha256 mismatch vs AF-v8 checkpoint!")
+
+        vision_vq = eu.load_local_magvit(device, magvit_dir=args.magvit_dir)
+        budget_tok, prompt_helper = eu.build_prompt_tools(args.planner_checkpoint, tokenizer_dir=args.tokenizer_dir)
+        planner = ff.FrozenPlannerDV61(
+            ckpt_dir=args.planner_checkpoint, device=device, compile_blocks=(not bool(args.no_compile_planner))
+        )
+        if bool(args.math_sdpa_eval):
+            torch.backends.cuda.enable_flash_sdp(False)
+            torch.backends.cuda.enable_mem_efficient_sdp(False)
+            torch.backends.cuda.enable_math_sdp(True)
+            if hasattr(torch.backends.cuda, "enable_cudnn_sdp"):
+                torch.backends.cuda.enable_cudnn_sdp(False)
+        dino = ff.FrozenDINOv3FrontendV61(
+            dino_dir=args.dino_dir, device=device, compile_static=(not args.no_compile_dino), dino_precision="fp32"
+        )
+
+        ck_args = ck.get("args", {}) if isinstance(ck.get("args"), dict) else {}
+        if bool(args.refine_p0):
+            validate_af_ckpt_for_dual_phase_p0(ck, cfg)
+        if bool(args.refine_p5):
+            validate_af_ckpt_for_paired_p5(ck, cfg)
+
+        _af_hasher = hashlib.sha256()
+        for _kn in sorted(model.state_dict().keys()):
+            _af_hasher.update(_kn.encode("utf-8"))
+            _af_hasher.update(model.state_dict()[_kn].detach().cpu().to(torch.float32).contiguous().numpy().tobytes())
+        loaded_af_weights_sha256 = _af_hasher.hexdigest()
+
+        gripper_model: Optional[AFv8GripperRefiner] = None
+        gripper_meta: Optional[Dict[str, Any]] = None
+        effective_gripper_phase_mode = "p0_p5" if bool(args.gripper_dp_only) else "p5_only"
+        effective_gripper_schema = "dp_only_dual_phase" if bool(args.gripper_dp_only) else ""
+        effective_gripper_dp_margin = float(args.gripper_dp_margin) if args.gripper_dp_margin is not None else (0.5 if bool(args.gripper_dp_only) else 0.0)
+        if bool(args.gripper_dp_only) and args.gripper_checkpoint:
+            raise ValueError("Cannot pass both --gripper-dp-only and --gripper-checkpoint!")
+        if bool(args.gripper_dp_only) and str(args.gripper_decode_mode) == "shift_late":
+            raise ValueError("--gripper-dp-only with p0_p5 does not support shift_late!")
+        if args.gripper_checkpoint:
+            staged_g_ckpt = stage_ckpt_for_load(Path(args.gripper_checkpoint).resolve(strict=True))
+            g_ck = torch.load(str(staged_g_ckpt), map_location="cpu", weights_only=False)
+            g_schema = g_ck.get("gripper_schema_version")
+            if g_schema not in (GRIPPER_SCHEMA_VERSION, GRIPPER_SCHEMA_VERSION_V2, GRIPPER_SCHEMA_VERSION_V3):
+                raise ValueError(f"unsupported gripper_schema_version={g_schema!r}")
+            is_v3_gripper = (g_schema == GRIPPER_SCHEMA_VERSION_V3)
+            is_v2_gripper = (g_schema == GRIPPER_SCHEMA_VERSION_V2)
+            is_dual_phase_g = is_v2_gripper or is_v3_gripper
+            effective_gripper_schema = str(g_schema)
+            effective_gripper_phase_mode = "p0_p5" if is_dual_phase_g else "p5_only"
+            effective_gripper_dp_margin = float(args.gripper_dp_margin) if args.gripper_dp_margin is not None else (0.5 if is_dual_phase_g else 0.0)
+            if (not math.isfinite(effective_gripper_dp_margin)) or effective_gripper_dp_margin < 0.0:
+                raise ValueError(f"Invalid effective gripper_dp_margin={effective_gripper_dp_margin!r}")
+            if is_dual_phase_g and str(args.gripper_decode_mode) == "shift_late":
+                raise ValueError("--gripper-decode-mode shift_late is unsupported for unanchored dual-phase gripper!")
+            if g_ck.get("schema_sha256") != SCHEMA_SHA256_V8:
+                raise ValueError(f"gripper AF schema_sha256 mismatch: {g_ck.get('schema_sha256')} != {SCHEMA_SHA256_V8}")
+            if g_ck.get("frontend_manifest") != actual_frontend_manifest:
+                raise ValueError("gripper checkpoint frontend_manifest mismatch vs live Planner/DINO/stats!")
+            if (is_dual_phase_g or bool(args.refine_p0) or bool(args.refine_p5)) and (not bool(args.allow_cross_af_gripper)):
+                exp_af_sha = g_ck.get("af_weights_sha256")
+                if (not isinstance(exp_af_sha, str)) or (not exp_af_sha) or exp_af_sha != loaded_af_weights_sha256:
+                    raise ValueError(
+                        f"G-A checkpoint af_weights_sha256={exp_af_sha!r} != loaded AF={loaded_af_weights_sha256!r}! "
+                        "Pass --allow-cross-af-gripper for explicit cross-AF ablation."
+                    )
+                if g_ck.get("af_cfg") != ck.get("cfg"):
+                    raise ValueError("G-A checkpoint af_cfg mismatch vs loaded AF checkpoint!")
+                ode_c = g_ck.get("af_ode_contract")
+                _eff_a_p0 = float(args.res_alpha if float(args.res_alpha_p0) < 0.0 else args.res_alpha_p0)
+                _eff_a_p5 = float(args.res_alpha if float(args.res_alpha_p5) < 0.0 else args.res_alpha_p5)
+                _eff_nsa_p0 = float(args.noise_scale_a if float(args.noise_scale_a_p0) < 0.0 else args.noise_scale_a_p0)
+                _eff_nsa_p5 = float(args.noise_scale_a if float(args.noise_scale_a_p5) < 0.0 else args.noise_scale_a_p5)
+                if str(args.soft_gate_mode) != "off":
+                    raise ValueError("--soft-gate-mode alters G-A inputs! Pass --allow-cross-af-gripper explicitly.")
+                if float(args.action_lambda) >= 0.0 or abs(float(args.antithetic_weight) - 0.5) > 1e-12:
+                    raise ValueError("--action-lambda / --antithetic-weight alters G-A inputs! Pass --allow-cross-af-gripper explicitly.")
+                if is_v3_gripper:
+                    expected_v3 = build_af_ode_contract_v3_online_for_gripper(
+                        ode_grid=str(args.ode_grid),
+                        ode_solver=str(args.ode_solver),
+                        res_alpha_p0=_eff_a_p0,
+                        res_alpha_p5=_eff_a_p5,
+                        noise_scale_f=float(args.noise_scale_f),
+                        noise_scale_a_p0=_eff_nsa_p0,
+                        noise_scale_a_p5=_eff_nsa_p5,
+                        refine_p0=bool(args.refine_p0),
+                        refine_p5=bool(args.refine_p5),
+                        antithetic_samples=int(args.antithetic_samples),
+                        use_ema=(not bool(args.no_use_ema)),
+                        ttok_weights_sha256=str(ck["ttok_weights_sha256"]),
+                        stale_vision=bool(args.stale_vision),
+                        freeze_future_ode=bool(args.freeze_future_ode),
+                        disable_action_live_kv=bool(args.disable_action_live_kv),
+                        disable_action_future_read=bool(args.disable_action_future_read),
+                        gripper_phase_mode="p0_p5",
+                        seed_algo_version=SEED_ALGO_VERSION_V3,
+                    )
+                    if bool(args.p0_zero_noise) or (not isinstance(ode_c, dict)) or (not af_ode_contract_v2_matches(ode_c, expected_v3)):
+                        raise ValueError(f"v3 af_ode_contract mismatch! ckpt={ode_c!r} vs eval={expected_v3!r}")
+                elif is_v2_gripper:
+                    expected_v2 = build_af_ode_contract_v2_for_gripper(
+                        ode_grid=str(args.ode_grid),
+                        ode_solver=str(args.ode_solver),
+                        res_alpha_p0=_eff_a_p0,
+                        res_alpha_p5=_eff_a_p5,
+                        noise_scale_f=float(args.noise_scale_f),
+                        noise_scale_a_p0=_eff_nsa_p0,
+                        noise_scale_a_p5=_eff_nsa_p5,
+                        p0_zero_noise=bool(args.p0_zero_noise),
+                        refine_p0=bool(args.refine_p0),
+                        refine_p5=bool(args.refine_p5),
+                        antithetic_samples=int(args.antithetic_samples),
+                        use_ema=(not bool(args.no_use_ema)),
+                        grip4_mode="state19_v31",
+                        state_mask_profile="full",
+                        executed_g4_source="none",
+                        ttok_weights_sha256=str(ck["ttok_weights_sha256"]),
+                        stale_vision=bool(args.stale_vision),
+                        freeze_future_ode=bool(args.freeze_future_ode),
+                        disable_action_live_kv=bool(args.disable_action_live_kv),
+                        disable_action_future_read=bool(args.disable_action_future_read),
+                        gripper_phase_mode="p0_p5",
+                        seed_algo_version=SEED_ALGO_VERSION_V2,
+                    )
+                    if (not isinstance(ode_c, dict)) or (not af_ode_contract_v2_matches(ode_c, expected_v2)):
+                        raise ValueError(f"af_ode_contract mismatch! ckpt={ode_c!r} vs eval={expected_v2!r}")
+                else:
+                    cur_ode = build_af_ode_contract_for_gripper(
+                        ode_grid=str(args.ode_grid),
+                        ode_solver=str(args.ode_solver),
+                        res_alpha=float(args.res_alpha),
+                        noise_scale_f=float(args.noise_scale_f),
+                        noise_scale_a=float(args.noise_scale_a),
+                        use_ema=(not bool(args.no_use_ema)),
+                        grip4_mode=str(ck_args.get("grip4_mode", "legacy_dup")),
+                        state_mask_profile=str(ck_args.get("state_mask_profile", "full")),
+                        executed_g4_source=str(ck_args.get("executed_g4_source", "planner")),
+                        ttok_weights_sha256=str(ck["ttok_weights_sha256"]),
+                        stale_vision=bool(args.stale_vision),
+                        freeze_future_ode=bool(args.freeze_future_ode),
+                        disable_action_live_kv=bool(args.disable_action_live_kv),
+                        disable_action_future_read=bool(args.disable_action_future_read),
+                        antithetic_samples=int(args.antithetic_samples),
+                        refine_p0=bool(args.refine_p0),
+                    )
+                    ode_c_norm = dict(ode_c) if isinstance(ode_c, dict) else None
+                    if isinstance(ode_c_norm, dict) and ("antithetic_samples" not in ode_c_norm) and ("refine_p0" not in ode_c_norm):
+                        ode_c_norm["antithetic_samples"] = 1
+                        ode_c_norm["refine_p0"] = False
+                    if (not isinstance(ode_c_norm, dict)) or ode_c_norm != cur_ode:
+                        raise ValueError(
+                            f"G-A af_ode_contract={ode_c!r} != eval ODE={cur_ode!r}! "
+                            "Pass --allow-cross-af-gripper to override explicitly."
+                        )
+                    if (
+                        abs(_eff_a_p0 - float(args.res_alpha)) > 1e-12
+                        or abs(_eff_a_p5 - float(args.res_alpha)) > 1e-12
+                        or abs(_eff_nsa_p0 - float(args.noise_scale_a)) > 1e-12
+                        or abs(_eff_nsa_p5 - float(args.noise_scale_a)) > 1e-12
+                        or bool(args.p0_zero_noise)
+                    ):
+                        raise ValueError("Phase-split alpha/noise or --p0-zero-noise alters legacy G-A inputs!")
+            g_cfg = AFv8GripperConfig(**dict(g_ck["cfg"]))
+            gripper_model = AFv8GripperRefiner(g_cfg).to(device=device, dtype=torch.float32)
+            _verify_ckpt_buffers(gripper_model, g_ck.get("model"), "Gripper")
+            if args.gripper_no_ema:
+                gripper_model.load_state_dict(g_ck["model"], strict=True)
+            else:
+                g_sh = g_ck["ema"]["shadow"]
+                g_params = dict(gripper_model.named_parameters())
+                if set(g_sh.keys()) != set(g_params.keys()):
+                    raise KeyError("gripper EMA shadow key mismatch!")
+                with torch.no_grad():
+                    for gk, gp in g_params.items():
+                        gv = g_sh[gk]
+                        if tuple(gv.shape) != tuple(gp.shape) or gv.dtype != torch.float32 or (not torch.isfinite(gv).all()):
+                            raise ValueError(f"Invalid gripper EMA tensor for {gk}!")
+                        gp.copy_(gv.to(device=device, dtype=torch.float32))
+            gripper_model.eval().requires_grad_(False)
+            gripper_meta = {
+                "checkpoint": str(Path(args.gripper_checkpoint).resolve()),
+                "gripper_file_sha256": cfc.sha256_file(staged_g_ckpt),
+                "gripper_schema_version": effective_gripper_schema,
+                "gripper_phase_mode": effective_gripper_phase_mode,
+                "step": g_ck.get("step"),
+                "cfg": g_ck.get("cfg"),
+                "af_weights_sha256": g_ck.get("af_weights_sha256"),
+                "loaded_af_weights_sha256": loaded_af_weights_sha256,
+                "allow_cross_af_gripper": bool(args.allow_cross_af_gripper),
+                "use_ema": (not bool(args.gripper_no_ema)),
+                "decode_mode": str(args.gripper_decode_mode),
+                "dp_margin": float(effective_gripper_dp_margin),
+                "tau_g": float(args.gripper_tau_g),
+            }
+
+        controller = AFv8CALVINController(
+            planner=planner, dino=dino, ttok=ttok, model=model,
+            vision_vq=vision_vq, budget_tok=budget_tok, prompt_helper=prompt_helper,
+            q01_eff=q01_eff, q99_eff=q99_eff, device=device,
+            ode_grid=ODE_GRIDS_V8[args.ode_grid],
+            ode_solver=args.ode_solver, res_alpha=args.res_alpha,
+            res_alpha_p0=args.res_alpha_p0, res_alpha_p5=args.res_alpha_p5,
+            noise_scale_f=args.noise_scale_f, noise_scale_a=args.noise_scale_a,
+            noise_scale_a_p0=args.noise_scale_a_p0, noise_scale_a_p5=args.noise_scale_a_p5,
+            soft_gate_mode=args.soft_gate_mode, soft_gate_lambda=args.soft_gate_lambda,
+            soft_gate_d_lo=args.soft_gate_d_lo, soft_gate_d_hi=args.soft_gate_d_hi,
+            soft_gate_h_lo=args.soft_gate_h_lo, soft_gate_h_hi=args.soft_gate_h_hi,
+            stale_vision=args.stale_vision, freeze_future_ode=args.freeze_future_ode,
+            disable_action_live_kv=args.disable_action_live_kv,
+            disable_action_future_read=args.disable_action_future_read,
+            grip_margin=args.grip_margin,
+            compile_ode=(not args.no_compile_ode),
+            refine_p0=bool(args.refine_p0),
+            refine_p5=bool(args.refine_p5),
+            antithetic_samples=int(args.antithetic_samples),
+            antithetic_weight=float(args.antithetic_weight),
+            action_lambda=float(args.action_lambda),
+            p0_zero_noise=bool(args.p0_zero_noise),
+            gripper_model=gripper_model,
+            gripper_dp_only=bool(args.gripper_dp_only),
+            gripper_decode_mode=str(args.gripper_decode_mode),
+            gripper_dp_margin=float(effective_gripper_dp_margin),
+            gripper_tau_g=float(args.gripper_tau_g),
+            gripper_phase_mode=effective_gripper_phase_mode,
+        )
+        worker_model_meta = {
+            "eval_mode": "af_eval",
+            "checkpoint": str(args.checkpoint.resolve()),
+            "checkpoint_file_sha256": cfc.sha256_file(staged_af_ckpt),
+            "af_weights_sha256": loaded_af_weights_sha256,
+            "step": ck.get("step"),
+            "cfg": ck.get("cfg"),
+            "gripper": gripper_meta,
+        }
+        worker_config_doc = {
+            "eval_mode": "af_eval",
+            "grip_hard_decode": "p64_ge_0p5",
+            "ode_grid": args.ode_grid,
+            "ode_solver": str(args.ode_solver),
+            "ode_eval_times": (list(MID1_EULER_EVAL_TIMES) if args.ode_solver == "mid1_euler" else [float(x) for x in ODE_GRIDS_V8[args.ode_grid][:-1]]),
+            "antithetic_samples": int(args.antithetic_samples),
+            "antithetic_weight": float(controller.antithetic_weight),
+            "action_lambda_override": controller.action_lambda,
+            "res_alpha": float(args.res_alpha),
+            "res_alpha_p0": float(controller.res_alpha_p0),
+            "res_alpha_p5": float(controller.res_alpha_p5),
+            "noise_scale_f": args.noise_scale_f,
+            "noise_scale_a": args.noise_scale_a,
+            "noise_scale_a_p0": float(controller.noise_scale_a_p0),
+            "noise_scale_a_p5": float(controller.noise_scale_a_p5),
+            "effective_noise_scale_a_p0": (0.0 if controller.p0_zero_noise else float(controller.noise_scale_a_p0)),
+            "effective_noise_scale_f_p0": (0.0 if controller.p0_zero_noise else float(controller.noise_scale_f)),
+            "soft_gate_mode": str(controller.soft_gate_mode),
+            "soft_gate_lambda": float(controller.soft_gate_lambda),
+            "soft_gate_d_lo": float(controller.soft_gate_d_lo),
+            "soft_gate_d_hi": float(controller.soft_gate_d_hi),
+            "soft_gate_h_lo": float(controller.soft_gate_h_lo),
+            "soft_gate_h_hi": float(controller.soft_gate_h_hi),
+            "refine_p0": bool(args.refine_p0),
+            "p0_zero_noise": bool(args.p0_zero_noise),
+            "refine_p5": bool(args.refine_p5),
+            "stale_vision": bool(args.stale_vision),
+            "freeze_future_ode": bool(args.freeze_future_ode),
+            "disable_action_live_kv": bool(args.disable_action_live_kv),
+            "disable_action_future_read": bool(args.disable_action_future_read),
+            "grip_margin": float(args.grip_margin),
+            "state_cond_dim": int(cfg.state_cond_dim),
+            "use_future_intent_kv": bool(cfg.use_future_intent_kv),
+            "p_pair0_train": float(ck_args.get("p_pair0", 0.0)),
+            "route_mode": str(cfg.route_mode),
+            "action_target_mode": str(controller.action_target_mode),
+            "action_lambda_emb_mode": str(getattr(cfg, "action_lambda_emb_mode", "bell_log2")),
+            "future_lambda_cond": bool(getattr(cfg, "future_lambda_cond", True)),
+            "clip_aff6": bool(controller.clip_aff6),
+            "use_lang_1d_pe": bool(cfg.use_lang_1d_pe),
+            "lang_pe_mode": str(cfg.lang_pe_mode),
+            "gripper_checkpoint": (str(Path(args.gripper_checkpoint).resolve()) if args.gripper_checkpoint else ""),
+            "gripper_dp_only": bool(args.gripper_dp_only),
             "gripper_schema_version": effective_gripper_schema,
             "gripper_phase_mode": effective_gripper_phase_mode,
-            "step": g_ck.get("step"),
-            "cfg": g_ck.get("cfg"),
-            "af_weights_sha256": g_ck.get("af_weights_sha256"),
-            "loaded_af_weights_sha256": loaded_af_weights_sha256,
+            "gripper_decode_mode": str(args.gripper_decode_mode),
+            "gripper_dp_margin": float(effective_gripper_dp_margin),
+            "gripper_tau_g": float(args.gripper_tau_g),
+            "gripper_use_ema": (not bool(args.gripper_no_ema)),
             "allow_cross_af_gripper": bool(args.allow_cross_af_gripper),
-            "use_ema": (not bool(args.gripper_no_ema)),
-            "decode_mode": str(args.gripper_decode_mode),
-            "dp_margin": float(effective_gripper_dp_margin),
-            "tau_g": float(args.gripper_tau_g),
+            "sdpa_backend_eval": ("math" if bool(args.math_sdpa_eval) else "default"),
+            "sigma_f_source": str(ck.get("sigma_f_source", "legacy_or_manifest")),
+            "dino_train_precision": str(ck_args.get("dino_train_precision", "fp32")),
+            "af_train_tf32": bool(ck_args.get("af_train_tf32", 0)),
+            "fused_adamw": bool(ck_args.get("fused_adamw", 0)),
+            "sigma_f": float(cfg.sigma_f),
+            "sigma_a": [float(x) for x in cfg.sigma_a],
+            "use_ema": (not bool(args.no_use_ema)),
+            "compile_ode": (not bool(args.no_compile_ode)),
+            "compile_dino": (not bool(args.no_compile_dino)),
+            "compile_planner": (not bool(args.no_compile_planner)),
+            "action_step_fp64": bool(args.action_step_fp64),
+            "record_physics": bool(args.record_physics),
+            "save_fail_keyframes": bool(args.save_fail_keyframes),
+            "env_reset_mode": "official_reuse_per_worker",
+            "num_chains": num_chains,
+            "num_workers": int(args.num_workers),
         }
-
-    controller = AFv8CALVINController(
-        planner=planner, dino=dino, ttok=ttok, model=model,
-        vision_vq=vision_vq, budget_tok=budget_tok, prompt_helper=prompt_helper,
-        q01_eff=q01_eff, q99_eff=q99_eff, device=device,
-        ode_grid=ODE_GRIDS_V8[args.ode_grid],
-        ode_solver=args.ode_solver, res_alpha=args.res_alpha,
-        res_alpha_p0=args.res_alpha_p0, res_alpha_p5=args.res_alpha_p5,
-        noise_scale_f=args.noise_scale_f, noise_scale_a=args.noise_scale_a,
-        noise_scale_a_p0=args.noise_scale_a_p0, noise_scale_a_p5=args.noise_scale_a_p5,
-        soft_gate_mode=args.soft_gate_mode, soft_gate_lambda=args.soft_gate_lambda,
-        soft_gate_d_lo=args.soft_gate_d_lo, soft_gate_d_hi=args.soft_gate_d_hi,
-        soft_gate_h_lo=args.soft_gate_h_lo, soft_gate_h_hi=args.soft_gate_h_hi,
-        stale_vision=args.stale_vision, freeze_future_ode=args.freeze_future_ode,
-        disable_action_live_kv=args.disable_action_live_kv,
-        disable_action_future_read=args.disable_action_future_read,
-        grip_margin=args.grip_margin,
-        compile_ode=(not args.no_compile_ode),
-        refine_p0=bool(args.refine_p0),
-        refine_p5=bool(args.refine_p5),
-        antithetic_samples=int(args.antithetic_samples),
-        antithetic_weight=float(args.antithetic_weight),
-        action_lambda=float(args.action_lambda),
-        p0_zero_noise=bool(args.p0_zero_noise),
-        gripper_model=gripper_model,
-        gripper_dp_only=bool(args.gripper_dp_only),
-        gripper_decode_mode=str(args.gripper_decode_mode),
-        gripper_dp_margin=float(effective_gripper_dp_margin),
-        gripper_tau_g=float(args.gripper_tau_g),
-        gripper_phase_mode=effective_gripper_phase_mode,
-    )
 
     my_indices = list(range(args.worker_id, num_chains, args.num_workers))
     lat_p0_ms: List[float] = []
@@ -1276,10 +1672,29 @@ def _run_worker(args: argparse.Namespace) -> None:
                 bundle: Optional[PlanBundleV8] = None
                 cur_actions_5: Optional[np.ndarray] = None
                 b1_actions_chunk: Optional[np.ndarray] = None
+                cur_win_phase: Optional[str] = None
+                cur_win_g: List[float] = []
+
+                def _flush_exec_grip_win() -> None:
+                    nonlocal cur_win_phase, cur_win_g
+                    if cur_win_g and cur_win_phase in ("p0", "p5"):
+                        controller.grip_stats_accum[f"n_exec_{cur_win_phase}_windows"] = (
+                            controller.grip_stats_accum.get(f"n_exec_{cur_win_phase}_windows", 0) + 1
+                        )
+                        fl_cnt = sum(
+                            1 for _j in range(len(cur_win_g) - 1) if abs(cur_win_g[_j + 1] - cur_win_g[_j]) > 1e-6
+                        )
+                        if fl_cnt > 1:
+                            controller.grip_stats_accum[f"n_exec_{cur_win_phase}_multiflip"] = (
+                                controller.grip_stats_accum.get(f"n_exec_{cur_win_phase}_multiflip", 0) + 1
+                            )
+                    cur_win_g = []
 
                 while steps < eu.EP_LEN:
                     p_in_chunk = steps % HORIZON
                     if p_in_chunk == 0:
+                        _flush_exec_grip_win()
+                        cur_win_phase = "p0"
                         chunk_seed = _derive_chunk_seeds(base_seed, ci, si, steps)
                         prev5_state = pose_ring[0] if len(pose_ring) == 6 else None
                         bundle, b1_actions_chunk, cur_actions_5, dt_p0 = controller.create_plan_bundle(
@@ -1291,28 +1706,64 @@ def _run_worker(args: argparse.Namespace) -> None:
                             raise AssertionError(f"p=0 modified slot-4 gripper in p5_only mode ({cur_actions_5[4,6]} != {b1_actions_chunk[4,6]})!")
                         lat_p0_ms.append(dt_p0)
                     elif p_in_chunk == 5:
-                        assert bundle is not None and cur_actions_5 is not None and b1_actions_chunk is not None and last_executed_grip is not None
+                        _flush_exec_grip_win()
+                        cur_win_phase = "p5"
+                        assert cur_actions_5 is not None and b1_actions_chunk is not None and last_executed_grip is not None
                         if abs(float(last_executed_grip) - float(cur_actions_5[4, 6])) > 1e-6:
                             raise AssertionError(f"last_executed_grip ({last_executed_grip}) != cur_actions_5[4,6] ({cur_actions_5[4,6]})!")
                         if controller.refine_p5 or (controller.gripper_model is not None) or controller.gripper_dp_only:
+                            assert bundle is not None
                             cur_actions_5, dt_p5 = controller.refine_at_p5(bundle, obs, executed_g4=float(last_executed_grip))
                             lat_p5_ms.append(dt_p5)
                         else:
                             cur_actions_5 = b1_actions_chunk[SUFFIX_LEN:HORIZON].copy()
 
                     assert cur_actions_5 is not None
-                    act_phys = cur_actions_5[p_in_chunk % SUFFIX_LEN]
+                    slot_in_5 = p_in_chunk % SUFFIX_LEN
+                    act_phys = cur_actions_5[slot_in_5]
                     if (not np.isfinite(act_phys).all()) or float(np.abs(act_phys[:6]).max()) > 1.0001 or (abs(float(act_phys[6])) != 1.0):
                         raise FloatingPointError(f"Invalid physical action at chain={ci}, subtask={si}, step={steps}: {act_phys}")
                     if tracker is not None and p_in_chunk >= 5 and b1_actions_chunk is not None:
                         tracker.record_p5_action_delta(act_phys[:6], b1_actions_chunk[p_in_chunk, :6])
 
                     prev_g_before_step = last_executed_grip
+                    eef_before = np.asarray(obs["robot_obs"][:3], dtype=np.float64).copy()
                     step_cmd = act_phys.copy() if args.action_step_fp64 else act_phys.astype(np.float32)
                     obs, _, _, current_info = env.step(step_cmd)
+                    eef_after = np.asarray(obs["robot_obs"][:3], dtype=np.float64)
+                    eef_step_disp = float(np.linalg.norm(eef_after - eef_before))
+                    _diag_src = controller._last_p0_diag if p_in_chunk < SUFFIX_LEN else controller._last_p5_diag
+                    if _diag_src is not None:
+                        _accum_motion_step(
+                            controller.motion_diag_accum,
+                            ("p0_exec" if p_in_chunk < SUFFIX_LEN else "p5_exec"),
+                            _diag_src["b1_phys"][slot_in_5],
+                            _diag_src["ode_phys_pre"][slot_in_5],
+                            _diag_src["alpha_phys_pre"][slot_in_5],
+                            act_phys[:6],
+                            eef_step_disp,
+                        )
                     pose_ring.append(_extract_obs_state7_fp64(obs, device))
                     sent_g = float(act_phys[6])
                     last_executed_grip = sent_g
+                    controller.grip_stats_accum["n_exec_steps"] = controller.grip_stats_accum.get("n_exec_steps", 0) + 1
+                    if sent_g > 0.0:
+                        controller.grip_stats_accum["n_exec_open"] = controller.grip_stats_accum.get("n_exec_open", 0) + 1
+                    else:
+                        controller.grip_stats_accum["n_exec_close"] = controller.grip_stats_accum.get("n_exec_close", 0) + 1
+                    cur_win_g.append(sent_g)
+                    if steps == 0 and si > 0 and prev_g_before_step is not None:
+                        controller.grip_stats_accum["n_exec_opp_subtask_switch"] = controller.grip_stats_accum.get("n_exec_opp_subtask_switch", 0) + 1
+                        if abs(sent_g - prev_g_before_step) > 1e-6:
+                            controller.grip_stats_accum["n_exec_flips_subtask_switch"] = controller.grip_stats_accum.get("n_exec_flips_subtask_switch", 0) + 1
+                    elif p_in_chunk == 5 and prev_g_before_step is not None:
+                        controller.grip_stats_accum["n_exec_opp_4to5"] = controller.grip_stats_accum.get("n_exec_opp_4to5", 0) + 1
+                        if abs(sent_g - prev_g_before_step) > 1e-6:
+                            controller.grip_stats_accum["n_exec_flips_4to5"] = controller.grip_stats_accum.get("n_exec_flips_4to5", 0) + 1
+                    elif p_in_chunk == 0 and steps > 0 and prev_g_before_step is not None:
+                        controller.grip_stats_accum["n_exec_opp_9to0"] = controller.grip_stats_accum.get("n_exec_opp_9to0", 0) + 1
+                        if abs(sent_g - prev_g_before_step) > 1e-6:
+                            controller.grip_stats_accum["n_exec_flips_9to0"] = controller.grip_stats_accum.get("n_exec_flips_9to0", 0) + 1
                     if b1_actions_chunk is not None and abs(sent_g - float(b1_actions_chunk[p_in_chunk, 6])) > 1e-6:
                         controller.grip_stats_accum["n_executed_slot_overrides"] = controller.grip_stats_accum.get("n_executed_slot_overrides", 0) + 1
                     if p_in_chunk == 4 and b1_actions_chunk is not None and abs(sent_g - float(b1_actions_chunk[4, 6])) > 1e-6:
@@ -1333,6 +1784,8 @@ def _run_worker(args: argparse.Namespace) -> None:
                         bundle = None
                         cur_actions_5 = None
                         break
+                _flush_exec_grip_win()
+                cur_win_phase = None
 
                 tr_rec: Dict[str, Any] = {"subtask_idx": si, "task_name": task_name, "success": solved, "steps": steps}
                 if start_contacts_s0 is not None:
@@ -1375,81 +1828,8 @@ def _run_worker(args: argparse.Namespace) -> None:
             "schema_sha256": SCHEMA_SHA256_V8,
             "sequences_sha256": seq_sha,
             "seed": base_seed,
-            "model_meta": {
-                "checkpoint": str(args.checkpoint.resolve()),
-                "checkpoint_file_sha256": cfc.sha256_file(staged_af_ckpt),
-                "af_weights_sha256": loaded_af_weights_sha256,
-                "step": ck.get("step"),
-                "cfg": ck.get("cfg"),
-                "gripper": gripper_meta,
-            },
-            "config": {
-                "ode_grid": args.ode_grid,
-                "ode_solver": str(args.ode_solver),
-                "ode_eval_times": (list(MID1_EULER_EVAL_TIMES) if args.ode_solver == "mid1_euler" else [float(x) for x in ODE_GRIDS_V8[args.ode_grid][:-1]]),
-                "antithetic_samples": int(args.antithetic_samples),
-                "antithetic_weight": float(controller.antithetic_weight),
-                "action_lambda_override": controller.action_lambda,
-                "res_alpha": float(args.res_alpha),
-                "res_alpha_p0": float(controller.res_alpha_p0),
-                "res_alpha_p5": float(controller.res_alpha_p5),
-                "noise_scale_f": args.noise_scale_f,
-                "noise_scale_a": args.noise_scale_a,
-                "noise_scale_a_p0": float(controller.noise_scale_a_p0),
-                "noise_scale_a_p5": float(controller.noise_scale_a_p5),
-                "effective_noise_scale_a_p0": (0.0 if controller.p0_zero_noise else float(controller.noise_scale_a_p0)),
-                "effective_noise_scale_f_p0": (0.0 if controller.p0_zero_noise else float(controller.noise_scale_f)),
-                "soft_gate_mode": str(controller.soft_gate_mode),
-                "soft_gate_lambda": float(controller.soft_gate_lambda),
-                "soft_gate_d_lo": float(controller.soft_gate_d_lo),
-                "soft_gate_d_hi": float(controller.soft_gate_d_hi),
-                "soft_gate_h_lo": float(controller.soft_gate_h_lo),
-                "soft_gate_h_hi": float(controller.soft_gate_h_hi),
-                "refine_p0": bool(args.refine_p0),
-                "p0_zero_noise": bool(args.p0_zero_noise),
-                "refine_p5": bool(args.refine_p5),
-                "stale_vision": bool(args.stale_vision),
-                "freeze_future_ode": bool(args.freeze_future_ode),
-                "disable_action_live_kv": bool(args.disable_action_live_kv),
-                "disable_action_future_read": bool(args.disable_action_future_read),
-                "grip_margin": float(args.grip_margin),
-                "state_cond_dim": int(cfg.state_cond_dim),
-                "use_future_intent_kv": bool(cfg.use_future_intent_kv),
-                "p_pair0_train": float(ck_args.get("p_pair0", 0.0)),
-                "route_mode": str(cfg.route_mode),
-                "action_target_mode": str(controller.action_target_mode),
-                "action_lambda_emb_mode": str(getattr(cfg, "action_lambda_emb_mode", "bell_log2")),
-                "future_lambda_cond": bool(getattr(cfg, "future_lambda_cond", True)),
-                "clip_aff6": bool(controller.clip_aff6),
-                "use_lang_1d_pe": bool(cfg.use_lang_1d_pe),
-                "lang_pe_mode": str(cfg.lang_pe_mode),
-                "gripper_checkpoint": (str(Path(args.gripper_checkpoint).resolve()) if args.gripper_checkpoint else ""),
-                "gripper_dp_only": bool(args.gripper_dp_only),
-                "gripper_schema_version": effective_gripper_schema,
-                "gripper_phase_mode": effective_gripper_phase_mode,
-                "gripper_decode_mode": str(args.gripper_decode_mode),
-                "gripper_dp_margin": float(effective_gripper_dp_margin),
-                "gripper_tau_g": float(args.gripper_tau_g),
-                "gripper_use_ema": (not bool(args.gripper_no_ema)),
-                "allow_cross_af_gripper": bool(args.allow_cross_af_gripper),
-                "sdpa_backend_eval": ("math" if bool(args.math_sdpa_eval) else "default"),
-                "sigma_f_source": str(ck.get("sigma_f_source", "legacy_or_manifest")),
-                "dino_train_precision": str(ck_args.get("dino_train_precision", "fp32")),
-                "af_train_tf32": bool(ck_args.get("af_train_tf32", 0)),
-                "fused_adamw": bool(ck_args.get("fused_adamw", 0)),
-                "sigma_f": float(cfg.sigma_f),
-                "sigma_a": [float(x) for x in cfg.sigma_a],
-                "use_ema": (not bool(args.no_use_ema)),
-                "compile_ode": (not bool(args.no_compile_ode)),
-                "compile_dino": (not bool(args.no_compile_dino)),
-                "compile_planner": (not bool(args.no_compile_planner)),
-                "action_step_fp64": bool(args.action_step_fp64),
-                "record_physics": bool(args.record_physics),
-                "save_fail_keyframes": bool(args.save_fail_keyframes),
-                "env_reset_mode": "official_reuse_per_worker",
-                "num_chains": num_chains,
-                "num_workers": int(args.num_workers),
-            },
+            "model_meta": worker_model_meta,
+            "config": worker_config_doc,
             "chains": chain_records,
             "per_task_attempts": per_task_attempts,
             "per_task_successes": per_task_successes,
@@ -1457,6 +1837,7 @@ def _run_worker(args: argparse.Namespace) -> None:
             "lat_plate_ms": lat_p5_ms,
             "gripper_stats": controller.grip_stats_accum,
             "soft_gate_stats": controller.soft_gate_accum,
+            "motion_diag_raw": controller.motion_diag_accum,
         },
     )
 
@@ -1502,36 +1883,51 @@ def _run_coordinator(args: argparse.Namespace) -> None:
     run_id = uuid.uuid4().hex[:12]
 
     src_sha = compute_source_files_sha256_v8(SCRIPT_DIR)
+    eval_src_sha = compute_eval_source_files_sha256_v8(SCRIPT_DIR)
     _g_src_p = REPO_ROOT / "actionsketch" / "gripper.py"
     gripper_src_sha = hashlib.sha256(_g_src_p.read_bytes()).hexdigest() if _g_src_p.is_file() else ""
     from actionsketch.ckpt_io import stage_ckpt_for_load
 
-    staged_af_hdr = stage_ckpt_for_load(args.checkpoint.resolve(strict=True))
-    ck_hdr = torch.load(str(staged_af_hdr), map_location="meta", weights_only=False)
-    g_schema_hdr = "dp_only_dual_phase" if bool(args.gripper_dp_only) else ""
-    g_phase_hdr = "p0_p5" if bool(args.gripper_dp_only) else "p5_only"
-    g_cfg_hdr: Dict[str, Any] = {}
-    eff_dp_margin_hdr = float(args.gripper_dp_margin) if args.gripper_dp_margin is not None else (0.5 if bool(args.gripper_dp_only) else 0.0)
-    if bool(args.gripper_dp_only) and args.gripper_checkpoint:
-        raise ValueError("Cannot pass both --gripper-dp-only and --gripper-checkpoint!")
-    if bool(args.gripper_dp_only) and str(args.gripper_decode_mode) == "shift_late":
-        raise ValueError("--gripper-dp-only with p0_p5 does not support shift_late!")
-    if args.gripper_checkpoint:
-        staged_g_hdr = stage_ckpt_for_load(Path(args.gripper_checkpoint).resolve(strict=True))
-        g_hdr = torch.load(str(staged_g_hdr), map_location="meta", weights_only=False)
-        g_schema_hdr = str(g_hdr.get("gripper_schema_version", ""))
-        if g_schema_hdr not in (GRIPPER_SCHEMA_VERSION, GRIPPER_SCHEMA_VERSION_V2, GRIPPER_SCHEMA_VERSION_V3):
-            raise ValueError(f"unsupported gripper_schema_version={g_schema_hdr!r}")
-        g_phase_hdr = "p0_p5" if g_schema_hdr in (GRIPPER_SCHEMA_VERSION_V2, GRIPPER_SCHEMA_VERSION_V3) else "p5_only"
-        g_cfg_hdr = dict(g_hdr.get("cfg", {})) if isinstance(g_hdr.get("cfg"), dict) else {}
-        eff_dp_margin_hdr = float(args.gripper_dp_margin) if args.gripper_dp_margin is not None else (0.5 if g_phase_hdr == "p0_p5" else 0.0)
-        if g_phase_hdr == "p0_p5" and str(args.gripper_decode_mode) == "shift_late":
-            raise ValueError("--gripper-decode-mode shift_late is unsupported for unanchored v2 dual-phase p=0!")
+    if bool(args.planner_only):
+        if args.gripper_checkpoint or bool(args.gripper_dp_only):
+            raise ValueError("--planner-only forbids --gripper-checkpoint and --gripper-dp-only!")
+        ck_hdr = {}
+        g_schema_hdr = ""
+        g_phase_hdr = "none"
+        g_cfg_hdr = {}
+        eff_dp_margin_hdr = 0.0
+    else:
+        if args.checkpoint is None:
+            raise ValueError("--checkpoint is required unless --planner-only is passed!")
+        staged_af_hdr = stage_ckpt_for_load(args.checkpoint.resolve(strict=True))
+        ck_hdr = torch.load(str(staged_af_hdr), map_location="meta", weights_only=False)
+        g_schema_hdr = "dp_only_dual_phase" if bool(args.gripper_dp_only) else ""
+        g_phase_hdr = "p0_p5" if bool(args.gripper_dp_only) else "p5_only"
+        g_cfg_hdr = {}
+        eff_dp_margin_hdr = float(args.gripper_dp_margin) if args.gripper_dp_margin is not None else (0.5 if bool(args.gripper_dp_only) else 0.0)
+        if bool(args.gripper_dp_only) and args.gripper_checkpoint:
+            raise ValueError("Cannot pass both --gripper-dp-only and --gripper-checkpoint!")
+        if bool(args.gripper_dp_only) and str(args.gripper_decode_mode) == "shift_late":
+            raise ValueError("--gripper-dp-only with p0_p5 does not support shift_late!")
+        if args.gripper_checkpoint:
+            staged_g_hdr = stage_ckpt_for_load(Path(args.gripper_checkpoint).resolve(strict=True))
+            g_hdr = torch.load(str(staged_g_hdr), map_location="meta", weights_only=False)
+            g_schema_hdr = str(g_hdr.get("gripper_schema_version", ""))
+            if g_schema_hdr not in (GRIPPER_SCHEMA_VERSION, GRIPPER_SCHEMA_VERSION_V2, GRIPPER_SCHEMA_VERSION_V3):
+                raise ValueError(f"unsupported gripper_schema_version={g_schema_hdr!r}")
+            g_phase_hdr = "p0_p5" if g_schema_hdr in (GRIPPER_SCHEMA_VERSION_V2, GRIPPER_SCHEMA_VERSION_V3) else "p5_only"
+            g_cfg_hdr = dict(g_hdr.get("cfg", {})) if isinstance(g_hdr.get("cfg"), dict) else {}
+            eff_dp_margin_hdr = float(args.gripper_dp_margin) if args.gripper_dp_margin is not None else (0.5 if g_phase_hdr == "p0_p5" else 0.0)
+            if g_phase_hdr == "p0_p5" and str(args.gripper_decode_mode) == "shift_late":
+                raise ValueError("--gripper-decode-mode shift_late is unsupported for unanchored v2 dual-phase p=0!")
     cache_tag = hashlib.sha256(
         json.dumps(
             {
                 "schema": SCHEMA_SHA256_V8,
                 "src": src_sha,
+                "eval_src": eval_src_sha,
+                "planner_only": bool(args.planner_only),
+                "planner_sha": str(ft_meta.get("model_safetensors_sha256", "")),
                 "gripper_src": gripper_src_sha,
                 "cfg": ck_hdr.get("cfg", {}),
                 "grid": args.ode_grid,
@@ -1593,7 +1989,6 @@ def _run_coordinator(args: argparse.Namespace) -> None:
             cmd = [
                 sys.executable, "-u", str(Path(__file__).resolve()),
                 "--worker", "--worker-id", str(wid), "--run-id", run_id, "--num-workers", str(num_workers),
-                "--checkpoint", str(args.checkpoint.resolve()),
                 "--ode-grid", args.ode_grid,
                 "--ode-solver", str(args.ode_solver),
                 "--antithetic-samples", str(int(args.antithetic_samples)),
@@ -1632,6 +2027,10 @@ def _run_coordinator(args: argparse.Namespace) -> None:
                 "--calvin-data-dir", str(args.calvin_data_dir),
                 "--output", str(args.output),
             ]
+            if bool(args.planner_only):
+                cmd.append("--planner-only")
+            else:
+                cmd += ["--checkpoint", str(args.checkpoint.resolve())]
             if args.ttok_path:
                 cmd += ["--ttok-path", str(args.ttok_path)]
             if args.gripper_checkpoint:
@@ -1695,6 +2094,7 @@ def _run_coordinator(args: argparse.Namespace) -> None:
     t_suc: Dict[str, int] = {}
     g_stats_tot: Dict[str, int] = {}
     sg_tot: Dict[str, float] = {}
+    md_tot: Dict[str, Dict[str, Any]] = _init_motion_diag_accum()
     model_meta = None
     worker_cfg = None
     for wid in range(num_workers):
@@ -1718,6 +2118,25 @@ def _run_coordinator(args: argparse.Namespace) -> None:
             g_stats_tot[gk] = g_stats_tot.get(gk, 0) + int(gv)
         for sk, sv in doc.get("soft_gate_stats", {}).items():
             sg_tot[sk] = sg_tot.get(sk, 0.0) + float(sv)
+        w_md = doc.get("motion_diag_raw")
+        if isinstance(w_md, dict):
+            for bk in ("p0_exec", "p0_unexec_tail", "p5_exec"):
+                wb = w_md.get(bk)
+                if not isinstance(wb, dict):
+                    continue
+                tb = md_tot[bk]
+                tb["n_steps"] += int(wb.get("n_steps", 0))
+                tb["eef_disp_sum"] += float(wb.get("eef_disp_sum", 0.0))
+                for fk in ("sum_delta_sent_6", "sum_delta_ode_6", "sum_delta_alpha_6", "sum_shrink_sent_6", "sum_abs_b1_6", "sum_abs_sent_6"):
+                    arr = wb.get(fk)
+                    if isinstance(arr, list) and len(arr) == MOTION_DIM:
+                        for d in range(MOTION_DIM):
+                            tb[fk][d] += float(arr[d])
+                for ik in ("n_sign_rev_6", "n_clamp_sat_6"):
+                    arr = wb.get(ik)
+                    if isinstance(arr, list) and len(arr) == MOTION_DIM:
+                        for d in range(MOTION_DIM):
+                            tb[ik][d] += int(arr[d])
         for k, v in doc["per_task_attempts"].items():
             t_att[k] = t_att.get(k, 0) + int(v)
         for k, v in doc["per_task_successes"].items():
@@ -1759,12 +2178,32 @@ def _run_coordinator(args: argparse.Namespace) -> None:
                     "outer_B_total": round(b_raw + b_clip, 6),
                 }
 
+    motion_diag_summary: Dict[str, Any] = {}
+    for bk in ("p0_exec", "p0_unexec_tail", "p5_exec"):
+        tb = md_tot[bk]
+        ns = int(tb["n_steps"])
+        den = float(max(1, ns))
+        motion_diag_summary[bk] = {
+            "n_steps": ns,
+            "total_eef_disp_m": round(float(tb["eef_disp_sum"]), 6),
+            "mean_eef_disp_m": round(float(tb["eef_disp_sum"]) / den, 6) if ns > 0 else 0.0,
+            "mean_signed_delta_sent_6": [round(float(x) / den, 6) for x in tb["sum_delta_sent_6"]] if ns > 0 else [0.0] * MOTION_DIM,
+            "mean_signed_delta_ode_6": [round(float(x) / den, 6) for x in tb["sum_delta_ode_6"]] if ns > 0 else [0.0] * MOTION_DIM,
+            "mean_signed_delta_alpha_6": [round(float(x) / den, 6) for x in tb["sum_delta_alpha_6"]] if ns > 0 else [0.0] * MOTION_DIM,
+            "mean_shrinkage_sent_6": [round(float(x) / den, 6) for x in tb["sum_shrink_sent_6"]] if ns > 0 else [0.0] * MOTION_DIM,
+            "mean_abs_b1_6": [round(float(x) / den, 6) for x in tb["sum_abs_b1_6"]] if ns > 0 else [0.0] * MOTION_DIM,
+            "mean_abs_sent_6": [round(float(x) / den, 6) for x in tb["sum_abs_sent_6"]] if ns > 0 else [0.0] * MOTION_DIM,
+            "sign_reversal_count_6": [int(x) for x in tb["n_sign_rev_6"]],
+            "clamp_saturation_count_6": [int(x) for x in tb["n_clamp_sat_6"]],
+        }
+
     phys_summary = eu.aggregate_physics_summary(all_recs) if args.record_physics else None
     summary = {
         "run_id": run_id,
         "schema_version": SCHEMA_VERSION,
         "schema_sha256": SCHEMA_SHA256_V8,
-        "source_files_sha256": compute_source_files_sha256_v8(SCRIPT_DIR),
+        "source_files_sha256": src_sha,
+        "eval_source_files_sha256": eval_src_sha,
         "gripper_source_sha256": gripper_src_sha,
         "sequences_sha256": expected_seq_sha,
         "seed": int(args.seed),
@@ -1792,13 +2231,14 @@ def _run_coordinator(args: argparse.Namespace) -> None:
         "per_task_attempts": dict(sorted(t_att.items())),
         "per_task_successes": dict(sorted(t_suc.items())),
         "per_task_sr": {k: round(float(t_suc.get(k, 0)) / float(max(1, v)), 4) for k, v in sorted(t_att.items())},
-        "latency_p0_ms": (eu.percentile_summary(p0_ms) if p0_ms else {"count": 0, "p50": 0.0, "p95": 0.0, "mean": 0.0}),
-        "latency_plate_ms": (eu.percentile_summary(pl_ms) if pl_ms else {"count": 0, "p50": 0.0, "p95": 0.0, "mean": 0.0}),
+        "latency_p0_ms": (eu.percentile_summary(p0_ms) if p0_ms else {"count": 0, "p50": 0.0, "p95": 0.0, "p99": 0.0, "mean": 0.0}),
+        "latency_plate_ms": (eu.percentile_summary(pl_ms) if pl_ms else {"count": 0, "p50": 0.0, "p95": 0.0, "p99": 0.0, "mean": 0.0}),
         "gripper_stats": {
             **g_stats_tot,
             "decoder_active": bool(g_stats_tot.get("n_windows", 0) > 0),
         },
         "soft_gate_stats": sg_summary,
+        "motion_diagnostics": motion_diag_summary,
         "physics_summary": phys_summary,
         "paired_bootstrap_vs_refs": paired,
     }
@@ -1847,7 +2287,8 @@ def _run_coordinator(args: argparse.Namespace) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--checkpoint", type=Path, required=True)
+    ap.add_argument("--checkpoint", type=Path, default=None)
+    ap.add_argument("--planner-only", action="store_true")
     ap.add_argument("--ttok-path", type=str, default="")
     ap.add_argument("--ode-grid", type=str, default="k4_front", choices=tuple(ODE_GRIDS_V8.keys()))
     ap.add_argument("--ode-solver", type=str, default="euler", choices=("euler", "mid1_euler"))

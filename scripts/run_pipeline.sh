@@ -28,9 +28,12 @@ SKIP_HF_DOWNLOAD_CLI="0"
 SKIP_HF_RESULTS_CLI="0"
 SKIP_MS_UPLOAD_CLI="0"
 CLI_EVAL_DEFERRED="0"
+CLI_TRAIN_ONLY_NO_EGL="0"
+CLI_PLAN_ONLY="0"
 CLI_RESULTS_HF_REPO=""
 CLI_RUN_TAG=""
 CLI_WORK_DIR=""
+FORWARD_ARGS=()
 _expect_next=""
 for _arg in "$@"; do
     if [ -n "${_expect_next}" ]; then
@@ -41,15 +44,23 @@ for _arg in "$@"; do
         elif [ "${_expect_next}" = "work_dir" ]; then
             CLI_WORK_DIR="${_arg}"
         fi
+        FORWARD_ARGS+=("${_arg}")
         _expect_next=""
         continue
     fi
     case "${_arg}" in
-        -h|--help|--only-stage|--only-stage=*|--stop-after-stage|--stop-after-stage=*|--plan)
+        --plan)
+            CLI_PLAN_ONLY="1"
+            continue
+            ;;
+        -h|--help|--start-stage|--start-stage=*|--only-stage|--only-stage=*|--stop-after-stage|--stop-after-stage=*)
             CLI_DISABLE_CHAIN_BASELINES="1"
             ;;
         --eval-deferred)
             CLI_EVAL_DEFERRED="1"
+            ;;
+        --train-only-no-egl)
+            CLI_TRAIN_ONLY_NO_EGL="1"
             ;;
         --skip-hf-download)
             SKIP_HF_DOWNLOAD_CLI="1"
@@ -79,6 +90,7 @@ for _arg in "$@"; do
             CLI_WORK_DIR="${_arg#--work-dir=}"
             ;;
     esac
+    FORWARD_ARGS+=("${_arg}")
 done
 
 if [ -n "${HOME:-}" ]; then
@@ -267,7 +279,15 @@ PYTHON_BIN="${PYTHON_BIN:-${VENV_DIR}/bin/python}"
 HF_REPO_ID="${HF_REPO_ID:-ZHOURU1/ActionSketch}"
 HF_REVISION="${HF_REVISION:-main}"
 HF_MAX_WORKERS="${HF_MAX_WORKERS:-12}"
+_OFFLINE_DISABLED_REPOS="0"
 if [ "${OFFLINE_CLUSTER}" = "1" ]; then
+    if [ -n "${CLI_RESULTS_HF_REPO}" ]; then
+        echo "[ERROR] OFFLINE_CLUSTER=1 conflicts with explicit --results-hf-repo=${CLI_RESULTS_HF_REPO}. Set OFFLINE_CLUSTER=0 to upload." >&2
+        exit 2
+    fi
+    if [ -n "${RESULTS_HF_REPO:-}" ] || [ -n "${MS_REPO_ID:-}" ]; then
+        _OFFLINE_DISABLED_REPOS="1"
+    fi
     RESULTS_HF_REPO=""
     MS_REPO_ID=""
     FALLBACK_MS_PATH=""
@@ -351,7 +371,7 @@ MASTER_LOG="${WORK_ROOT}/logs/master_pipeline_${HOST_TAG}.log"
 
 _REPO_REAL="$(readlink -f "${REPO_DIR}" 2>/dev/null || printf '%s' "${REPO_DIR}")"
 _WORK_REAL="$(readlink -f "${WORK_ROOT}" 2>/dev/null || printf '%s' "${WORK_ROOT}")"
-if [ "${RUN_ACTIONSKETCH}" = "1" ]; then
+if [ "${RUN_ACTIONSKETCH}" = "1" ] && [ "${CLI_PLAN_ONLY}" != "1" ]; then
     case "${_WORK_REAL}/" in
         "${_REPO_REAL}/"*) ;;
         *)
@@ -451,6 +471,10 @@ SHOULD_CHAIN_BASELINES="${RUN_BASELINES}"
 if [ "${CLI_DISABLE_CHAIN_BASELINES}" = "1" ]; then
     SHOULD_CHAIN_BASELINES="0"
 fi
+if [ "${CLI_TRAIN_ONLY_NO_EGL}" = "1" ]; then
+    ACTIONSKETCH_TRAIN_ONLY_NO_EGL="1"
+    _AS_TRAIN_ONLY_EXPLICIT=1
+fi
 if [ "${CLI_EVAL_DEFERRED}" = "1" ]; then
     ACTIONSKETCH_EVAL_DEFERRED="1"
     ALLOW_NON_8GPU="1"
@@ -461,6 +485,16 @@ if [ "${CLI_EVAL_DEFERRED}" = "1" ]; then
         BASELINE_EVAL_DEFERRED="1"
     fi
 fi
+if [ "${ACTIONSKETCH_EVAL_DEFERRED}" = "1" ]; then
+    if [ "${CLI_TRAIN_ONLY_NO_EGL}" = "1" ]; then
+        echo "[ERROR] Cannot combine --eval-deferred with --train-only-no-egl." >&2
+        exit 2
+    fi
+    if [ "${ACTIONSKETCH_TRAIN_ONLY_NO_EGL}" = "1" ]; then
+        log_msg "[WARN] Clearing env-inherited ACTIONSKETCH_TRAIN_ONLY_NO_EGL=1 because ACTIONSKETCH_EVAL_DEFERRED=1."
+        ACTIONSKETCH_TRAIN_ONLY_NO_EGL="0"
+    fi
+fi
 if [ "${OFFLINE_CLUSTER}" = "1" ]; then
     EFF_RESULTS_HF_REPO=""
 else
@@ -469,7 +503,7 @@ fi
 EFF_RUN_TAG="${CLI_RUN_TAG:-${RUN_TAG:-}}"
 EFF_CHAIN_WORK_ROOT="${WORK_ROOT}"
 
-if [ "${RUN_ACTIONSKETCH}" = "1" ] && ! venv_is_ready; then
+if [ "${CLI_PLAN_ONLY}" != "1" ] && [ "${RUN_ACTIONSKETCH}" = "1" ] && ! venv_is_ready; then
     if [ "${AUTO_SETUP_UV}" = "1" ]; then
         acquire_bootstrap_lock
         trap release_bootstrap_lock EXIT INT TERM
@@ -567,7 +601,7 @@ baselines_venvs_ready() {
     fi
 }
 
-if [ "${SHOULD_CHAIN_BASELINES}" = "1" ] && [ -f "${REPO_DIR}/baselines/scripts/run_pipeline.sh" ]; then
+if [ "${CLI_PLAN_ONLY}" != "1" ] && [ "${SHOULD_CHAIN_BASELINES}" = "1" ] && [ -f "${REPO_DIR}/baselines/scripts/run_pipeline.sh" ]; then
     if ! baselines_venvs_ready; then
         if [ "${AUTO_SETUP_UV}" = "1" ]; then
             acquire_bootstrap_lock
@@ -655,7 +689,7 @@ fi
 if ! command -v g++ >/dev/null 2>&1 && ! command -v c++ >/dev/null 2>&1; then
     log_msg "[INFO] Neither g++ nor c++ found in PATH (not required for default compile_blocks=false / AF deterministic=1)."
 fi
-if [ "${ACTIONSKETCH_REQUIRE_NASTK}" = "1" ] && [ -z "${RESOLVED_NASTK}" ]; then
+if [ "${CLI_PLAN_ONLY}" != "1" ] && [ "${ACTIONSKETCH_REQUIRE_NASTK}" = "1" ] && [ -z "${RESOLVED_NASTK}" ]; then
     _need_nas_preflight="0"
     IFS=',' read -r -a _nas_pref_arr <<< "${ACTIONSKETCH_NAS_PREFIXES}"
     for _np in "${_nas_pref_arr[@]}"; do
@@ -675,28 +709,29 @@ if [ "${ACTIONSKETCH_REQUIRE_NASTK}" = "1" ] && [ -z "${RESOLVED_NASTK}" ]; then
     fi
 fi
 
-if [ "${NUM_GPUS}" -lt 1 ]; then
-    log_msg "[ERROR] No GPUs detected (NUM_GPUS=${NUM_GPUS})."
-    exit 1
-fi
-if (( NUM_GPUS < 8 || NUM_GPUS % 8 != 0 )) && [ "${ALLOW_NON_8GPU}" != "1" ]; then
-    log_msg "[ERROR] Official H100 preset requires a multiple of 8 GPUs (8 or 16); got NUM_GPUS=${NUM_GPUS}."
-    exit 1
-fi
-
-for bin in git tar; do
-    if ! command -v "${bin}" >/dev/null 2>&1; then
-        log_msg "[ERROR] Missing required command: ${bin}"
+if [ "${CLI_PLAN_ONLY}" != "1" ]; then
+    if [ "${NUM_GPUS}" -lt 1 ]; then
+        log_msg "[ERROR] No GPUs detected (NUM_GPUS=${NUM_GPUS})."
         exit 1
     fi
-done
-if [ "${RUN_ACTIONSKETCH}" = "1" ]; then
-    if ! command -v zstd >/dev/null 2>&1; then
-        if "${PYTHON_BIN}" -c "import zstandard" >/dev/null 2>&1; then
-            log_msg "[CHECK] zstd CLI not in PATH; using Python zstandard streaming fallback."
-        else
-            log_msg "[ERROR] Missing required command: zstd (and Python zstandard package is not installed)"
+    if (( NUM_GPUS < 8 || NUM_GPUS % 8 != 0 )) && [ "${ALLOW_NON_8GPU}" != "1" ]; then
+        log_msg "[ERROR] Official H100 preset requires a multiple of 8 GPUs (8 or 16); got NUM_GPUS=${NUM_GPUS}."
+        exit 1
+    fi
+    for bin in git tar; do
+        if ! command -v "${bin}" >/dev/null 2>&1; then
+            log_msg "[ERROR] Missing required command: ${bin}"
             exit 1
+        fi
+    done
+    if [ "${RUN_ACTIONSKETCH}" = "1" ]; then
+        if ! command -v zstd >/dev/null 2>&1; then
+            if "${PYTHON_BIN}" -c "import zstandard" >/dev/null 2>&1; then
+                log_msg "[CHECK] zstd CLI not in PATH; using Python zstandard streaming fallback."
+            else
+                log_msg "[ERROR] Missing required command: zstd (and Python zstandard package is not installed)"
+                exit 1
+            fi
         fi
     fi
 fi
@@ -728,7 +763,7 @@ else
     log_msg "[WARN] No explicit EGL vendor JSON found; relying on system libglvnd default discovery."
 fi
 
-if [ "${RUN_ACTIONSKETCH}" = "1" ]; then
+if [ "${RUN_ACTIONSKETCH}" = "1" ] && [ "${CLI_PLAN_ONLY}" != "1" ]; then
     _sl_as_ver="$("${PYTHON_BIN}" -c "import swanlab; print(getattr(swanlab, '__version__', 'ok'))" 2>/dev/null || echo missing)"
     log_msg "[CHECK] ActionSketch swanlab=${_sl_as_ver} (SWANLAB_MODE=${SWANLAB_MODE:-offline})"
 fi
@@ -737,8 +772,9 @@ if [ "${SHOULD_CHAIN_BASELINES}" = "1" ] && [ -x "${REPO_DIR}/baselines/.venv_tr
     log_msg "[CHECK] Baselines swanlab=${_sl_bl_ver} (SWANLAB_MODE=${SWANLAB_MODE:-offline})"
 fi
 
-if [ "${RUN_ACTIONSKETCH}" = "1" ]; then
-    "${PYTHON_BIN}" -c "
+if [ "${CLI_PLAN_ONLY}" != "1" ]; then
+    if [ "${RUN_ACTIONSKETCH}" = "1" ]; then
+        "${PYTHON_BIN}" -c "
 import sys, torch, torchvision, pytorch_lightning
 t_ver = str(torch.__version__)
 tv_ver = str(torchvision.__version__)
@@ -754,8 +790,8 @@ if found < need:
     raise RuntimeError(f'Need >= {need} CUDA GPUs, found {found}')
 print(f'LAUNCH_PREFLIGHT_OK: python={sys.version.split()[0]} torch={t_ver} torchvision={tv_ver} cuda={torch.version.cuda} pl={pytorch_lightning.__version__} gpus={found}')
 " "${NUM_GPUS}" 2>&1 | tee -a "${MASTER_LOG}"
-elif [ "${SHOULD_CHAIN_BASELINES}" = "1" ] && [ -x "${BASE_PY_BIN}" ]; then
-    "${BASE_PY_BIN}" -c "
+    elif [ "${SHOULD_CHAIN_BASELINES}" = "1" ] && [ -x "${BASE_PY_BIN}" ]; then
+        "${BASE_PY_BIN}" -c "
 import sys, torch, torchvision
 if not torch.cuda.is_available():
     raise RuntimeError('CUDA is not available in baselines .venv_train!')
@@ -765,6 +801,7 @@ if found < need:
     raise RuntimeError(f'Need >= {need} CUDA GPUs, found {found}')
 print(f'BASELINES_PREFLIGHT_OK: python={sys.version.split()[0]} torch={torch.__version__} torchvision={torchvision.__version__} cuda={torch.version.cuda} gpus={found}')
 " "${NUM_GPUS}" 2>&1 | tee -a "${MASTER_LOG}"
+    fi
 fi
 
 export ACTIONSKETCH_NCCL_COMPAT="${ACTIONSKETCH_NCCL_COMPAT:-0}"
@@ -778,7 +815,6 @@ export PYTHONDONTWRITEBYTECODE="1"
 CMD=(
     "${PYTHON_BIN}" -Bu "${SCRIPT_DIR}/run_pipeline.py"
     --repo-dir "${REPO_DIR}"
-    --work-dir "${WORK_ROOT}"
     --hf-repo-id "${HF_REPO_ID}"
     --hf-revision "${HF_REVISION}"
     --hf-max-workers "${HF_MAX_WORKERS}"
@@ -790,7 +826,10 @@ CMD=(
     --upload-planner-weights "${UPLOAD_PLANNER_WEIGHTS}"
     --af-deterministic-train "${AF_DETERMINISTIC_TRAIN}"
 )
-if [ -n "${RESULTS_HF_REPO}" ]; then
+if [ -z "${CLI_WORK_DIR}" ]; then
+    CMD+=(--work-dir "${WORK_ROOT}")
+fi
+if [ -n "${RESULTS_HF_REPO}" ] && [ -z "${CLI_RESULTS_HF_REPO}" ]; then
     CMD+=(--results-hf-repo "${RESULTS_HF_REPO}")
 fi
 if [ -n "${MS_REPO_ID}" ]; then
@@ -805,7 +844,7 @@ fi
 if [ -n "${FALLBACK_HF_PATH}" ]; then
     CMD+=(--fallback-hf-path "${FALLBACK_HF_PATH}")
 fi
-if [ -n "${RUN_TAG:-}" ]; then
+if [ -n "${RUN_TAG:-}" ] && [ -z "${CLI_RUN_TAG}" ]; then
     CMD+=(--run-tag "${RUN_TAG}")
 fi
 if [ "${ALLOW_STAGE3_BEST_ON_MISS}" = "1" ]; then
@@ -821,7 +860,7 @@ if [ "${ALLOW_NON_8GPU}" = "1" ]; then
     CMD+=(--allow-non-8gpu)
 fi
 CMD+=(--auto-train-only-on-egl-fail "${ACTIONSKETCH_AUTO_NO_EGL_FALLBACK}")
-if [ "${ACTIONSKETCH_TRAIN_ONLY_NO_EGL}" = "1" ]; then
+if [ "${ACTIONSKETCH_TRAIN_ONLY_NO_EGL}" = "1" ] && [ "${CLI_TRAIN_ONLY_NO_EGL}" != "1" ]; then
     CMD+=(--train-only-no-egl)
 fi
 if [ "${ACTIONSKETCH_EVAL_DEFERRED}" = "1" ] && [ "${CLI_EVAL_DEFERRED}" != "1" ]; then
@@ -838,8 +877,161 @@ if [ "${OFFLINE_CLUSTER}" = "1" ]; then
         CMD+=(--skip-ms-upload)
     fi
 fi
-if [ "$#" -gt 0 ]; then
-    CMD+=("$@")
+if [ "${#FORWARD_ARGS[@]}" -gt 0 ]; then
+    CMD+=("${FORWARD_ARGS[@]}")
+fi
+
+if [ "${_OFFLINE_DISABLED_REPOS}" = "1" ]; then
+    log_msg "[WARN] OFFLINE_CLUSTER=1 cleared RESULTS_HF_REPO/MS_REPO_ID from env (local-only mode; set OFFLINE_CLUSTER=0 to upload)."
+fi
+
+RECEIPT_PY="${PYTHON_BIN}"
+if [ ! -x "${RECEIPT_PY}" ]; then
+    RECEIPT_PY="${BASE_PY_BIN}"
+fi
+_SAFE_RECEIPT_TAG="$(printf '%s' "${EFF_RUN_TAG:-auto}" | tr -c 'A-Za-z0-9._-' '_')"
+LAUNCH_RECEIPT_PATH="${WORK_ROOT}/logs/launch_receipt_${_SAFE_RECEIPT_TAG}_${HOST_TAG}.json"
+_PLAN_BASE_PREVIEW=()
+if [ "${SHOULD_CHAIN_BASELINES}" = "1" ]; then
+    _PLAN_BASE_PREVIEW=(
+        bash "${REPO_DIR}/baselines/scripts/run_pipeline.sh"
+        --gpus 0
+        --rc-mode "${BASELINE_RC_MODE}"
+        --rc-action-mode "${BASELINE_RC_ACTION_MODE}"
+        --eval-non-primary-pool "${BASELINE_EVAL_NON_PRIMARY_POOL}"
+        --work-dir "${EFF_CHAIN_WORK_ROOT}/baselines_work"
+        --data-dir "${EFF_CHAIN_WORK_ROOT}/baselines_data"
+        --run-tag "${EFF_RUN_TAG:-h100_main_run}"
+    )
+    if [ "${BASELINE_EVAL_DEFERRED}" = "1" ]; then
+        _PLAN_BASE_PREVIEW+=(--eval-deferred)
+    elif [ "${EFF_BASELINE_TRAIN_ONLY}" = "1" ]; then
+        _PLAN_BASE_PREVIEW+=(--train-only)
+    fi
+    if [ -n "${BASELINE_CANDIDATE:-}" ]; then
+        _PLAN_BASE_PREVIEW+=(--candidate "${BASELINE_CANDIDATE}")
+    else
+        _PLAN_BASE_PREVIEW+=(--candidates "${BASELINE_CANDIDATES}")
+    fi
+    if [ "${BASELINE_OFFLINE_CALIB}" = "1" ]; then
+        _PLAN_BASE_PREVIEW+=(--include-offline-calib-ablation)
+    fi
+    if [ "${OFFLINE_CLUSTER}" = "1" ]; then
+        _PLAN_BASE_PREVIEW+=(--offline-assets --local-only)
+    elif [ -n "${EFF_RESULTS_HF_REPO}" ] && [ "${SKIP_HF_RESULTS_CLI}" != "1" ]; then
+        _PLAN_BASE_PREVIEW+=(--results-hf-repo "${EFF_RESULTS_HF_REPO}" --results-prefix "runs/${EFF_RUN_TAG:-h100_main_run}/baselines")
+        if [ "${BASELINE_PRUNE_SLOW}" = "1" ]; then
+            _PLAN_BASE_PREVIEW+=(--prune-archived-slow)
+        fi
+    else
+        _PLAN_BASE_PREVIEW+=(--local-only)
+    fi
+fi
+if command -v "${RECEIPT_PY}" >/dev/null 2>&1 || [ -x "${RECEIPT_PY}" ]; then
+    _RC_CMD_SEP=$'\x1f'
+    _RC_CMD_JOINED=""
+    if [ "${RUN_ACTIONSKETCH}" = "1" ]; then
+        for _tok in "${CMD[@]}"; do
+            if [ -z "${_RC_CMD_JOINED}" ]; then
+                _RC_CMD_JOINED="${_tok}"
+            else
+                _RC_CMD_JOINED="${_RC_CMD_JOINED}${_RC_CMD_SEP}${_tok}"
+            fi
+        done
+    fi
+    _RC_BASE_JOINED=""
+    for _tok in "${_PLAN_BASE_PREVIEW[@]}"; do
+        if [ -z "${_RC_BASE_JOINED}" ]; then
+            _RC_BASE_JOINED="${_tok}"
+        else
+            _RC_BASE_JOINED="${_RC_BASE_JOINED}${_RC_CMD_SEP}${_tok}"
+        fi
+    done
+    if "${RECEIPT_PY}" -c "
+import datetime, json, os, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+doc = {
+    'utc': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
+    'host_tag': sys.argv[2],
+    'repo_dir': sys.argv[3],
+    'work_root': sys.argv[4],
+    'run_mode': sys.argv[5],
+    'run_tag': sys.argv[6],
+    'offline_cluster': sys.argv[7] == '1',
+    'offline_cleared_env_upload_repos': sys.argv[8] == '1',
+    'cluster_role': sys.argv[9],
+    'pipeline_order': sys.argv[10],
+    'run_actionsketch': sys.argv[11] == '1',
+    'run_baselines': sys.argv[12] == '1',
+    'actionsketch_train_only_no_egl': sys.argv[13] == '1',
+    'actionsketch_eval_deferred': sys.argv[14] == '1',
+    'baseline_train_only': sys.argv[15] == '1',
+    'baseline_eval_deferred': sys.argv[16] == '1',
+    'baseline_rc_mode': sys.argv[17],
+    'baseline_rc_action_mode': sys.argv[18],
+    'baseline_candidates': sys.argv[19],
+    'baseline_candidate': sys.argv[20],
+    'allow_p5only_fallback': sys.argv[21] == '1',
+    'num_gpus': sys.argv[22],
+    'detected_gpus': sys.argv[23],
+    'cuda_visible_devices': os.environ.get('CUDA_VISIBLE_DEVICES', ''),
+    'egl_backend': sys.argv[24],
+    'egl_vendor_json': sys.argv[25],
+    'free_disk_gb_work': sys.argv[26],
+    'shm_gb': sys.argv[27],
+    'data_symlink': sys.argv[28],
+    'swanlab_mode': os.environ.get('SWANLAB_MODE', ''),
+    'hf_token_set': bool(os.environ.get('HF_TOKEN', '')),
+    'ms_token_set': bool(os.environ.get('MS_TOKEN', '')),
+    'swanlab_key_set': bool(os.environ.get('SWANLAB_API_KEY', '')),
+    'plan_only': sys.argv[29] == '1',
+    'preflight_skipped_for_plan': sys.argv[29] == '1',
+    'actionsketch_argv': sys.argv[30].split('\x1f') if sys.argv[30] else [],
+    'baselines_argv': sys.argv[31].split('\x1f') if sys.argv[31] else [],
+}
+tmp = p.with_name('.' + p.name + '.tmp')
+tmp.write_text(json.dumps(doc, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+os.replace(tmp, p)
+" \
+        "${LAUNCH_RECEIPT_PATH}" \
+        "${HOST_TAG}" \
+        "${REPO_DIR}" \
+        "${WORK_ROOT}" \
+        "${RUN_MODE}" \
+        "${EFF_RUN_TAG:-}" \
+        "${OFFLINE_CLUSTER}" \
+        "${_OFFLINE_DISABLED_REPOS}" \
+        "${CLUSTER_ROLE}" \
+        "${PIPELINE_ORDER}" \
+        "${RUN_ACTIONSKETCH}" \
+        "${SHOULD_CHAIN_BASELINES}" \
+        "${ACTIONSKETCH_TRAIN_ONLY_NO_EGL}" \
+        "${ACTIONSKETCH_EVAL_DEFERRED}" \
+        "${EFF_BASELINE_TRAIN_ONLY}" \
+        "${BASELINE_EVAL_DEFERRED}" \
+        "${BASELINE_RC_MODE}" \
+        "${BASELINE_RC_ACTION_MODE}" \
+        "${BASELINE_CANDIDATES}" \
+        "${BASELINE_CANDIDATE}" \
+        "${ALLOW_P5ONLY_FALLBACK}" \
+        "${NUM_GPUS}" \
+        "${DETECTED_GPUS}" \
+        "${EGL_BACKEND}" \
+        "${EGL_VENDOR_JSON}" \
+        "${AVAIL_GB:-unknown}" \
+        "${SHM_GB:-unknown}" \
+        "${DATA_LINK_DESC}" \
+        "${CLI_PLAN_ONLY}" \
+        "${_RC_CMD_JOINED}" \
+        "${_RC_BASE_JOINED}"; then
+        log_msg "[RECEIPT] Launch receipt written to ${LAUNCH_RECEIPT_PATH}"
+    else
+        log_msg "[WARN] Failed to write launch receipt to ${LAUNCH_RECEIPT_PATH}"
+    fi
+fi
+if [ "${CLI_PLAN_ONLY}" = "1" ]; then
+    log_msg "[PLAN] Dry-run requested (--plan); exiting before launching phases."
+    exit 0
 fi
 
 run_actionsketch_phase() {
@@ -932,9 +1124,11 @@ run_baselines_phase() {
         fi
     elif [ "${_DO_BASE_TRAIN_ONLY}" = "1" ]; then
         BASE_PACKS_DST="${EFF_CHAIN_WORK_ROOT}/baselines_work/${BASE_TAG}/packs"
-        _PACKS_START_MARK="${BASE_PACKS_DST}/.packs_assembled_${BASELINE_RC_MODE}_${BASELINE_RC_ACTION_MODE}.started"
-        _PACKS_DONE_MARK="${BASE_PACKS_DST}/.packs_assembled_${BASELINE_RC_MODE}_${BASELINE_RC_ACTION_MODE}.done"
-        _PACKS_FAIL_MARK="${BASE_PACKS_DST}/.packs_assembled_${BASELINE_RC_MODE}_${BASELINE_RC_ACTION_MODE}.failed"
+        _RAW_PACKS_ATTEMPT="${SLURM_JOB_ID:+slurm_${SLURM_JOB_ID}_r${SLURM_RESTART_COUNT:-0}}${ARNOLD_JOB_ID:+_aj_${ARNOLD_JOB_ID}}${ARNOLD_TRIAL_ID:+_at_${ARNOLD_TRIAL_ID}}${MLP_TASK_ID:+_mlp_${MLP_TASK_ID}}${BYTED_JOB_ID:+_bj_${BYTED_JOB_ID}}${PET_JOB_ID:+_pj_${PET_JOB_ID}}${VOLCANO_JOB_NAME:+_vc_${VOLCANO_JOB_NAME}}"
+        _PACKS_ATTEMPT_TAG="$(printf '%s' "${_RAW_PACKS_ATTEMPT:-nojob}" | tr -c 'A-Za-z0-9._-' '_')"
+        _PACKS_START_MARK="${BASE_PACKS_DST}/.packs_assembled_${BASELINE_RC_MODE}_${BASELINE_RC_ACTION_MODE}_${_PACKS_ATTEMPT_TAG}.started"
+        _PACKS_DONE_MARK="${BASE_PACKS_DST}/.packs_assembled_${BASELINE_RC_MODE}_${BASELINE_RC_ACTION_MODE}_${_PACKS_ATTEMPT_TAG}.done"
+        _PACKS_FAIL_MARK="${BASE_PACKS_DST}/.packs_assembled_${BASELINE_RC_MODE}_${BASELINE_RC_ACTION_MODE}_${_PACKS_ATTEMPT_TAG}.failed"
         _EXPECTED_RC_DIM="${BASELINE_RC_ACTION_MODE%d}"
         _pack_dir_has_all() {
             local _pd="$1"
@@ -1019,7 +1213,7 @@ run_baselines_phase() {
                 if [ -n "${_FOUND_ARCH}" ] && [ -f "${REPO_DIR}/baselines/scripts/assemble_packs.py" ]; then
                     if [ "${_IS_PRIMARY_NODE}" = "1" ]; then
                         mkdir -p "${BASE_PACKS_DST}"
-                        rm -f "${_PACKS_FAIL_MARK}" "${_PACKS_DONE_MARK}" 2>/dev/null || true
+                        rm -f "${_PACKS_FAIL_MARK}" "${_PACKS_DONE_MARK}" "${BASE_PACKS_DST}/.packs_assembled_${BASELINE_RC_MODE}_${BASELINE_RC_ACTION_MODE}.done" 2>/dev/null || true
                         printf '%s %s %s\n' "${BASE_TAG}" "${HOST_TAG}" "$$" > "${_PACKS_START_MARK}.tmp" && mv -f "${_PACKS_START_MARK}.tmp" "${_PACKS_START_MARK}"
                         log_msg "[PREFLIGHT] Primary node assembling zero-EGL pre-rendered baseline packs from ${_FOUND_ARCH} -> ${BASE_PACKS_DST} (rc_action_mode=${BASELINE_RC_ACTION_MODE})..."
                         if ! (cd "${REPO_DIR}/baselines" && env -u PYTHONPATH PYTHONNOUSERSITE=1 "${REPO_DIR}/baselines/.venv_train/bin/python" -Bu -m scripts.assemble_packs \
@@ -1041,13 +1235,20 @@ run_baselines_phase() {
                         log_msg "[PREFLIGHT] Helper node waiting for primary node to finish assembling zero-EGL baseline packs into ${BASE_PACKS_DST}..."
                         _WAIT_START_S="$(date +%s 2>/dev/null || echo 0)"
                         _wait_pk=0
-                        while ! { [ -f "${_PACKS_DONE_MARK}" ] && _packs_all_ready "${BASE_PACKS_DST}"; }; do
+                        while ! { { [ -f "${_PACKS_DONE_MARK}" ] || [ -f "${BASE_PACKS_DST}/.packs_assembled_${BASELINE_RC_MODE}_${BASELINE_RC_ACTION_MODE}.done" ]; } && _packs_all_ready "${BASE_PACKS_DST}"; }; do
                             if [ -f "${_PACKS_FAIL_MARK}" ]; then
                                 _fail_mt="$(stat -c %Y "${_PACKS_FAIL_MARK}" 2>/dev/null || echo 0)"
                                 _start_mt="$(stat -c %Y "${_PACKS_START_MARK}" 2>/dev/null || echo 0)"
-                                if [ "${_WAIT_START_S}" -le 0 ] || [ "${_fail_mt}" -ge "${_WAIT_START_S}" ] || { [ "${_wait_pk}" -ge 30 ] && [ "${_fail_mt}" -ge "${_start_mt}" ]; }; then
-                                    log_msg "[ERROR] Primary node failed baseline pack assembly (${_PACKS_FAIL_MARK}); aborting helper."
-                                    exit 1
+                                if [ "${_start_mt}" -gt 0 ] && [ "${_fail_mt}" -ge "${_start_mt}" ]; then
+                                    if [ "${_fail_mt}" -ge "${_WAIT_START_S}" ]; then
+                                        log_msg "[ERROR] Primary node failed baseline pack assembly for attempt ${_PACKS_ATTEMPT_TAG} (${_PACKS_FAIL_MARK}); aborting helper."
+                                        exit 1
+                                    elif [ "${_wait_pk}" -ge 15 ]; then
+                                        if [ "${_RAW_PACKS_ATTEMPT}" != "" ] || [ $((_WAIT_START_S - _fail_mt)) -le 15 ]; then
+                                            log_msg "[ERROR] Primary node failed baseline pack assembly (${_PACKS_FAIL_MARK}); aborting helper."
+                                            exit 1
+                                        fi
+                                    fi
                                 fi
                             fi
                             sleep 5
