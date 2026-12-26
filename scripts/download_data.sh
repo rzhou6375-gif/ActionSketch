@@ -10,14 +10,25 @@ HF_REVISION="${HF_REVISION:-main}"
 HF_MAX_WORKERS="${HF_MAX_WORKERS:-8}"
 SKIP_CALVIN_SHA256="${SKIP_CALVIN_SHA256:-1}"
 SKIP_BENCH_SHA256="${SKIP_BENCH_SHA256:-1}"
+BASELINES_ONLY="${BASELINES_ONLY:-0}"
 VLACT_SHA256="5da4b96f9c923eabf35b7ac4c8928bef847266a044dbb8a239e3696aa305095d"
 RESNET_SHA256="f37072fd47e89c5e827621c5baffa7500819f7896bbacec160b1a16c560e07ec"
 RESNET_URL="https://download.pytorch.org/models/resnet18-f37072fd.pth"
 
-if [ "$#" -gt 0 ] && [ -z "${HF_TOKEN:-}" ]; then
-    HF_TOKEN="$1"
-    shift
-fi
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --baselines-only)
+            BASELINES_ONLY="1"
+            shift
+            ;;
+        *)
+            if [ -z "${HF_TOKEN:-}" ]; then
+                HF_TOKEN="$1"
+            fi
+            shift
+            ;;
+    esac
+done
 if [ -n "${HF_TOKEN:-}" ]; then
     export HF_TOKEN
 fi
@@ -28,7 +39,7 @@ export HF_HUB_ETAG_TIMEOUT="${HF_HUB_ETAG_TIMEOUT:-30}"
 export HF_HUB_OFFLINE="0"
 export TRANSFORMERS_OFFLINE="0"
 
-for _p in "${REPO_DIR}/.venv/bin" "${HOME:-}/.local/bin" "${HOME:-}/.cargo/bin"; do
+for _p in "${REPO_DIR}/.venv/bin" "${REPO_DIR}/baselines/.venv_train/bin" "${HOME:-}/.local/bin" "${HOME:-}/.cargo/bin"; do
     if [ -n "${_p}" ] && [ -d "${_p}" ]; then
         case ":${PATH}:" in
             *":${_p}:"*) ;;
@@ -40,6 +51,8 @@ done
 PY_BIN=""
 if [ -x "${REPO_DIR}/.venv/bin/python" ]; then
     PY_BIN="${REPO_DIR}/.venv/bin/python"
+elif [ -x "${REPO_DIR}/baselines/.venv_train/bin/python" ]; then
+    PY_BIN="${REPO_DIR}/baselines/.venv_train/bin/python"
 elif command -v python3 >/dev/null 2>&1; then
     PY_BIN="$(command -v python3)"
 elif command -v python >/dev/null 2>&1; then
@@ -363,34 +376,38 @@ ensure_target_in_storage "${QWEN_DIR}" "Qwen3-VL-4B-Instruct"
 ensure_target_in_storage "${VLACT_DIR}" "VLAct_Qwen3_Pretrain"
 ensure_target_in_storage "${RESNET_FILE}" "resnet18-f37072fd.pth"
 
-if [ -n "${AS_REAL}" ]; then
-    if path_is_within "${AS_REAL}" "${STORAGE_REAL}" && dir_is_writable "${AS_REAL}"; then
-        BENCH_ROOT="${AS_REAL}"
+if [ "${BASELINES_ONLY}" = "1" ]; then
+    echo "[STEP 1/4] BASELINES_ONLY=1: skipping CALVIN/ActionSketch core download (fetching Qwen3-VL + VLAct + ResNet18 only)."
+else
+    if [ -n "${AS_REAL}" ]; then
+        if path_is_within "${AS_REAL}" "${STORAGE_REAL}" && dir_is_writable "${AS_REAL}"; then
+            BENCH_ROOT="${AS_REAL}"
+        else
+            BENCH_ROOT="${STORAGE_REAL}/ActionSketch_delta"
+            USED_DELTA="1"
+            ensure_target_in_storage "${BENCH_ROOT}" "ActionSketch_delta"
+            if ! dir_is_writable "${STORAGE_REAL}"; then
+                echo "[ERROR] STORAGE_DIR (${STORAGE_REAL}) is read-only; refusing to fall back into code repo ${DATA_REAL}." >&2
+                exit 1
+            fi
+            if [ -f "${AS_REAL}/benchmarks/robocasa_mimicgen/manifest_sha256.json" ]; then
+                PRE_MOUNT_MAN_SHA="$(sha256_of "${AS_REAL}/benchmarks/robocasa_mimicgen/manifest_sha256.json")"
+            fi
+        fi
     else
-        BENCH_ROOT="${STORAGE_REAL}/ActionSketch_delta"
-        USED_DELTA="1"
-        ensure_target_in_storage "${BENCH_ROOT}" "ActionSketch_delta"
-        if ! dir_is_writable "${STORAGE_REAL}"; then
-            echo "[ERROR] STORAGE_DIR (${STORAGE_REAL}) is read-only; refusing to fall back into code repo ${DATA_REAL}." >&2
+        AS_TARGET="${STORAGE_REAL}/ActionSketch"
+        ensure_target_in_storage "${AS_TARGET}" "ActionSketch"
+        if [ -e "${AS_TARGET}" ] && ! dir_is_writable "${AS_TARGET}"; then
+            echo "[ERROR] ${AS_TARGET} is read-only and missing or corrupt required CALVIN/model files." >&2
             exit 1
         fi
-        if [ -f "${AS_REAL}/benchmarks/robocasa_mimicgen/manifest_sha256.json" ]; then
-            PRE_MOUNT_MAN_SHA="$(sha256_of "${AS_REAL}/benchmarks/robocasa_mimicgen/manifest_sha256.json")"
+        if [ ! -e "${AS_TARGET}" ] && ! dir_is_writable "${STORAGE_REAL}"; then
+            echo "[ERROR] STORAGE_DIR (${STORAGE_REAL}) is read-only; cannot download full dataset into ${AS_TARGET}." >&2
+            exit 1
         fi
+        BENCH_ROOT="${AS_TARGET}"
+        NEED_LINK_AS="1"
     fi
-else
-    AS_TARGET="${STORAGE_REAL}/ActionSketch"
-    ensure_target_in_storage "${AS_TARGET}" "ActionSketch"
-    if [ -e "${AS_TARGET}" ] && ! dir_is_writable "${AS_TARGET}"; then
-        echo "[ERROR] ${AS_TARGET} is read-only and missing or corrupt required CALVIN/model files." >&2
-        exit 1
-    fi
-    if [ ! -e "${AS_TARGET}" ] && ! dir_is_writable "${STORAGE_REAL}"; then
-        echo "[ERROR] STORAGE_DIR (${STORAGE_REAL}) is read-only; cannot download full dataset into ${AS_TARGET}." >&2
-        exit 1
-    fi
-    BENCH_ROOT="${AS_TARGET}"
-    NEED_LINK_AS="1"
 fi
 
 if ! [ -d "${QWEN_DIR}" ] || dir_is_writable "${QWEN_DIR}"; then
@@ -422,19 +439,21 @@ check_data_link_conflict "${QWEN_DIR}" "Qwen3-VL-4B-Instruct"
 check_data_link_conflict "${VLACT_DIR}" "VLAct_Qwen3_Pretrain"
 check_data_link_conflict "${RESNET_FILE}" "resnet18-f37072fd.pth"
 
-if [ -n "${AS_REAL}" ]; then
-    if [ "${USED_DELTA}" = "1" ]; then
-        mkdir -p "${BENCH_ROOT}"
-        echo "[STEP 1/4] Existing CALVIN mount at ${AS_REAL}; downloading benchmarks/robocasa_mimicgen delta into ${BENCH_ROOT}..."
+if [ "${BASELINES_ONLY}" != "1" ]; then
+    if [ -n "${AS_REAL}" ]; then
+        if [ "${USED_DELTA}" = "1" ]; then
+            mkdir -p "${BENCH_ROOT}"
+            echo "[STEP 1/4] Existing CALVIN mount at ${AS_REAL}; downloading benchmarks/robocasa_mimicgen delta into ${BENCH_ROOT}..."
+        else
+            echo "[STEP 1/4] Existing CALVIN and core models detected at ${AS_REAL}; downloading benchmarks/robocasa_mimicgen delta only..."
+        fi
+        hf_download_repo dataset "${HF_REPO_ID}" "${BENCH_ROOT}" "benchmarks/robocasa_mimicgen/**" "${HF_REVISION}"
     else
-        echo "[STEP 1/4] Existing CALVIN and core models detected at ${AS_REAL}; downloading benchmarks/robocasa_mimicgen delta only..."
+        mkdir -p "${BENCH_ROOT}"
+        AS_REAL="$(readlink -f "${BENCH_ROOT}")"
+        echo "[STEP 1/4] Downloading full dataset ${HF_REPO_ID} into ${AS_REAL}..."
+        hf_download_repo dataset "${HF_REPO_ID}" "${AS_REAL}" "" "${HF_REVISION}"
     fi
-    hf_download_repo dataset "${HF_REPO_ID}" "${BENCH_ROOT}" "benchmarks/robocasa_mimicgen/**" "${HF_REVISION}"
-else
-    mkdir -p "${BENCH_ROOT}"
-    AS_REAL="$(readlink -f "${BENCH_ROOT}")"
-    echo "[STEP 1/4] Downloading full dataset ${HF_REPO_ID} into ${AS_REAL}..."
-    hf_download_repo dataset "${HF_REPO_ID}" "${AS_REAL}" "" "${HF_REVISION}"
 fi
 
 if [ -d "${QWEN_DIR}" ] && ! dir_is_writable "${QWEN_DIR}"; then
@@ -471,8 +490,8 @@ else
     mv -f "${RESNET_TMP}" "${RESNET_FILE}"
 fi
 
-echo "[VERIFY] Checking offline assets (SKIP_CALVIN_SHA256=${SKIP_CALVIN_SHA256}, SKIP_BENCH_SHA256=${SKIP_BENCH_SHA256}) and generating Qwen3-VL offline receipt..."
-if ! has_core_actionsketch "${AS_REAL}"; then
+echo "[VERIFY] Checking offline assets (BASELINES_ONLY=${BASELINES_ONLY}, SKIP_CALVIN_SHA256=${SKIP_CALVIN_SHA256}, SKIP_BENCH_SHA256=${SKIP_BENCH_SHA256}) and generating Qwen3-VL offline receipt..."
+if [ "${BASELINES_ONLY}" != "1" ] && ! has_core_actionsketch "${AS_REAL}"; then
     echo "[ERROR] Incomplete or invalid ActionSketch core dataset/models under ${AS_REAL}" >&2
     exit 1
 fi
@@ -492,12 +511,12 @@ if [ "${RESNET_VERIFIED}" != "1" ]; then
 fi
 
 RAW_BENCH_DIR="${BENCH_ROOT}/benchmarks/robocasa_mimicgen"
-if [ ! -f "${RAW_BENCH_DIR}/manifest_sha256.json" ]; then
+if [ "${BASELINES_ONLY}" != "1" ] && [ ! -f "${RAW_BENCH_DIR}/manifest_sha256.json" ]; then
     echo "[ERROR] Missing ${RAW_BENCH_DIR}/manifest_sha256.json" >&2
     exit 1
 fi
 
-"${PY_BIN}" - "${AS_REAL}" "${RAW_BENCH_DIR}" "${QWEN_DIR}" "${USED_DELTA}" "${PRE_MOUNT_MAN_SHA}" "${SKIP_CALVIN_SHA256}" "${SKIP_BENCH_SHA256}" <<'PY'
+"${PY_BIN}" - "${AS_REAL}" "${RAW_BENCH_DIR}" "${QWEN_DIR}" "${USED_DELTA}" "${PRE_MOUNT_MAN_SHA}" "${SKIP_CALVIN_SHA256}" "${SKIP_BENCH_SHA256}" "${BASELINES_ONLY}" <<'PY'
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
@@ -509,13 +528,14 @@ import sys
 import urllib.request
 import uuid
 
-as_root = pathlib.Path(sys.argv[1])
-raw = pathlib.Path(sys.argv[2])
+as_root = pathlib.Path(sys.argv[1]) if sys.argv[1] else pathlib.Path(".")
+raw = pathlib.Path(sys.argv[2]) if sys.argv[2] else pathlib.Path(".")
 qwen = pathlib.Path(sys.argv[3])
 used_delta = sys.argv[4] == "1"
 pre_mount_man_sha = sys.argv[5]
 skip_calvin_sha = sys.argv[6] == "1"
 skip_bench_sha = sys.argv[7] == "1"
+baselines_only = sys.argv[8] == "1"
 
 def sha256_file(p):
     h = hashlib.sha256()
@@ -556,110 +576,111 @@ def is_valid_safetensors(path):
         n_tensors += 1
     return n_tensors > 0 and max_end <= data_sz
 
-parts_dir = as_root / "data/CALVIN_task_ABC_D"
-sha_file = parts_dir / "CALVIN_task_ABC_D.tar.zst.sha256"
-expected_parts = []
-seen_parts = set()
-for line in sha_file.read_text(encoding="utf-8").splitlines():
-    s = line.strip()
-    if not s:
-        continue
-    toks = s.split()
-    if len(toks) < 2:
-        raise SystemExit(f"Malformed CALVIN sha256 line: {s!r}")
-    exp_s = toks[0].lower()
-    fname = toks[1].lstrip("*")
-    if not re.fullmatch(r"[0-9a-f]{64}", exp_s) or fname in seen_parts:
-        raise SystemExit(f"Invalid CALVIN sha256 manifest entry: {s!r}")
-    seen_parts.add(fname)
-    expected_parts.append((fname, exp_s))
-if len(expected_parts) != 260:
-    raise SystemExit(f"Expected 260 CALVIN entries in sha256 manifest, got {len(expected_parts)}")
-for idx_p, (fname, _) in enumerate(expected_parts):
-    exp_name = f"CALVIN_task_ABC_D.tar.zst.part-{idx_p:04d}"
-    if fname != exp_name:
-        raise SystemExit(f"CALVIN sha256 manifest order mismatch at {idx_p}: {fname!r} != {exp_name!r}")
+checked = set()
+if not baselines_only:
+    parts_dir = as_root / "data/CALVIN_task_ABC_D"
+    sha_file = parts_dir / "CALVIN_task_ABC_D.tar.zst.sha256"
+    expected_parts = []
+    seen_parts = set()
+    for line in sha_file.read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        toks = s.split()
+        if len(toks) < 2:
+            raise SystemExit(f"Malformed CALVIN sha256 line: {s!r}")
+        exp_s = toks[0].lower()
+        fname = toks[1].lstrip("*")
+        if not re.fullmatch(r"[0-9a-f]{64}", exp_s) or fname in seen_parts:
+            raise SystemExit(f"Invalid CALVIN sha256 manifest entry: {s!r}")
+        seen_parts.add(fname)
+        expected_parts.append((fname, exp_s))
+    if len(expected_parts) != 260:
+        raise SystemExit(f"Expected 260 CALVIN entries in sha256 manifest, got {len(expected_parts)}")
+    for idx_p, (fname, _) in enumerate(expected_parts):
+        exp_name = f"CALVIN_task_ABC_D.tar.zst.part-{idx_p:04d}"
+        if fname != exp_name:
+            raise SystemExit(f"CALVIN sha256 manifest order mismatch at {idx_p}: {fname!r} != {exp_name!r}")
 
-def _check_part(item):
-    fn_p, exp_s = item
-    pp = parts_dir / fn_p
-    if not pp.is_file() or pp.stat().st_size <= 0:
-        return fn_p, "missing_or_empty"
-    if skip_calvin_sha:
+    def _check_part(item):
+        fn_p, exp_s = item
+        pp = parts_dir / fn_p
+        if not pp.is_file() or pp.stat().st_size <= 0:
+            return fn_p, "missing_or_empty"
+        if skip_calvin_sha:
+            return fn_p, ""
+        got_s = sha256_file(pp)
+        if got_s != exp_s:
+            return fn_p, f"sha mismatch ({got_s} != {exp_s})"
         return fn_p, ""
-    got_s = sha256_file(pp)
-    if got_s != exp_s:
-        return fn_p, f"sha mismatch ({got_s} != {exp_s})"
-    return fn_p, ""
 
-bad_parts = []
-if skip_calvin_sha:
-    for item in expected_parts:
-        fn_p, err = _check_part(item)
-        if err:
-            bad_parts.append((fn_p, err))
-else:
-    with ThreadPoolExecutor(max_workers=12) as ex:
-        for fn_p, err in ex.map(_check_part, expected_parts):
+    bad_parts = []
+    if skip_calvin_sha:
+        for item in expected_parts:
+            fn_p, err = _check_part(item)
             if err:
                 bad_parts.append((fn_p, err))
-if bad_parts:
-    sample = ", ".join(f"{n}: {e}" for n, e in bad_parts[:5])
-    raise SystemExit(f"CALVIN verification failed on {len(bad_parts)}/260 part(s): {sample}")
+    else:
+        with ThreadPoolExecutor(max_workers=12) as ex:
+            for fn_p, err in ex.map(_check_part, expected_parts):
+                if err:
+                    bad_parts.append((fn_p, err))
+    if bad_parts:
+        sample = ", ".join(f"{n}: {e}" for n, e in bad_parts[:5])
+        raise SystemExit(f"CALVIN verification failed on {len(bad_parts)}/260 part(s): {sample}")
 
-manifest_p = raw / "manifest_sha256.json"
-manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
-files = manifest["files"]
-entries = files.items() if isinstance(files, dict) else ((None, item) for item in files)
-checked = set()
-delta_meta = {}
-for key, entry in entries:
-    if isinstance(entry, str):
-        entry = {"sha256": entry}
-    if not isinstance(entry, dict) or "sha256" not in entry or not isinstance(entry["sha256"], str):
-        raise SystemExit(f"Invalid manifest entry for {key}")
-    name = key or next(entry[k] for k in ("path", "relpath", "relative_path", "file", "path_in_repo") if k in entry)
-    rel = pathlib.Path(str(name).removeprefix("benchmarks/robocasa_mimicgen/"))
-    if rel.is_absolute() or ".." in rel.parts or rel in checked:
-        raise SystemExit(f"Invalid manifest path: {name}")
-    target = raw / rel
-    if not target.is_file():
-        raise SystemExit(f"Missing benchmark file: {target}")
-    st = target.stat()
-    size = entry.get("size_bytes", entry.get("size"))
-    if size is not None:
-        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
-            raise SystemExit(f"Invalid size in manifest for {rel}: {size!r}")
-        if st.st_size != size:
-            raise SystemExit(f"Size mismatch for {rel}")
-    if (not skip_bench_sha) and sha256_file(target) != entry["sha256"]:
-        raise SystemExit(f"SHA-256 mismatch for {rel}")
-    checked.add(rel)
-    delta_meta[rel.as_posix()] = [st.st_size, st.st_mtime_ns]
-mg_cnt = sum(len(p.parts) == 2 and p.parts[0] == "mimicgen_120d" and p.suffix == ".hdf5" for p in checked)
-rc_cnt = sum(len(p.parts) == 3 and p.parts[0] == "robocasa_v02_human_raw" and p.parts[2] == "demo.hdf5" for p in checked)
-sd_cnt = sum(len(p.parts) == 2 and p.parts[0] == "eval_seeds" and p.suffix == ".json" for p in checked)
-zp_names = {p.parts[1] for p in checked if len(p.parts) == 2 and p.parts[0] == "robocasa_v02_kitchen_assets" and p.suffix == ".zip"}
-want_zips = {"textures.zip", "fixtures.zip", "generative_textures.zip", "objaverse.zip", "aigen_objs.zip"}
-if mg_cnt != 12 or rc_cnt != 24 or sd_cnt != 7 or zp_names != want_zips:
-    raise SystemExit(f"Incomplete or unexpected benchmark layout: mg={mg_cnt} rc={rc_cnt} seeds={sd_cnt} zips={sorted(zp_names)}")
+    manifest_p = raw / "manifest_sha256.json"
+    manifest = json.loads(manifest_p.read_text(encoding="utf-8"))
+    files = manifest["files"]
+    entries = files.items() if isinstance(files, dict) else ((None, item) for item in files)
+    delta_meta = {}
+    for key, entry in entries:
+        if isinstance(entry, str):
+            entry = {"sha256": entry}
+        if not isinstance(entry, dict) or "sha256" not in entry or not isinstance(entry["sha256"], str):
+            raise SystemExit(f"Invalid manifest entry for {key}")
+        name = key or next(entry[k] for k in ("path", "relpath", "relative_path", "file", "path_in_repo") if k in entry)
+        rel = pathlib.Path(str(name).removeprefix("benchmarks/robocasa_mimicgen/"))
+        if rel.is_absolute() or ".." in rel.parts or rel in checked:
+            raise SystemExit(f"Invalid manifest path: {name}")
+        target = raw / rel
+        if not target.is_file():
+            raise SystemExit(f"Missing benchmark file: {target}")
+        st = target.stat()
+        size = entry.get("size_bytes", entry.get("size"))
+        if size is not None:
+            if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+                raise SystemExit(f"Invalid size in manifest for {rel}: {size!r}")
+            if st.st_size != size:
+                raise SystemExit(f"Size mismatch for {rel}")
+        if (not skip_bench_sha) and sha256_file(target) != entry["sha256"]:
+            raise SystemExit(f"SHA-256 mismatch for {rel}")
+        checked.add(rel)
+        delta_meta[rel.as_posix()] = [st.st_size, st.st_mtime_ns]
+    mg_cnt = sum(len(p.parts) == 2 and p.parts[0] == "mimicgen_120d" and p.suffix == ".hdf5" for p in checked)
+    rc_cnt = sum(len(p.parts) == 3 and p.parts[0] == "robocasa_v02_human_raw" and p.parts[2] == "demo.hdf5" for p in checked)
+    sd_cnt = sum(len(p.parts) == 2 and p.parts[0] == "eval_seeds" and p.suffix == ".json" for p in checked)
+    zp_names = {p.parts[1] for p in checked if len(p.parts) == 2 and p.parts[0] == "robocasa_v02_kitchen_assets" and p.suffix == ".zip"}
+    want_zips = {"textures.zip", "fixtures.zip", "generative_textures.zip", "objaverse.zip", "aigen_objs.zip"}
+    if mg_cnt != 12 or rc_cnt != 24 or sd_cnt != 7 or zp_names != want_zips:
+        raise SystemExit(f"Incomplete or unexpected benchmark layout: mg={mg_cnt} rc={rc_cnt} seeds={sd_cnt} zips={sorted(zp_names)}")
 
-if used_delta:
-    marker = raw / ".verified_raw.json"
-    payload = json.dumps(
-        {
-            "manifest_sha256": sha256_file(manifest_p),
-            "source_mount_manifest_sha256": pre_mount_man_sha,
-            "files": delta_meta,
-        },
-        sort_keys=True,
-    ) + "\n"
-    tmp_m = marker.with_name(f".{marker.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        tmp_m.write_text(payload, encoding="utf-8", newline="\n")
-        os.replace(tmp_m, marker)
-    finally:
-        tmp_m.unlink(missing_ok=True)
+    if used_delta:
+        marker = raw / ".verified_raw.json"
+        payload = json.dumps(
+            {
+                "manifest_sha256": sha256_file(manifest_p),
+                "source_mount_manifest_sha256": pre_mount_man_sha,
+                "files": delta_meta,
+            },
+            sort_keys=True,
+        ) + "\n"
+        tmp_m = marker.with_name(f".{marker.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            tmp_m.write_text(payload, encoding="utf-8", newline="\n")
+            os.replace(tmp_m, marker)
+        finally:
+            tmp_m.unlink(missing_ok=True)
 
 qwen_repo = "Qwen/Qwen3-VL-4B-Instruct"
 cfg_p = qwen / "config.json"
@@ -829,8 +850,8 @@ if qwen_writable:
     except OSError:
         pass
 
-calvin_mode = "260/260 parts present (full SHA-256 skipped)" if skip_calvin_sha else "260/260 parts SHA-256 verified"
-bench_mode = f"{len(checked)} files size-verified" if skip_bench_sha else f"{len(checked)} files SHA-256 verified"
+calvin_mode = "skipped (BASELINES_ONLY=1)" if baselines_only else ("260/260 parts present (full SHA-256 skipped)" if skip_calvin_sha else "260/260 parts SHA-256 verified")
+bench_mode = "skipped (BASELINES_ONLY=1)" if baselines_only else (f"{len(checked)} files size-verified" if skip_bench_sha else f"{len(checked)} files SHA-256 verified")
 print(
     f"[VERIFY OK] CALVIN={calvin_mode}, benchmarks={bench_mode}, "
     f"Qwen3-VL={len(shards)} shards LFS SHA-256 verified (rev={qwen_rev[:12]})."

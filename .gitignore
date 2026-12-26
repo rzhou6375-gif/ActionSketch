@@ -17,7 +17,6 @@ baselines/work_gpu/
 baselines/DATA/
 .env
 .env.wandb
-.env.swanlab
 swanlog/
 uv.lock
 .DS_Store

@@ -36,7 +36,12 @@ AS_DIR="${DATA_DIR}/ActionSketch"
 STORAGE_DIR="${STORAGE_DIR:-}"
 if [ -z "${STORAGE_DIR}" ]; then
     if [ -L "${AS_DIR}" ] && [ -e "${AS_DIR}" ]; then
-        STORAGE_DIR="$(dirname "$(readlink -f "${AS_DIR}")")"
+        _cand_parent="$(dirname "$(readlink -f "${AS_DIR}")")"
+        if [ -d "${_cand_parent}" ] && [ -w "${_cand_parent}" ]; then
+            STORAGE_DIR="${_cand_parent}"
+        else
+            STORAGE_DIR="${DATA_DIR}"
+        fi
     else
         STORAGE_DIR="${DATA_DIR}"
     fi
