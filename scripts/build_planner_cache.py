@@ -300,7 +300,7 @@ def main() -> None:
                 and existing.get("n_windows") == n_rows
                 and existing.get("frontend_manifest") == frontend_manifest
                 and existing.get("calvin_stats_sha256") == calvin_stats_sha
-                and existing.get("grip_hard_decode") == "logits_argmax_ge8"
+                and existing.get("grip_hard_decode") == "p64_ge_0p5"
                 and existing.get("deterministic") == bool(args.deterministic)
                 and existing.get("compile_blocks") == use_compile
                 and existing.get("batch_size") == bsz_cfg
@@ -324,7 +324,7 @@ def main() -> None:
             "batch_size": bsz_cfg,
             "compile_blocks": use_compile,
             "deterministic": bool(args.deterministic),
-            "grip_hard_decode": "logits_argmax_ge8",
+            "grip_hard_decode": "p64_ge_0p5",
         }
         if rank == 0:
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -480,7 +480,7 @@ def main() -> None:
                 "batch_size": bsz_cfg,
                 "compile_blocks": use_compile,
                 "deterministic": bool(args.deterministic),
-                "grip_hard_decode": "logits_argmax_ge8",
+                "grip_hard_decode": "p64_ge_0p5",
                 "calvin_stats_sha256": calvin_stats_sha,
                 "frontend_manifest": frontend_manifest,
                 "full_action_stats": full_action_stats,

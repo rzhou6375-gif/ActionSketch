@@ -477,9 +477,9 @@ class CalvinV8TripleStore:
                         h_f.update(chunk)
                 if h_f.hexdigest() != exp_sha:
                     raise ValueError(f"Reference cache {fn} SHA-256 mismatch: {h_f.hexdigest()} != {exp_sha}")
-        if self.ref_manifest.get("grip_hard_decode") != "logits_argmax_ge8":
+        if self.ref_manifest.get("grip_hard_decode") != "p64_ge_0p5":
             raise ValueError(
-                f"Reference planner cache grip_hard_decode={self.ref_manifest.get('grip_hard_decode')!r} != 'logits_argmax_ge8'"
+                f"Reference planner cache grip_hard_decode={self.ref_manifest.get('grip_hard_decode')!r} != 'p64_ge_0p5'"
             )
         if self.uD_manifest.get("frontend_manifest") != self.ref_manifest.get("frontend_manifest"):
             raise ValueError("u_D cache frontend_manifest mismatch vs reference planner cache!")
@@ -648,15 +648,19 @@ class CalvinV8TripleStore:
                 phase_reads.append((s10, t10_st, t10_wr))
 
             for slot_i, dst_s, dst_w in phase_reads:
-                raw = os.pread(fd, FRAME_BYTES, slot_i * FRAME_BYTES)
+                if hasattr(os, "pread"):
+                    raw = os.pread(fd, FRAME_BYTES, slot_i * FRAME_BYTES)
+                else:
+                    os.lseek(fd, slot_i * FRAME_BYTES, os.SEEK_SET)
+                    raw = os.read(fd, FRAME_BYTES)
                 if len(raw) != FRAME_BYTES:
-                    raise IOError(f"Short os.pread at slot={slot_i}")
+                    raise IOError(f"Short frame read at slot={slot_i}")
                 dst_s[j] = np.frombuffer(raw, dtype=np.uint8, count=STATIC_BYTES, offset=0).reshape(STATIC_SHAPE)
                 dst_w[j] = np.frombuffer(raw, dtype=np.uint8, count=WRIST_BYTES, offset=STATIC_BYTES).reshape(WRIST_SHAPE)
 
             st7_0[j] = st7_all[fb]
             st7_0_v[j] = st7_v_all[fb]
-            if loc >= 5:
+            if loc >= 5 and (int(pidx[fb]) - int(pidx[fb - 5])) == 5:
                 st7_0_p5[j] = st7_all[fb - 5]
                 st7_0_p5_v[j] = st7_v_all[fb - 5]
                 has_t0_p5[j] = True
@@ -674,7 +678,10 @@ class CalvinV8TripleStore:
 
         aff6_f64 = 2.0 * (nr7_b[:, :, :6] - self.q01_6) / self.span_6 - 1.0
         clip6_f64 = np.clip(aff6_f64, -1.0, 1.0)
-        g_star_f64 = np.where(nr7_b[:, :, 6] >= 0.0, 1.0, -1.0)
+        raw_g = nr7_b[:, :, 6]
+        if (not np.isfinite(raw_g).all()) or bool(np.any((raw_g != -1.0) & (raw_g != 1.0))):
+            raise ValueError("Non-binary or non-finite ground-truth gripper action in CalvinV8TripleStore.assemble_batch!")
+        g_star_f64 = raw_g.copy()
 
         bins6 = np.array(self.ref_bins6_mm[win_idxs], dtype=np.uint8, copy=True)
         A_D_f64 = self.centers_16_f64[bins6]
@@ -696,15 +703,19 @@ class CalvinV8TripleStore:
             "has_t0_prev5": torch.from_numpy(has_t0_p5),
             "state7_t5_f64": torch.from_numpy(st7_5),
             "state7_t5_valid": torch.from_numpy(st7_5_v),
+            "A_star_clip_10": torch.from_numpy(clip6_f64.astype(np.float32)),
             "A_star_clip_0": torch.from_numpy(clip6_f64[:, 0:5, :].astype(np.float32)),
             "A_star_clip_5": torch.from_numpy(clip6_f64[:, 5:10, :].astype(np.float32)),
+            "A_exec_phys_10": torch.from_numpy(aff6_f64.astype(np.float32)),
             "A_exec_phys_0": torch.from_numpy(aff6_f64[:, 0:5, :].astype(np.float32)),
             "A_exec_phys_5": torch.from_numpy(aff6_f64[:, 5:10, :].astype(np.float32)),
+            "g_star_10": torch.from_numpy(g_star_f64.astype(np.float32)),
             "g_star_0": torch.from_numpy(g_star_f64[:, 0:5].astype(np.float32)),
             "g_star_5": torch.from_numpy(g_star_f64[:, 5:10].astype(np.float32)),
             "A_D_10": torch.from_numpy(A_D_f64.astype(np.float32)),
             "A_D_0": torch.from_numpy(A_D_f64[:, 0:5, :].astype(np.float32)),
             "A_D_5": torch.from_numpy(A_D_f64[:, 5:10, :].astype(np.float32)),
+            "g_D_10": torch.from_numpy(g_D_hard.copy()),
             "g_D_0": torch.from_numpy(g_D_hard[:, 0:5].copy()),
             "g_D_5": torch.from_numpy(g_D_hard[:, 5:10].copy()),
             "g_D_4": torch.from_numpy(g_D_hard[:, 4].copy()),
@@ -820,7 +831,7 @@ class PrefetchedCalvinV8Loader:
             try:
                 if self.pin_memory and self.cuda_device_idx is not None:
                     torch.cuda.set_device(int(self.cuda_device_idx))
-                fd = os.open(str(self.store.base.bin_path), os.O_RDONLY)
+                fd = os.open(str(self.store.base.bin_path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
                 for step_arr in my_plan:
                     if stop_ev.is_set():
                         break

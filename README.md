@@ -103,10 +103,9 @@ torchrun --nproc_per_node=8 scripts/prepare_ttok_cache.py \
 
 | Variant | Split / Schedule | Backbone (`L / dA / fF / fA`) | Target Space | Lambda Conditioning | Diagonal Schedule |
 |---|---|---|---|---|---|
-| `AF_v2_ep3` | `full` / 3 ep (`20,928` steps) | `5 / 512 / 1280 / 1536` | `aff6_unclipped` (`sigma_a=unclipped_full`) | `[0.5, 1.0]` (`p_full=0.4`) + `t_log2` | `70%` uniform diag + `30%` ODE diag |
-| `AF_v2_17000` | `full` / `17,000` steps | `5 / 512 / 1280 / 1536` | `aff6_unclipped` (`sigma_a=unclipped_full`) | `[0.5, 1.0]` (`p_full=0.4`) + `t_log2` | `70%` uniform diag + `30%` ODE diag |
-| `AF_v2_eef015` | `full` / 3 ep (`eef_drop=0.15`) | `5 / 512 / 1280 / 1536` | `aff6_unclipped` (`sigma_a=unclipped_full`) | `[0.5, 1.0]` (`p_full=0.4`) + `t_log2` | `70%` uniform diag + `30%` ODE diag |
-| `AF_v2_diag5050` | `full` / 3 ep | `5 / 512 / 1280 / 1536` | `aff6_unclipped` (`sigma_a=unclipped_full`) | `[0.5, 1.0]` (`p_full=0.4`) + `t_log2` | `50%` ODE diag + `50%` uniform diag (`100%` sync diag) |
+| `af_v3_17000` | `full` / `17,000` steps | `5 / 512 / 1280 / 1536` | `aff6_unclipped` (`sigma_a=unclipped_full`) | `[0.5, 1.0]` (`p_full=0.4`) + `bell_log2` | `70%` uniform diag + `30%` ODE diag (`10/5` dual horizon) |
+| `af_v3_ep3` | `full` / 3 ep (`20,928` steps) | `5 / 512 / 1280 / 1536` | `aff6_unclipped` (`sigma_a=unclipped_full`) | `[0.5, 1.0]` (`p_full=0.4`) + `bell_log2` | `70%` uniform diag + `30%` ODE diag (`10/5` dual horizon) |
+| `af_v3_eef015` | `full` / 3 ep (`eef_drop=0.15`) | `5 / 512 / 1280 / 1536` | `aff6_unclipped` (`sigma_a=unclipped_full`) | `[0.5, 1.0]` (`p_full=0.4`) + `bell_log2` | `70%` uniform diag + `30%` ODE diag (`10/5` dual horizon) |
 
 ```bash
 torchrun --nproc_per_node=8 scripts/train_af.py \
@@ -125,6 +124,7 @@ torchrun --nproc_per_node=8 scripts/train_af.py \
   --uniform-diag-prob 0.70 \
   --snr-diag-prob 0.0 \
   --route-mode route1_ttok \
+  --dual-horizon-10-5 1 \
   --num-layers 5 \
   --d-action 512 \
   --ffn-future 1280 \
@@ -135,7 +135,7 @@ torchrun --nproc_per_node=8 scripts/train_af.py \
   --action-lambda-min 0.5 \
   --action-lambda-max 1.0 \
   --action-lambda-full-prob 0.40 \
-  --action-lambda-emb-mode t_log2 \
+  --action-lambda-emb-mode bell_log2 \
   --future-lambda-cond 1 \
   --use-future-intent-kv 1 \
   --action-loss-scale-mode two_sa_lambda_ref \
@@ -146,21 +146,21 @@ torchrun --nproc_per_node=8 scripts/train_af.py \
   --sdpa-backend math \
   --dino-compile-train 0 \
   --fused-adamw 0 \
-  --out-dir runs/actionsketch_af_v2_ep3
+  --out-dir runs/actionsketch_af_v3_ep3
 ```
 
 Pass `--deterministic-train 0 --sdpa-backend default --dino-compile-train 1 --fused-adamw 1` to opt into faster non-deterministic training.
 
-### 5. Stage 3: Dual-Phase Gripper Refiner Training
+### 5. Stage 3: Dual-Phase Gripper Refiner Training (U3-Online)
 
 ```bash
 torchrun --nproc_per_node=8 scripts/train_gripper.py \
-  --af-checkpoint runs/actionsketch_af_v2_ep3/checkpoints/ckpt_step_020928.pt \
+  --af-checkpoint runs/actionsketch_af_v3_ep3/checkpoints/ckpt_step_020928.pt \
   --stage1-dir runs/stage1_assets \
   --ref-cache-dir data/calvin/planner_cache \
   --planner-checkpoint runs/planner_calvin_ft/exports/epoch-2 \
   --dino-dir models/dinov3 \
-  --c1-cache-dir runs/actionsketch_gripper_v2/c1_cache \
+  --u3-online 1 \
   --pad-static 10 \
   --pad-wrist 4 \
   --photometric-prob 0.0 \
@@ -171,7 +171,7 @@ torchrun --nproc_per_node=8 scripts/train_gripper.py \
   --epochs 2 \
   --refine-p0 1 \
   --refine-p5 1 \
-  --res-alpha-p0 0.15 \
+  --res-alpha-p0 0.35 \
   --res-alpha-p5 1.0 \
   --deterministic-train 1 \
   --out-dir runs/actionsketch_gripper_v2
@@ -181,14 +181,14 @@ torchrun --nproc_per_node=8 scripts/train_gripper.py \
 
 ```bash
 python scripts/eval_calvin.py \
-  --checkpoint runs/actionsketch_af_v2_ep3/checkpoints/ckpt_step_020928.pt \
+  --checkpoint runs/actionsketch_af_v3_ep3/checkpoints/ckpt_step_020928.pt \
   --planner-checkpoint runs/planner_calvin_ft/exports/epoch-2 \
   --dino-dir models/dinov3 \
   --sequences-json data/calvin/sequences_original1000.json \
   --ode-grid k4_front \
   --refine-p0 1 \
   --refine-p5 1 \
-  --res-alpha-p0 0.15 \
+  --res-alpha-p0 0.35 \
   --res-alpha-p5 1.0 \
   --gripper-checkpoint runs/actionsketch_gripper_v2/checkpoints/gripper_v2_step_013952.pt \
   --gripper-decode-mode dp \
@@ -206,6 +206,6 @@ The `baselines/` directory contains isolated evaluation and reproduction harness
 Because MimicGen-12 (`mujoco==2.3.2`) and RoboCasa v0.2 (`mujoco==3.2.6`, `numpy==1.23.3`) require simulator dependencies incompatible with CALVIN's PyBullet environment, `baselines/` manages dedicated `uv` environments (`.venv_train`, `.venv_mg`, `.venv_rc`) that reuse the shared `.uv_python` runtime without modifying host CUDA installations.
 
 - **Environment provisioning**: Automatically installed by `bash scripts/setup_uv.sh` (`SETUP_BASELINES=1`; set `SETUP_BASELINES=0` for CALVIN-only setup). Both ActionSketch and `baselines/` include `swanlab>=0.5.0`; export `SWANLAB_API_KEY` (via cluster-local gitignored `build/setup_env.sh` or `.env.swanlab`) for online tracking, with automatic fast fallback to `SWANLAB_MODE=offline` (`swanlog/`) when unauthenticated or unreachable.
-- **Turnkey execution**: `bash scripts/run_pipeline.sh` runs `baselines/` first by default (`PIPELINE_ORDER=baselines_first`, automatically entering zero-EGL `--train-only --candidates all --include-offline-calib-ablation` when hardware NVIDIA EGL is unavailable and pre-materialized packs or `packs_v63` archives are present, training 1 seed across all 12 MimicGen tasks + RC24 and evaluating 3 inference seeds), followed by ActionSketch (`RUN_ACTIONSKETCH=1`). Set `PIPELINE_ORDER=actionsketch_first` to invert the order or `RUN_BASELINES=0` for CALVIN only.
-- **Deferred single-GPU evaluation**: Run `bash baselines/scripts/run_pipeline.sh --eval-deferred --gpus 1 ...` for baselines and `ACTIONSKETCH_EVAL_DEFERRED=1 NUM_GPUS=1 bash scripts/run_pipeline.sh local` for ActionSketch on an EGL-capable GPU node.
+- **Turnkey execution**: `bash scripts/run_pipeline.sh` runs `baselines/` first by default (`PIPELINE_ORDER=baselines_first`, automatically entering zero-EGL `--train-only --candidates all --include-offline-calib-ablation` when hardware NVIDIA EGL is unavailable and pre-materialized packs or `packs_v63` archives are present, training 1 slow seed and 3 primary fast seeds across all 12 MimicGen tasks + RC24 with 120,000 RC24 fast steps), followed by ActionSketch (`RUN_ACTIONSKETCH=1`, `ALLOW_P5ONLY_FALLBACK=0`). Run `bash scripts/run_baselines.sh` for baselines only, or set `PIPELINE_ORDER=actionsketch_first` / `RUN_BASELINES=0` for CALVIN only.
+- **Deferred single-GPU evaluation**: Run `bash baselines/scripts/run_pipeline.sh --eval-deferred --gpus 1 ...` for baselines and `ACTIONSKETCH_TRAIN_ONLY_NO_EGL=0 ACTIONSKETCH_EVAL_DEFERRED=1 RUN_BASELINES=0 NUM_GPUS=1 bash scripts/run_pipeline.sh local` for ActionSketch on an EGL-capable GPU node.
 - **Standalone inspection**: `bash baselines/scripts/run_pipeline.sh --gpus 0 --rc-mode rc24 --plan`.

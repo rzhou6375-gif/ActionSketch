@@ -10,8 +10,8 @@ import numpy as np
 import torch
 
 
-ARCH_NAME: str = "ActionSketch_AF_v9_Clean_PBF"
-SCHEMA_VERSION: str = "af_v9_clean_pbf_20261225"
+ARCH_NAME: str = "ActionSketch_AF_v31_DualPhase_PBF"
+SCHEMA_VERSION: str = "af_v31_dualphase_pbf_20261226"
 
 HORIZON: int = 10
 SUFFIX_LEN: int = 5
@@ -69,7 +69,8 @@ CALVIN_NOMINAL_HZ: float = 30.0
 
 ROT_XY_COND_JUMP_PROBS: Tuple[float, float] = (0.245990, 0.246381)
 
-STATE_COND_DIM: int = 22
+STATE_COND_DIM: int = 19
+STATE_COND_DIM_LEGACY22: int = 22
 STATE_COND_DIM_LEGACY35: int = 35
 TAU_FOURIER_DIM: int = 64
 PE_TARGET_RMS: float = 0.25
@@ -100,6 +101,9 @@ SCHEMA_SPEC_V8: Dict[str, Any] = {
     "state_cond_dim": STATE_COND_DIM,
     "tau_fourier_dim": TAU_FOURIER_DIM,
     "pe_target_rms": PE_TARGET_RMS,
+    "grip_hard_decode": "p64_ge_0p5",
+    "pe_slot_policy": "fixed_period_2_16_ref5",
+    "dual_horizon_10_5": True,
 }
 SCHEMA_SHA256_V8: str = hashlib.sha256(
     json.dumps(SCHEMA_SPEC_V8, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -153,6 +157,23 @@ def build_1d_pe_fp32(length: int, dim: int, target_rms: float = PE_TARGET_RMS) -
     pos = torch.arange(length, dtype=torch.float64)
     pe = sinusoidal_1d_fp64(pos, dim, min_period=2.0, max_period=max(16.0, 2.0 * float(length))).double()
     rms = torch.sqrt(pe.pow(2).mean().clamp_min(1e-12))
+    return (pe * (float(target_rms) / rms)).to(torch.float32).contiguous()
+
+
+def build_1d_pe_fixed_period_fp32(
+    length: int,
+    dim: int,
+    *,
+    min_period: float = 2.0,
+    max_period: float = 16.0,
+    ref_rms_len: int = SUFFIX_LEN,
+    target_rms: float = PE_TARGET_RMS,
+) -> torch.Tensor:
+    if length < 1 or ref_rms_len < 1 or ref_rms_len > length:
+        raise ValueError(f"Invalid length={length} / ref_rms_len={ref_rms_len} in build_1d_pe_fixed_period_fp32")
+    pos = torch.arange(length, dtype=torch.float64)
+    pe = sinusoidal_1d_fp64(pos, dim, min_period=min_period, max_period=max_period).double()
+    rms = torch.sqrt(pe[:ref_rms_len].pow(2).mean().clamp_min(1e-12))
     return (pe * (float(target_rms) / rms)).to(torch.float32).contiguous()
 
 
@@ -290,6 +311,85 @@ def compute_soft_grip_from_p_open(p_open: torch.Tensor) -> torch.Tensor:
         return (2.0 * pf.clamp(0.0, 1.0) - 1.0).clamp(-1.0, 1.0).contiguous()
 
 
+def encode_state19_fp64_to_fp32(
+    *,
+    state7_cur: torch.Tensor,
+    state7_cur_valid: torch.Tensor,
+    state7_prev5: Optional[torch.Tensor],
+    state7_prev5_valid: Optional[torch.Tensor],
+    has_prev5: Optional[torch.Tensor] = None,
+    eef_cur_keep: Optional[torch.Tensor] = None,
+    hist_keep: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    dev = state7_cur.device
+    dev_type = "cuda" if dev.type == "cuda" else "cpu"
+    B = int(state7_cur.shape[0])
+    with torch.autocast(dev_type, enabled=False):
+        s_cur = state7_cur.to(device=dev, dtype=torch.float64)
+        v_cur = state7_cur_valid.to(device=dev, dtype=torch.bool)
+        if not torch.isfinite(torch.where(v_cur[:, :6], s_cur[:, :6], torch.zeros_like(s_cur[:, :6]))).all():
+            raise FloatingPointError("Non-finite valid state7_cur pose in encode_state19_fp64_to_fp32!")
+
+        xyz_v = v_cur[:, :3].all(dim=-1)
+        rot_v = v_cur[:, 3:6].all(dim=-1)
+        xyz_cur = torch.where(xyz_v.unsqueeze(-1), s_cur[:, :3], torch.zeros((B, 3), device=dev, dtype=torch.float64))
+        rpy_cur = torch.where(rot_v.unsqueeze(-1), s_cur[:, 3:6], torch.zeros((B, 3), device=dev, dtype=torch.float64))
+        rm_cur = _euler_xyz_to_rotmat_fp64(rpy_cur)
+        rot6_cur = torch.where(
+            rot_v.unsqueeze(-1),
+            torch.cat([rm_cur[:, :, 0], rm_cur[:, :, 1]], dim=-1),
+            torch.zeros((B, 6), device=dev, dtype=torch.float64),
+        )
+
+        if state7_prev5 is not None and state7_prev5_valid is not None:
+            s_p5 = state7_prev5.to(device=dev, dtype=torch.float64)
+            v_p5 = state7_prev5_valid.to(device=dev, dtype=torch.bool)
+            hp5 = torch.ones((B,), device=dev, dtype=torch.bool) if has_prev5 is None else has_prev5.to(device=dev, dtype=torch.bool).reshape(B)
+            v_p5_eff = v_p5[:, :6] & hp5.unsqueeze(-1)
+            if not torch.isfinite(torch.where(v_p5_eff, s_p5[:, :6], torch.zeros_like(s_p5[:, :6]))).all():
+                raise FloatingPointError("Non-finite valid state7_prev5 pose in encode_state19_fp64_to_fp32!")
+            xyz_p5_v = hp5 & v_p5_eff[:, :3].all(dim=-1) & xyz_v
+            rot_p5_v = hp5 & v_p5_eff[:, 3:6].all(dim=-1) & rot_v
+            hist_ok = xyz_p5_v & rot_p5_v
+            xyz_p5 = torch.where(xyz_p5_v.unsqueeze(-1), s_p5[:, :3], xyz_cur)
+            rpy_p5 = torch.where(rot_p5_v.unsqueeze(-1), s_p5[:, 3:6], rpy_cur)
+            rm_p5 = _euler_xyz_to_rotmat_fp64(rpy_p5)
+            rm_rel = torch.matmul(rm_p5.transpose(1, 2), rm_cur)
+            id_rot6 = torch.tensor([1.0, 0.0, 0.0, 0.0, 1.0, 0.0], device=dev, dtype=torch.float64).view(1, 6)
+            d_rot6_raw = torch.cat([rm_rel[:, :, 0], rm_rel[:, :, 1]], dim=-1) - id_rot6
+            d_xyz = torch.where(hist_ok.unsqueeze(-1), (xyz_cur - xyz_p5) / STATE_PREV5_XYZ_SCALE_M, torch.zeros((B, 3), device=dev, dtype=torch.float64))
+            d_rot6 = torch.where(hist_ok.unsqueeze(-1), d_rot6_raw, torch.zeros((B, 6), device=dev, dtype=torch.float64))
+        else:
+            hist_ok = torch.zeros((B,), device=dev, dtype=torch.bool)
+            d_xyz = torch.zeros((B, 3), device=dev, dtype=torch.float64)
+            d_rot6 = torch.zeros((B, 6), device=dev, dtype=torch.float64)
+
+        if hist_keep is not None:
+            hk_b = hist_keep.to(device=dev, dtype=torch.bool).reshape(B)
+            hist_ok = hist_ok & hk_b
+            d_xyz = torch.where(hk_b.unsqueeze(-1), d_xyz, torch.zeros_like(d_xyz))
+            d_rot6 = torch.where(hk_b.unsqueeze(-1), d_rot6, torch.zeros_like(d_rot6))
+
+        if eef_cur_keep is not None:
+            keep_b = eef_cur_keep.to(device=dev, dtype=torch.bool).reshape(B, 1)
+            xyz_cur = torch.where(keep_b, xyz_cur, torch.zeros_like(xyz_cur))
+            rot6_cur = torch.where(keep_b, rot6_cur, torch.zeros_like(rot6_cur))
+
+        out = torch.cat(
+            [
+                xyz_cur,
+                rot6_cur,
+                d_xyz,
+                d_rot6,
+                hist_ok.double().unsqueeze(-1),
+            ],
+            dim=-1,
+        )
+        if out.shape != (B, STATE_COND_DIM) or (not torch.isfinite(out).all()):
+            raise FloatingPointError(f"Invalid state19 encoding: shape={tuple(out.shape)}")
+        return out.to(dtype=torch.float32).contiguous()
+
+
 def encode_state22_fp64_to_fp32(
     *,
     state7_cur: torch.Tensor,
@@ -365,7 +465,7 @@ def encode_state22_fp64_to_fp32(
             ],
             dim=-1,
         )
-        if out.shape != (B, STATE_COND_DIM) or (not torch.isfinite(out).all()):
+        if out.shape != (B, STATE_COND_DIM_LEGACY22) or (not torch.isfinite(out).all()):
             raise FloatingPointError(f"Invalid state22 encoding: shape={tuple(out.shape)}")
         return out.to(dtype=torch.float32).contiguous()
 
@@ -736,10 +836,9 @@ def decode_b1_from_action_logits_fp64(
     if not torch.isfinite(la64).all():
         raise FloatingPointError("Non-finite action_logits in decode_b1_from_action_logits_fp64!")
     arg_bins6 = torch.argmax(la64[:, :, :MOTION_DIM, :], dim=-1)
-    arg_grip = torch.argmax(la64[:, :, MOTION_DIM, :], dim=-1)
     pa = torch.nn.functional.log_softmax(la64, dim=-1).exp()
     p_open_64 = pa[:, :, MOTION_DIM, 8:16].sum(dim=-1).clamp(0.0, 1.0)
-    g_D_10 = torch.where(arg_grip >= 8, 1.0, -1.0).to(torch.float32).contiguous()
+    g_D_10 = torch.where(p_open_64 >= 0.5, 1.0, -1.0).to(torch.float32).contiguous()
     return arg_bins6, g_D_10, p_open_64
 
 

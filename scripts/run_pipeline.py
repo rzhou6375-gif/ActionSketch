@@ -52,24 +52,25 @@ SEEDS_3: Tuple[int, ...] = SEEDS_9[:3]
 PLANNER_TRAIN_SEEDS: Tuple[int, ...] = (509, 1509, 2509)
 
 ALLOWED_NSA_VALUES: Tuple[float, ...] = (1.0, 0.75)
-STAGE4_P5_ALPHAS: Tuple[float, ...] = (0.75, 0.85, 1.0, 1.15)
-STAGE4_P0_ALPHAS: Tuple[float, ...] = (0.05, 0.10, 0.15, 0.25, 0.35, 0.50, 0.70, 1.0)
+STAGE4_P5_ALPHAS: Tuple[float, ...] = (0.85, 1.0, 1.15)
+STAGE4_P0_ALPHAS: Tuple[float, ...] = (0.15, 0.35, 0.70, 1.0)
 STAGE3_CATASTROPHIC_FLOOR_MEAN3: float = 4.65
 TRAIN_ONLY_STAGE3_NAMES: Tuple[str, ...] = (
-    "af_v2_ep3",
-    "af_v2_17000",
-    "af_v2_eef015",
-    "af_v2_diag5050",
+    "af_v3_17000",
+    "af_v3_ep3",
+    "af_v3_eef015",
 )
 TRAIN_ONLY_GRIPPER_P0P5_CFG: Dict[str, Any] = {
-    "tag": "deferred_online_range_p0_0to1_p5_0p5to1p2_ns1p0",
+    "tag": "deferred_u3_online_p0_0to1_p5_0p5to1p2_ns0p75_1p0",
+    "u3_online": True,
     "alpha_aug_mode": "online_range",
     "res_alpha_p0_range": [0.0, 1.0],
     "res_alpha_p5_range": [0.5, 1.2],
+    "noise_scale_a_support": [0.75, 1.0],
     "supports_p0_off": True,
     "refine_p0": 1,
     "refine_p5": 1,
-    "res_alpha_p0": 0.15,
+    "res_alpha_p0": 0.35,
     "res_alpha_p5": 1.0,
     "noise_scale_f": 1.0,
     "noise_scale_a_p0": 1.0,
@@ -95,12 +96,37 @@ def _p0p5_cfg_matches_ode(a: Optional[Dict[str, Any]], b: Optional[Dict[str, Any
             ra5, rb5 = _as_phase_flag(a.get("refine_p5")), _as_phase_flag(b.get("refine_p5"))
             if ra5 != 1 or rb5 != 1:
                 return False
-            for k in ("noise_scale_f", "noise_scale_a_p5"):
-                raw_a, raw_b = a.get(k), b.get(k)
-                if isinstance(raw_a, bool) or isinstance(raw_b, bool) or raw_a is None or raw_b is None:
+            raw_af, raw_bf = a.get("noise_scale_f"), b.get("noise_scale_f")
+            if isinstance(raw_af, bool) or isinstance(raw_bf, bool) or raw_af is None or raw_bf is None:
+                return False
+            vaf, vbf = float(raw_af), float(raw_bf)
+            if (not math.isfinite(vaf)) or (not math.isfinite(vbf)) or abs(vaf - vbf) > 1e-9:
+                return False
+            nsa_sup_a = a.get("noise_scale_a_support")
+            has_nsa_sup = isinstance(nsa_sup_a, list) and len(nsa_sup_a) > 0
+            sup_vals = [float(x) for x in nsa_sup_a] if has_nsa_sup else []
+
+            def _nsa_covered(raw_a_val: Any, raw_b_val: Any) -> bool:
+                if isinstance(raw_b_val, bool) or raw_b_val is None:
                     return False
-                va, vb = float(raw_a), float(raw_b)
-                if (not math.isfinite(va)) or (not math.isfinite(vb)) or abs(va - vb) > 1e-9:
+                vb_v = float(raw_b_val)
+                if not math.isfinite(vb_v):
+                    return False
+                if has_nsa_sup:
+                    return any(abs(vb_v - s) <= 1e-9 for s in sup_vals)
+                if isinstance(raw_a_val, bool) or raw_a_val is None:
+                    return False
+                va_v = float(raw_a_val)
+                return math.isfinite(va_v) and abs(va_v - vb_v) <= 1e-9
+
+            if not _nsa_covered(a.get("noise_scale_a_p5"), b.get("noise_scale_a_p5")):
+                return False
+            if b.get("u3_online") is True and a.get("u3_online") is not True:
+                return False
+            if isinstance(b.get("noise_scale_a_support"), list):
+                if (not has_nsa_sup) or any(
+                    not any(abs(float(x) - s) <= 1e-9 for s in sup_vals) for x in b["noise_scale_a_support"]
+                ):
                     return False
             p5_rng = a.get("res_alpha_p5_range", [0.5, 1.2])
             raw_b_a5 = b.get("res_alpha_p5")
@@ -135,10 +161,7 @@ def _p0p5_cfg_matches_ode(a: Optional[Dict[str, Any]], b: Optional[Dict[str, Any
                 ra0 = _as_phase_flag(a.get("refine_p0"))
                 if ra0 != 1:
                     return False
-                raw_a_ns0, raw_b_ns0 = a.get("noise_scale_a_p0"), b.get("noise_scale_a_p0")
-                if isinstance(raw_a_ns0, bool) or isinstance(raw_b_ns0, bool) or raw_a_ns0 is None or raw_b_ns0 is None:
-                    return False
-                if abs(float(raw_a_ns0) - float(raw_b_ns0)) > 1e-9:
+                if not _nsa_covered(a.get("noise_scale_a_p0"), b.get("noise_scale_a_p0")):
                     return False
                 p0_rng = a.get("res_alpha_p0_range", [0.0, 1.0])
                 raw_b_a0 = b.get("res_alpha_p0")
@@ -194,7 +217,7 @@ _STDOUT_LOCK = threading.Lock()
 _PORT_LOCK = threading.Lock()
 _RESERVED_PORTS: Dict[int, float] = {}
 _EGL_UUID_MAP_CACHE: Optional[Dict[str, str]] = None
-STAGE3_SELECTION_RULE_VERSION: int = 4
+STAGE3_SELECTION_RULE_VERSION: int = 5
 
 
 def _utc_now() -> str:
@@ -2183,15 +2206,25 @@ def _af_args_match_spec(
         "snr_diag_prob",
         "uniform_diag_prob",
         "eef_cur_drop_prob",
+        "hist_drop_prob",
+        "m_d_drop_prob",
         "photometric_prob",
         "pad_static",
         "pad_wrist",
         "future_lambda_cond",
+        "single_tau_cond",
+        "dual_horizon_10_5",
+        "use_grip_uncertainty_2d",
         "use_future_intent_kv",
         "use_action_live_vis_kv",
     ):
         if req_k not in d_args:
             return False
+    fixed = dict(split="full", seed=2026, batch_size=16, warmup_steps=1000,
+                 dino_train_precision="fp32", af_train_tf32=0, shared_continuous_tau=0,
+                 use_lang_1d_pe=0, ode_grid="k4_front")
+    if any(type(d_args.get(k)) is not type(v) or d_args[k] != v for k, v in fixed.items()):
+        return False
     if expected_det is not None:
         want_det = bool(expected_det)
         if bool(d_args.get("deterministic_train", 0)) != want_det:
@@ -2203,7 +2236,7 @@ def _af_args_match_spec(
         if bool(d_args.get("fused_adamw", 1)) != (not want_det):
             return False
     str_checks = (
-        ("action_lambda_emb_mode", "t_log2"),
+        ("action_lambda_emb_mode", "bell_log2"),
         ("sigma_a_mode", "unclipped_full"),
         ("route_mode", "route1_ttok"),
         ("action_target_mode", "aff6_unclipped"),
@@ -2217,6 +2250,9 @@ def _af_args_match_spec(
         ("future_lambda_cond", True),
         ("use_future_intent_kv", True),
         ("use_action_live_vis_kv", True),
+        ("single_tau_cond", True),
+        ("dual_horizon_10_5", True),
+        ("use_grip_uncertainty_2d", True),
     ):
         if bk in d_args and bool(d_args.get(bk)) is not want_b:
             return False
@@ -2238,6 +2274,12 @@ def _af_args_match_spec(
                     return False
             except Exception:
                 return False
+    for key, target in (("weight_decay", 0.01), ("ema_decay", 0.999), ("lambda_a", 1.0),
+                        ("sigma_a_scale", 1.0), ("sigma_f", -1.0), ("action_lr_scale", 1.0),
+                        ("prob_action_corrupt", 0.0)):
+        value = d_args.get(key)
+        if type(value) not in (int, float) or not math.isclose(value, target, rel_tol=0, abs_tol=1e-9):
+            return False
     float_checks = (
         ("lr", 1e-4),
         ("min_lr", 2e-5),
@@ -2251,6 +2293,8 @@ def _af_args_match_spec(
         ("snr_diag_prob", 0.0),
         ("uniform_diag_prob", 0.70),
         ("eef_cur_drop_prob", 0.0),
+        ("hist_drop_prob", 0.15),
+        ("m_d_drop_prob", 0.10),
         ("photometric_prob", 0.0),
     )
     for k, default_v in float_checks:
@@ -2335,11 +2379,27 @@ def _verify_af_ckpt_integrity(
         for r_idx, r_ent in enumerate(rng_ranks):
             if (not isinstance(r_ent, dict)) or int(r_ent.get("rank", -1)) != r_idx:
                 return False
+            _req_rng_keys = ("rng_aug", "rng_loss", "rng_eef", "rng_hist", "rng_phase")
             if step_v > 0:
-                if not all((k in r_ent and r_ent[k] is not None) for k in ("rng_aug", "rng_loss", "rng_eef")):
+                if not all((k in r_ent and r_ent[k] is not None) for k in _req_rng_keys):
                     return False
-            elif any(k in r_ent for k in ("rng_aug", "rng_loss", "rng_eef")):
-                if not all((k in r_ent and r_ent[k] is not None) for k in ("rng_aug", "rng_loss", "rng_eef")):
+            elif any(k in r_ent for k in _req_rng_keys):
+                if not all((k in r_ent and r_ent[k] is not None) for k in _req_rng_keys):
+                    return False
+        if step_v > 0 and expected_spec is not None:
+            _dps = ck.get("dual_phase_stats")
+            if not isinstance(_dps, dict):
+                return False
+            _p0_prob = float(expected_spec.get("p_pair0", 0.5))
+            if _p0_prob > 0.0:
+                if (type(_dps.get("n_pair0_total")) is not int) or _dps["n_pair0_total"] <= 0:
+                    return False
+                if (type(_dps.get("n_act_p0_total")) is not int) or _dps["n_act_p0_total"] <= 0:
+                    return False
+            if _p0_prob < 1.0:
+                if (type(_dps.get("n_pair5_total")) is not int) or _dps["n_pair5_total"] <= 0:
+                    return False
+                if (type(_dps.get("n_act_p5_total")) is not int) or _dps["n_act_p5_total"] <= 0:
                     return False
         rc = ck.get("resume_contract")
         if step_v > 0:
@@ -2383,7 +2443,7 @@ def _verify_af_ckpt_integrity(
                 ("d_action", 512),
                 ("ffn_future", 1280),
                 ("ffn_action", 1536),
-                ("state_cond_dim", 22),
+                ("state_cond_dim", 19),
             ):
                 if ck_k not in ck_cfg or int(ck_cfg[ck_k]) != ck_exp:
                     return False
@@ -2393,6 +2453,9 @@ def _verify_af_ckpt_integrity(
                 ("use_action_live_vis_kv", True),
                 ("use_future_intent_kv", True),
                 ("use_lang_1d_pe", False),
+                ("single_tau_cond", True),
+                ("dual_horizon_10_5", True),
+                ("use_grip_uncertainty_2d", True),
             ):
                 if ck_bk not in ck_cfg or bool(ck_cfg[ck_bk]) is not ck_wb:
                     return False
@@ -2401,7 +2464,7 @@ def _verify_af_ckpt_integrity(
             if str(ck_cfg.get("action_target_mode")) != "aff6_unclipped":
                 return False
             if str(ck_cfg.get("action_lambda_emb_mode")) != str(
-                expected_spec.get("action_lambda_emb_mode", "t_log2")
+                expected_spec.get("action_lambda_emb_mode", "bell_log2")
             ):
                 return False
         return True
@@ -2529,6 +2592,60 @@ def _read_planner_export_weights_sha(ckpt_dir: Path) -> str:
     raise FileNotFoundError(f"Cannot resolve planner model.safetensors SHA in {ckpt_dir}")
 
 
+def _check_stage2_decode_contract(pc: dict, ud: dict, n: int) -> None:
+    contract = ud.get("uD_build_contract")
+    if (not isinstance(contract, dict)
+            or pc.get("grip_hard_decode") != "p64_ge_0p5"
+            or contract.get("ref_grip_hard_decode") != "p64_ge_0p5"):
+        raise ValueError("Stage 2 planner and u_D must both record p64_ge_0p5")
+    if (pc.get("n_windows") != n or ud.get("n_windows") != n
+            or not _is_valid_sha256(pc.get("row_sig_sha256"))
+            or contract.get("ref_row_sig_sha256") != pc["row_sig_sha256"]
+            or pc.get("parity_verified_exact_zero") is not True):
+        raise ValueError("Stage 2 planner/u_D row count, signature or parity mismatch")
+
+
+def _g_writer_record(path: Path, ancestor: str, steps: Sequence[int],
+                     world: int, ode: dict, files: Sequence[Path]) -> bool:
+    if not _is_valid_sha256(ancestor) or not path.is_file():
+        return False
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+        return (
+            doc.get("af_checkpoint_file_sha256") == ancestor
+            and doc.get("world_size") == world
+            and doc.get("use_proprio_width") is False and doc.get("u3_online") is True
+            and doc.get("alpha_aug_mode") == "online_range"
+            and _p0p5_cfg_matches_ode(doc.get("af_ode_contract"), ode)
+            and all(doc["checkpoints"][f"step_{step:06d}"]["step"] == step for step in steps)
+            and {f.name for f in files} == {f"gripper_v2_step_{step:06d}.pt" for step in steps}
+            and _verified_g_files(files, doc.get("trained_file_sha256"))
+        )
+    except (ValueError, KeyError, TypeError, OSError, AttributeError):
+        return False
+
+
+def _copy_verified_atomically(source: Path, dest: Path, expected: str) -> None:
+    with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=".promote-", delete=False) as f:
+        tmp = Path(f.name)
+    try:
+        shutil.copyfile(source, tmp)
+        if not _is_valid_sha256(expected) or sha256_file(tmp) != expected:
+            raise RuntimeError(f"Copy mismatch: {source.name}")
+        os.replace(tmp, dest)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _verified_g_files(paths: Sequence[Path], expected: dict) -> bool:
+    if not paths or not isinstance(expected, dict) or len(paths) != len(expected):
+        return False
+    return all(
+        p.is_file() and _is_valid_sha256(expected.get(p.name))
+        and sha256_file(p) == expected[p.name] for p in paths
+    )
+
+
 def _planner_run_matches_normative_contract(
     run_dir: Path,
     *,
@@ -2545,25 +2662,82 @@ def _planner_run_matches_normative_contract(
         rc = rc_doc.get("contract", rc_doc) if isinstance(rc_doc, dict) else None
         if not isinstance(rc, dict):
             return False
+
+        def _exact_int(d: Dict[str, Any], k: str) -> Optional[int]:
+            v = d.get(k)
+            return v if (type(v) is int) else None
+
+        def _exact_float(d: Dict[str, Any], k: str) -> Optional[float]:
+            v = d.get(k)
+            if isinstance(v, bool) or (not isinstance(v, (int, float))):
+                return None
+            fv = float(v)
+            return fv if math.isfinite(fv) else None
+
         if preset_path.is_file():
             pr = json.loads(preset_path.read_text(encoding="utf-8"))
+            if "preset_sha256" in rc:
+                if str(rc.get("preset_sha256")) != sha256_file(preset_path):
+                    return False
             tr = pr.get("training", {})
             rt = pr.get("runtime", {})
-            if "warmup_steps" in tr and int(rc.get("warmup_steps", -1)) != int(tr["warmup_steps"]):
-                return False
-            if "epochs" in tr and int(rc.get("epochs", -1)) != int(tr["epochs"]):
-                return False
+            pm = pr.get("prompt", {})
+            dc = pr.get("dccm", {})
+            for pr_k, rc_k in (
+                ("warmup_steps", "warmup_steps"),
+                ("epochs", "epochs"),
+                ("world_size", "world_size"),
+                ("micro_batch", "micro_batch"),
+                ("gradient_accumulation", "gas"),
+                ("global_batch", "global_batch"),
+            ):
+                if pr_k in tr:
+                    ev = _exact_int(rc, rc_k)
+                    if ev is None or ev != int(tr[pr_k]):
+                        return False
             for rk in ("allow_tf32", "deterministic"):
                 if rk in rt:
-                    if (rk not in rc) or (not isinstance(rc[rk], bool)) or (rc[rk] is not bool(rt[rk])):
+                    if (rk not in rc) or (type(rc[rk]) is not bool) or (rc[rk] is not bool(rt[rk])):
                         return False
-        pk_lr = float(rc.get("peak_lr", float("nan")))
-        mn_lr = float(rc.get("min_lr", float("nan")))
-        if (not math.isfinite(pk_lr)) or abs(pk_lr - float(lr)) > 1e-12:
+            if "compile_blocks" in rt:
+                cb_v = rc.get("compile_blocks_effective")
+                if (type(cb_v) is not bool) or (cb_v is not bool(rt["compile_blocks"])):
+                    return False
+            if "reduce_dtype" in rt:
+                if str(rc.get("reduce_dtype", "")) != str(rt["reduce_dtype"]):
+                    return False
+            if "state_dropout" in pm:
+                sd_v = _exact_float(rc, "state_dropout")
+                if sd_v is None or abs(sd_v - float(pm["state_dropout"])) > 1e-12:
+                    return False
+            if isinstance(dc, dict) and dc:
+                rc_dc = rc.get("dccm")
+                if not isinstance(rc_dc, dict):
+                    return False
+                for dk in ("coupling_budget", "interior_share", "alpha_interior", "alpha_boundary", "min_noise_scale", "min_simplex_weight"):
+                    if dk in dc:
+                        key = "coupling_budget_lambda" if dk == "coupling_budget" else dk
+                        if key != dk and dk in rc_dc and key in rc_dc:
+                            if _exact_float(rc_dc, dk) != _exact_float(rc_dc, key):
+                                return False
+                        dv = _exact_float(rc_dc, key if key in rc_dc else dk)
+                        if dv is None or abs(dv - float(dc[dk])) > 1e-12:
+                            return False
+                if "loss_mode" in dc and str(rc_dc.get("loss_mode", "")) != str(dc["loss_mode"]):
+                    return False
+                for bk in ("radial_beta_a", "radial_beta_b"):
+                    if bk in dc:
+                        bv = _exact_float(rc, bk)
+                        if bv is None or abs(bv - float(dc[bk])) > 1e-12:
+                            return False
+        pk_lr = _exact_float(rc, "peak_lr")
+        mn_lr = _exact_float(rc, "min_lr")
+        if pk_lr is None or abs(pk_lr - float(lr)) > 1e-12:
             return False
-        if (not math.isfinite(mn_lr)) or abs(mn_lr - float(min_lr)) > 1e-12:
+        if mn_lr is None or abs(mn_lr - float(min_lr)) > 1e-12:
             return False
-        if int(rc.get("train_seed", -1)) != int(tseed):
+        ts_v = _exact_int(rc, "train_seed")
+        if ts_v is None or ts_v != int(tseed):
             return False
         return True
     except Exception:
@@ -2584,12 +2758,14 @@ def _af_candidate_spec(
     action_lambda_max: float = 1.0,
     action_lambda_full_prob: float = 0.4,
     sigma_a_mode: str = "unclipped_full",
-    action_lambda_emb_mode: str = "t_log2",
+    action_lambda_emb_mode: str = "bell_log2",
     p_diag: float = 0.30,
     snr_diag_prob: float = 0.0,
     uniform_diag_prob: float = 0.70,
     causal_offdiag_st: int = 0,
     eef_cur_drop_prob: float = 0.0,
+    hist_drop_prob: float = 0.15,
+    m_d_drop_prob: float = 0.10,
     photometric_prob: float = 0.0,
     pad_static: int = 10,
     pad_wrist: int = 4,
@@ -2613,6 +2789,8 @@ def _af_candidate_spec(
         "uniform_diag_prob": float(uniform_diag_prob),
         "causal_offdiag_st": int(causal_offdiag_st),
         "eef_cur_drop_prob": float(eef_cur_drop_prob),
+        "hist_drop_prob": float(hist_drop_prob),
+        "m_d_drop_prob": float(m_d_drop_prob),
         "photometric_prob": float(photometric_prob),
         "pad_static": int(pad_static),
         "pad_wrist": int(pad_wrist),
@@ -2636,6 +2814,8 @@ def _af_spec_fingerprint(spec: Dict[str, Any], *, deterministic_train: Optional[
         "snr_diag_prob",
         "uniform_diag_prob",
         "eef_cur_drop_prob",
+        "hist_drop_prob",
+        "m_d_drop_prob",
         "photometric_prob",
         "pad_static",
         "pad_wrist",
@@ -2646,7 +2826,10 @@ def _af_spec_fingerprint(spec: Dict[str, Any], *, deterministic_train: Optional[
         "d_action": 512,
         "ffn_future": 1280,
         "ffn_action": 1536,
-        "state_cond_dim": 22,
+        "state_cond_dim": 19,
+        "single_tau_cond": True,
+        "dual_horizon_10_5": True,
+        "use_grip_uncertainty_2d": True,
         "action_target_mode": "aff6_unclipped",
         "action_lambda_mode": "wide_u_pos_v87",
         "action_loss_scale_mode": "two_sa_lambda_ref",
@@ -2664,54 +2847,58 @@ def _af_spec_fingerprint(spec: Dict[str, Any], *, deterministic_train: Optional[
 
 
 def build_stage3_core_portfolio() -> List[Dict[str, Any]]:
-    return [
+    full_specs = [
         _af_candidate_spec(
-            name="af_v2_ep3",
-            design_label="af_v2_clean_3ep_70_30_diag",
-            epochs=3,
-            total_steps=0,
-            min_lr=2e-5,
-            p_diag=0.30,
-            uniform_diag_prob=0.70,
-            eef_cur_drop_prob=0.0,
-        ),
-        _af_candidate_spec(
-            name="af_v2_17000",
-            design_label="af_v2_clean_17000_70_30_diag",
+            name="af_v3_17000",
+            design_label="af_v31_dual10_5_bell_17000",
             epochs=3,
             total_steps=17000,
             min_lr=2e-5,
             p_diag=0.30,
             uniform_diag_prob=0.70,
             eef_cur_drop_prob=0.0,
+            hist_drop_prob=0.15,
+            m_d_drop_prob=0.10,
         ),
         _af_candidate_spec(
-            name="af_v2_eef015",
-            design_label="af_v2_clean_3ep_eef015",
+            name="af_v3_ep3",
+            design_label="af_v31_dual10_5_bell_3ep",
+            epochs=3,
+            total_steps=0,
+            min_lr=2e-5,
+            p_diag=0.30,
+            uniform_diag_prob=0.70,
+            eef_cur_drop_prob=0.0,
+            hist_drop_prob=0.15,
+            m_d_drop_prob=0.10,
+        ),
+        _af_candidate_spec(
+            name="af_v3_eef015",
+            design_label="af_v31_dual10_5_bell_3ep_eef015",
             epochs=3,
             total_steps=0,
             min_lr=2e-5,
             p_diag=0.30,
             uniform_diag_prob=0.70,
             eef_cur_drop_prob=0.15,
-        ),
-        _af_candidate_spec(
-            name="af_v2_diag5050",
-            design_label="af_v2_clean_3ep_50_50_sync_diag",
-            epochs=3,
-            total_steps=0,
-            min_lr=2e-5,
-            p_diag=0.50,
-            uniform_diag_prob=0.50,
-            causal_offdiag_st=0,
-            eef_cur_drop_prob=0.0,
+            hist_drop_prob=0.15,
+            m_d_drop_prob=0.10,
         ),
     ]
+    sel_env = os.environ.get("AF_STAGE3_CANDIDATES", "").strip()
+    if not sel_env:
+        return full_specs
+    wanted = [x.strip() for x in sel_env.split(",") if x.strip()]
+    by_n = {sp["name"]: sp for sp in full_specs}
+    unknown = [w for w in wanted if w not in by_n]
+    if unknown:
+        raise ValueError(f"Unknown AF_STAGE3_CANDIDATES={unknown!r}; valid={list(by_n.keys())}")
+    return [by_n[w] for w in wanted]
 
 
 def _is_clean_af_candidate(rec: Dict[str, Any]) -> bool:
     sp = rec.get("spec") if isinstance(rec.get("spec"), dict) else {}
-    return str(sp.get("action_lambda_emb_mode", "")) == "t_log2"
+    return str(sp.get("action_lambda_emb_mode", "")) == "bell_log2"
 
 
 def _candidate_max_seed_completed(rec: Dict[str, Any]) -> int:
@@ -2739,6 +2926,9 @@ def _select_stage3_winner(
     meta = {
         "rule_version": STAGE3_SELECTION_RULE_VERSION,
         "rule": "highest_mean3_deterministic_name_tiebreak",
+        "screen": {"refine_p0": 1, "refine_p5": 1, "res_alpha_p0": 0.35,
+                   "res_alpha_p5": 1.0, "noise_scale_a_p0": 1.0, "noise_scale_a_p5": 1.0,
+                   "noise_scale_f": 1.0, "gripper": "off"},
         "raw_best_total_3seeds": int(best_tot),
         "raw_best_mean3": round(float(best_tot) / 3000.0, 4),
         "winner_name": str(winner["name"]),
@@ -5037,7 +5227,7 @@ class ActionSketchH100Pipeline:
         atomic_write_json(self.state_path, self.state)
         print(
             f"[EGL AUTO-FALLBACK] Switching pipeline to zero-EGL train-only mode ({clean_reason}). "
-            "Will train 1 Planner -> full Stage 2 -> 4 core AF models -> 4 Gripper v2 models and defer CALVIN eval.",
+            "Will train 1 Planner -> full Stage 2 -> 3 core AF models -> 3 U3-Online Gripper models and defer CALVIN eval.",
             flush=True,
         )
 
@@ -5759,7 +5949,11 @@ class ActionSketchH100Pipeline:
                     print("[Stage 0] Already complete and fully contract-verified, skipping.", flush=True)
                     return
             except Exception as exc:
+                if getattr(self.args, "eval_deferred", False):
+                    raise RuntimeError("Deferred evaluation: Stage 0 verification failed") from exc
                 print(f"[Stage 0] Existing Stage 0 verification failed ({exc}); re-running Stage 0.", flush=True)
+        if getattr(self.args, "eval_deferred", False):
+            raise RuntimeError("Deferred evaluation requires intact Stage 0 assets, frontends and validation")
 
         self._stage_predownloaded_hf_assets()
 
@@ -6135,9 +6329,19 @@ class ActionSketchH100Pipeline:
         self.state["current_stage"] = "stage1"
         cur_s0_fp = str(self.state["stage0"].get("stage0_fingerprint", ""))
         if self.state["stage1"].get("upstream_stage0_fp") and self.state["stage1"].get("upstream_stage0_fp") != cur_s0_fp:
+            if getattr(self.args, "eval_deferred", False):
+                raise RuntimeError("Deferred evaluation refuses to archive Planner after Stage 0 drift")
             print("[Stage 1] Upstream Stage 0 data fingerprint changed -> archiving stale Stage 1 dir.", flush=True)
             _archive_path_safe(self.runs_dir / "stage1_planner", self.archive_dir, "upstream_s0_changed")
             self.state["stage1"] = {"done": False, "attempts": [], "upstream_stage0_fp": cur_s0_fp}
+        if getattr(self.args, "eval_deferred", False):
+            source = self.state["stage1"]
+            planner_file = Path(str(source.get("locked_planner_ckpt") or "")) / "model.safetensors"
+            if (not source.get("locked_planner_ckpt") or not source.get("done")
+                    or not planner_file.is_file()
+                    or not _is_valid_sha256(source.get("locked_planner_weights_sha256"))
+                    or sha256_file(planner_file) != source["locked_planner_weights_sha256"]):
+                raise RuntimeError("Deferred evaluation requires verified locked Planner weights at the recorded path")
         self.state["stage1"]["upstream_stage0_fp"] = cur_s0_fp
 
         min_ok = float(self.args.planner_min_avg_len)
@@ -6320,8 +6524,12 @@ class ActionSketchH100Pipeline:
                     flush=True,
                 )
                 return
+            if getattr(self.args, "eval_deferred", False):
+                raise RuntimeError("Deferred evaluation cannot retrain an unlocked Planner")
             self.state["stage1"]["done"] = False
 
+        if getattr(self.args, "eval_deferred", False):
+            raise RuntimeError("Deferred evaluation cannot start Planner training")
         schedule = [
             ("tier1_lr5e5_s509", 5e-5, 1e-6, PLANNER_TRAIN_SEEDS[0]),
         ]
@@ -6674,6 +6882,7 @@ class ActionSketchH100Pipeline:
         pc_doc = json.loads(pc_man_p.read_text(encoding="utf-8"))
         tr_doc = json.loads(tt_rep_p.read_text(encoding="utf-8"))
         ud_doc = json.loads(ud_man_p.read_text(encoding="utf-8"))
+        _check_stage2_decode_contract(pc_doc, ud_doc, exp_win)
         exp_ttok_sha = tr_doc.get("ttok_file_sha256")
         if (not _is_valid_sha256(exp_ttok_sha)) or sha256_file(ttok_p) != exp_ttok_sha:
             raise ValueError("ttok_frozen.pt SHA-256 missing or disagrees with ttok_eval_report.json!")
@@ -6775,6 +6984,8 @@ class ActionSketchH100Pipeline:
             or (self.state["stage2"].get("upstream_stage0_fp") not in (None, "", cur_s0_fp))
         )
         if upstream_changed:
+            if getattr(self.args, "eval_deferred", False):
+                raise RuntimeError("Deferred evaluation refuses to archive Stage 2 after upstream drift")
             print("[Stage 2] Upstream Planner/Stage0 changed -> archiving stale Stage 2 caches.", flush=True)
             _archive_path_safe(planner_cache_dir, self.archive_dir, "stale_planner_cache")
             _archive_path_safe(stage2_dir, self.archive_dir, "stale_stage2_ttok")
@@ -6804,14 +7015,14 @@ class ActionSketchH100Pipeline:
                     f"[Stage 2 WARN] Cached Stage 2 validation failed ({type(exc).__name__}: {exc}).",
                     flush=True,
                 )
-                if bool(getattr(self.args, "eval_deferred", False)) and int(self.slot_size) < 8:
+                if bool(getattr(self.args, "eval_deferred", False)):
                     raise RuntimeError(
-                        "Deferred eval on <8 GPU(s) cannot rebuild Stage 2 caches; copy complete planner_cache and runs/stage2_ttok/uD_cache_calvin (including u_D.npy) from the training run."
+                        "Deferred eval cannot rebuild Stage 2 caches; copy complete planner_cache and runs/stage2_ttok/uD_cache_calvin (including u_D.npy) from the training run."
                     ) from exc
 
-        if bool(getattr(self.args, "eval_deferred", False)) and int(self.slot_size) < 8:
+        if bool(getattr(self.args, "eval_deferred", False)):
             raise RuntimeError(
-                "Deferred eval on <8 GPU(s) requires completed Stage 2 caches (planner_cache and runs/stage2_ttok/uD_cache_calvin); cannot launch Stage 2 on <8 GPUs."
+                "Deferred eval requires verified Stage 2 caches from training (planner_cache and runs/stage2_ttok/uD_cache_calvin)."
             )
 
         locked_planner = Path(locked_planner_str).resolve(strict=True)
@@ -7320,6 +7531,9 @@ class ActionSketchH100Pipeline:
             "--action-lambda-full-prob", f"{float(spec.get('action_lambda_full_prob', 0.4)):g}",
             "--action-lambda-emb-mode", str(spec["action_lambda_emb_mode"]),
             "--future-lambda-cond", "1",
+            "--single-tau-cond", "1",
+            "--dual-horizon-10-5", "1",
+            "--use-grip-uncertainty-2d", "1",
             "--use-future-intent-kv", "1",
             "--snr-diag-prob", f"{float(spec['snr_diag_prob']):g}",
             "--uniform-diag-prob", f"{float(spec['uniform_diag_prob']):g}",
@@ -7332,6 +7546,8 @@ class ActionSketchH100Pipeline:
             "--pad-static", str(int(spec.get("pad_static", 10))),
             "--pad-wrist", str(int(spec.get("pad_wrist", 4))),
             "--eef-cur-drop-prob", f"{float(spec['eef_cur_drop_prob']):g}",
+            "--hist-drop-prob", f"{float(spec.get('hist_drop_prob', 0.15)):g}",
+            "--m-d-drop-prob", f"{float(spec.get('m_d_drop_prob', 0.10)):g}",
             "--photometric-prob", f"{float(spec['photometric_prob']):g}",
             "--epochs", str(epochs),
             "--total-steps", str(total_steps),
@@ -7405,6 +7621,8 @@ class ActionSketchH100Pipeline:
         for sp in specs:
             cname = str(sp["name"])
             want_fp = _af_spec_fingerprint(sp, deterministic_train=det_flag)
+            if is_eval_deferred and cname not in by_name:
+                raise RuntimeError(f"Missing trained AF handoff for {cname}, cannot infer training topology")
             if cname in by_name:
                 rec_c = by_name[cname]
                 rec_ok = False
@@ -7452,9 +7670,9 @@ class ActionSketchH100Pipeline:
                                     expected_identity=self._af_eval_expected_identity(
                                         af_ckpt=ck_p,
                                         seed=s_ev,
-                                        refine_p0=0,
+                                        refine_p0=1,
                                         refine_p5=1,
-                                        res_alpha_p0=1.0,
+                                        res_alpha_p0=0.35,
                                         res_alpha_p5=1.0,
                                         noise_scale_f=1.0,
                                         noise_scale_a_p0=1.0,
@@ -7479,7 +7697,9 @@ class ActionSketchH100Pipeline:
                 if rec_ok:
                     results_out[cname] = rec_c
                     continue
-                if bool(rec_c.get("deferred_eval")) and rec_c.get("spec_fp") == want_fp and live_ckpt_ok:
+                if rec_c.get("ckpt_pruned_after_lock") and not Path(str(rec_c.get("ckpt_path", ""))).is_file():
+                    raise RuntimeError(f"Restore the pruned checkpoint for {cname} before dual rescoring")
+                if rec_c.get("spec_fp") == want_fp and live_ckpt_ok:
                     deferred_meta_by_name[cname] = (exp_st_c, cand_ws, ck_p, ck_sha)
                     pending_specs.append(sp)
                     continue
@@ -7562,13 +7782,13 @@ class ActionSketchH100Pipeline:
             run_dir = Path(ctx["run_dir"])
             new_jobs: List[Dict[str, Any]] = []
             for seed in SEEDS_3:
-                ev_dir = run_dir / f"eval_p5only_s{seed}"
+                ev_dir = run_dir / f"eval_dual_a035_a100_ns1_s{seed}"
                 exp_id = self._af_eval_expected_identity(
                     af_ckpt=final_ckpt,
                     seed=seed,
-                    refine_p0=0,
+                    refine_p0=1,
                     refine_p5=1,
-                    res_alpha_p0=1.0,
+                    res_alpha_p0=0.35,
                     res_alpha_p5=1.0,
                     noise_scale_f=1.0,
                     noise_scale_a_p0=1.0,
@@ -7580,7 +7800,7 @@ class ActionSketchH100Pipeline:
                     try:
                         _validate_eval_summary_1000(
                             json.loads(sum_p.read_text(encoding="utf-8")),
-                            f"stage3/{cname}_p5only_s{seed}",
+                            f"stage3/{cname}_dual_a035_a100_ns1_s{seed}",
                             eval_dir=ev_dir,
                             expected_sequences_sha=exp_seq_sha,
                             expected_identity=exp_id,
@@ -7593,7 +7813,7 @@ class ActionSketchH100Pipeline:
                         eval_dir=ev_dir,
                         seed=seed,
                         stage_subdir=f"stage3/{cname}",
-                        tag="p5only",
+                        tag="dual_a035_a100_ns1",
                         exp_id=exp_id,
                         reused=True,
                     )
@@ -7609,10 +7829,10 @@ class ActionSketchH100Pipeline:
                         eval_dir=ev_dir,
                         seed=seed,
                         stage_subdir=f"stage3/{cname}",
-                        tag="p5only",
-                        refine_p0=0,
+                        tag="dual_a035_a100_ns1",
+                        refine_p0=1,
                         refine_p5=1,
-                        res_alpha_p0=1.0,
+                        res_alpha_p0=0.35,
                         res_alpha_p5=1.0,
                         noise_scale_f=1.0,
                         noise_scale_a_p0=1.0,
@@ -7767,7 +7987,7 @@ class ActionSketchH100Pipeline:
                     eval_dir=ev_dir,
                     seed=seed,
                     stage_subdir=f"stage3/{cname}",
-                    tag="p5only",
+                    tag="dual_a035_a100_ns1",
                     exp_id=exp_id,
                     reused=False,
                 )
@@ -7934,11 +8154,16 @@ class ActionSketchH100Pipeline:
             )
             return
 
-        if bool(getattr(self.args, "eval_deferred", False)) and bool(self.state["stage3"].get("deferred_eval")):
+        if bool(getattr(self.args, "eval_deferred", False)) and (
+            self.state["stage3"].get("deferred_eval") or self.state["stage3"].get("deferred_eval_completed")
+        ):
             by_name_def: Dict[str, Dict[str, Any]] = {c["name"]: c for c in self.state["stage3"].get("candidates", [])}
             seen_fps_def = {c.get("spec_fp") for c in by_name_def.values() if c.get("spec_fp")}
             trained_names_def = list(self.state["stage3"].get("trained_candidate_names") or TRAIN_ONLY_STAGE3_NAMES)
             eval_specs_def = [sp for sp in build_stage3_core_portfolio() if sp["name"] in set(trained_names_def)]
+            if (len(eval_specs_def) != len(set(trained_names_def))
+                    or len(trained_names_def) != len(set(trained_names_def))):
+                raise RuntimeError("AF_STAGE3_CANDIDATES must cover the original trained candidate names exactly once")
             self._run_stage3_candidates_batch(
                 eval_specs_def,
                 by_name=by_name_def,
@@ -8051,9 +8276,9 @@ class ActionSketchH100Pipeline:
                             expected_identity=self._af_eval_expected_identity(
                                 af_ckpt=locked_af_p,
                                 seed=s_chk,
-                                refine_p0=0,
+                                refine_p0=1,
                                 refine_p5=1,
-                                res_alpha_p0=1.0,
+                                res_alpha_p0=0.35,
                                 res_alpha_p5=1.0,
                                 noise_scale_f=1.0,
                                 noise_scale_a_p0=1.0,
@@ -8105,7 +8330,7 @@ class ActionSketchH100Pipeline:
             by_name=by_name,
             seen_spec_fps=seen_spec_fps,
             port_base=29631,
-            batch_label="stage3_af_v2_portfolio",
+            batch_label="stage3_af_v31_portfolio",
         )
         rescue_ran = False
         active_all_names = {sp["name"] for sp in core_specs}
@@ -8196,7 +8421,7 @@ class ActionSketchH100Pipeline:
             metrics=s3_wb,
             config={"locked_name": winner["name"], "locked_af_ckpt_sha256": ckpt_sha},
         )
-        if bool(self.args.prune_af_intermediate):
+        if not getattr(self.args, "eval_deferred", False) and bool(self.args.prune_af_intermediate):
             win_ckpt_res = Path(winner["ckpt_path"]).resolve()
             pruned_losers = 0
             for c_item in all_cands:
@@ -8279,60 +8504,15 @@ class ActionSketchH100Pipeline:
         self.state["stage4"]["upstream_af_ckpt_sha256"] = cur_af_sha
         self.state["stage4"]["upstream_stage2_fp"] = cur_s2_fp
 
-        expected_seed_keys = {str(s) for s in SEEDS_9}
-        s4_edirs_prev = self.state["stage4"].get("step4c_eval_dirs") or {}
-        s4_edirs_ok = (
-            set(s4_edirs_prev.keys()) == expected_seed_keys
-            and all(
-                (Path(str(s4_edirs_prev[sk])) / "SIM_SUMMARY.json").is_file()
-                and json.loads((Path(str(s4_edirs_prev[sk])) / "SIM_SUMMARY.json").read_text(encoding="utf-8")).get("seed_derivation_version") == "bijective63_v2"
-                for sk in expected_seed_keys
-            )
-        )
-        if (
-            self.state["stage4"].get("done")
-            and set(self.state["stage4"].get("step4c_seeds", {}).keys()) == expected_seed_keys
-            and set(self.state["stage4"].get("step4c_completed", {}).keys()) == expected_seed_keys
-            and s4_edirs_ok
-        ):
-            _validate_stage4_p0p5_cfg(
-                self.state["stage4"]["locked_p0p5"],
-                "stage4_done",
-                allow_p5only=bool(getattr(self.args, "allow_p5only_fallback", False)),
-            )
-            print("[Stage 4] Already complete and verified, skipping.", flush=True)
-            return
-
         af_ckpt = Path(cur_af).resolve(strict=True)
         planner_eval_dir = Path(self.state["stage1"]["locked_eval_dir"])
 
         s4a_map: Dict[str, Dict[str, Any]] = {}
-        for r in self.state["stage4"].get("step4a", []):
-            if _is_allowed_nsa(float(r.get("noise_scale_a_p5", -1.0))) and r.get("total_completed_3seeds") is not None:
-                s4a_map[r["tag"]] = r
-        self.state["stage4"]["step4a"] = list(s4a_map.values())
-
-        if "p5_a1p0_ns1p0" not in s4a_map:
-            s3_comp = self.state["stage3"].get("locked_seed_completed") or {
-                k: int(round(float(v) * 1000.0)) for k, v in self.state["stage3"]["locked_seed_scores"].items()
-            }
-            s3_tot = int(sum(int(v) for v in s3_comp.values()))
-            base_rec = {
-                "tag": "p5_a1p0_ns1p0",
-                "res_alpha_p5": 1.0,
-                "noise_scale_a_p5": 1.0,
-                "seed_scores": dict(self.state["stage3"]["locked_seed_scores"]),
-                "seed_completed": {str(k): int(v) for k, v in s3_comp.items()},
-                "total_completed_3seeds": s3_tot,
-                "eval_dirs": dict(self.state["stage3"]["locked_eval_dirs"]),
-                "mean": round(s3_tot / 3000.0, 4),
-            }
-            s4a_map[base_rec["tag"]] = base_rec
-            self.state["stage4"]["step4a"].append(base_rec)
+        self.state["stage4"]["step4a"] = []
 
         p5_nsa_vals: Tuple[float, ...] = ALLOWED_NSA_VALUES
         p0_nsa_vals: Tuple[float, ...] = ALLOWED_NSA_VALUES
-        if bool(getattr(self.args, "eval_deferred", False)) and int(self.slot_size) < 8:
+        if bool(getattr(self.args, "eval_deferred", False)):
             g_ref_cfg: Optional[Dict[str, Any]] = None
             pre_g_map_s4 = self.state.get("stage5_train_only_grippers") or {}
             pre_g_s4 = pre_g_map_s4.get(str(self.state["stage3"].get("locked_name", "")))
@@ -8348,13 +8528,19 @@ class ActionSketchH100Pipeline:
                     except Exception:
                         pass
             if g_ref_cfg is not None:
-                g_ns5 = float(g_ref_cfg.get("noise_scale_a_p5", 1.0))
-                g_ns0 = float(g_ref_cfg.get("noise_scale_a_p0", 1.0))
-                p5_nsa_vals = tuple(v for v in ALLOWED_NSA_VALUES if abs(float(v) - g_ns5) <= 1e-9) or (1.0,)
-                p0_nsa_vals = tuple(v for v in ALLOWED_NSA_VALUES if abs(float(v) - g_ns0) <= 1e-9) or (1.0,)
+                sup_nsa = g_ref_cfg.get("noise_scale_a_support")
+                if isinstance(sup_nsa, list) and len(sup_nsa) > 0:
+                    sup_f = [float(x) for x in sup_nsa]
+                    p5_nsa_vals = tuple(v for v in ALLOWED_NSA_VALUES if any(abs(float(v) - s) <= 1e-9 for s in sup_f)) or (1.0,)
+                    p0_nsa_vals = tuple(v for v in ALLOWED_NSA_VALUES if any(abs(float(v) - s) <= 1e-9 for s in sup_f)) or (1.0,)
+                else:
+                    g_ns5 = float(g_ref_cfg.get("noise_scale_a_p5", 1.0))
+                    g_ns0 = float(g_ref_cfg.get("noise_scale_a_p0", 1.0))
+                    p5_nsa_vals = tuple(v for v in ALLOWED_NSA_VALUES if abs(float(v) - g_ns5) <= 1e-9) or (1.0,)
+                    p0_nsa_vals = tuple(v for v in ALLOWED_NSA_VALUES if abs(float(v) - g_ns0) <= 1e-9) or (1.0,)
                 print(
-                    f"[Stage 4] Deferred eval on {self.slot_size} GPU(s): restricting Stage 4a/4b noise_scale_a search "
-                    f"to pre-trained Gripper v2 contract (nsA_p5={p5_nsa_vals}, nsA_p0={p0_nsa_vals}) to preserve Stage 5 reuse.",
+                    f"[Stage 4] Deferred eval on {self.slot_size} GPU(s): Stage 4a/4b noise_scale_a search "
+                    f"aligned to pre-trained Gripper contract (nsA_p5={p5_nsa_vals}, nsA_p0={p0_nsa_vals}).",
                     flush=True,
                 )
 
@@ -8451,16 +8637,7 @@ class ActionSketchH100Pipeline:
         }
 
         s4b_map: Dict[str, Dict[str, Any]] = {}
-        for r in self.state["stage4"].get("step4b", []):
-            if (
-                _is_allowed_nsa(float(r.get("noise_scale_a_p0", -1.0)))
-                and _is_allowed_nsa(float(r.get("noise_scale_a_p5", -1.0)))
-                and abs(float(r.get("res_alpha_p5", -1.0)) - ap5_lock) <= 1e-9
-                and abs(float(r.get("noise_scale_a_p5", -1.0)) - nsp5_lock) <= 1e-9
-                and r.get("total_completed_3seeds") is not None
-            ):
-                s4b_map[r["tag"]] = r
-        self.state["stage4"]["step4b"] = list(s4b_map.values())
+        self.state["stage4"]["step4b"] = []
 
         p0_grid: List[Tuple[str, float, float]] = []
         for nsp0 in p0_nsa_vals:
@@ -8588,15 +8765,9 @@ class ActionSketchH100Pipeline:
             }
         _validate_stage4_p0p5_cfg(locked_p0p5, "stage4_lock", allow_p5only=allow_p5_fb)
 
-        valid_seed_keys = {str(s) for s in SEEDS_9}
-        if self.state["stage4"].get("step4c_config") != locked_p0p5:
-            seed_scores_9: Dict[str, float] = {}
-            seed_comps_9: Dict[str, int] = {}
-            seed_edirs_9: Dict[str, str] = {}
-        else:
-            seed_scores_9 = {str(k): float(v) for k, v in self.state["stage4"].get("step4c_seeds", {}).items() if str(k) in valid_seed_keys}
-            seed_comps_9 = {str(k): int(v) for k, v in self.state["stage4"].get("step4c_completed", {}).items() if str(k) in valid_seed_keys}
-            seed_edirs_9 = {str(k): str(v) for k, v in self.state["stage4"].get("step4c_eval_dirs", {}).items() if str(k) in valid_seed_keys}
+        seed_scores_9: Dict[str, float] = {}
+        seed_comps_9: Dict[str, int] = {}
+        seed_edirs_9: Dict[str, str] = {}
 
         for k, v in chosen_4b["seed_scores"].items():
             seed_scores_9[str(k)] = float(v)
@@ -8724,6 +8895,7 @@ class ActionSketchH100Pipeline:
                         _gsum_ok = (
                             isinstance(_gsum_doc, dict)
                             and _gsum_doc.get("use_proprio_width") is False
+                            and _gsum_doc.get("u3_online") is True
                             and str(_gsum_doc.get("alpha_aug_mode", "")) == "online_range"
                             and _p0p5_cfg_matches_ode(_gsum_doc.get("af_ode_contract"), p_cfg)
                         )
@@ -8734,6 +8906,11 @@ class ActionSketchH100Pipeline:
                         _is_valid_sha256(prev_by_name.get(cp.name)) and sha256_file(cp) == prev_by_name.get(cp.name)
                         for cp in exp_ckpts_c
                     )
+                if prev_g_c is None and _g_writer_record(
+                    g_sum_c, str(cand.get("ckpt_sha256", "")), expected_save_steps,
+                    int(self.slot_size), p_cfg, exp_ckpts_c
+                ):
+                    continue
                 if prev_g_ok:
                     continue
                 if g_cand_dir.is_dir():
@@ -8780,7 +8957,9 @@ class ActionSketchH100Pipeline:
                             "--pad-static", "10",
                             "--pad-wrist", "4",
                             "--photometric-prob", "0.0",
+                            "--static-view-drop", "0.30",
                             "--use-proprio-width", "0",
+                            "--u3-online", "1",
                             "--alpha-aug-mode", "online_range",
                             "--deterministic-train", "1",
                         ],
@@ -8798,9 +8977,6 @@ class ActionSketchH100Pipeline:
                 cname = str(cand["name"])
                 if not (g_sum_c.is_file() and all(p.is_file() for p in exp_ckpts_c)):
                     raise FileNotFoundError(f"Expected train-only Gripper v2 outputs missing under {g_cand_dir}")
-                c1_dir_c = g_cand_dir / "c1_fp64_cache"
-                if c1_dir_c.is_dir():
-                    shutil.rmtree(c1_dir_c, ignore_errors=True)
                 trained_grippers[cname] = {
                     "af_name": cname,
                     "af_ckpt": str(cand["ckpt_path"]),
@@ -8848,7 +9024,7 @@ class ActionSketchH100Pipeline:
                 ],
                 "stage5_gripper_v2_candidates": trained_grippers,
                 "deferred_eval_command": (
-                    f"ACTIONSKETCH_EVAL_DEFERRED=1 RUN_BASELINES=0 NUM_GPUS=1 WORK_ROOT={self.work_dir} RUN_TAG={self.state['run_tag']} bash scripts/run_pipeline.sh local"
+                    f"ACTIONSKETCH_TRAIN_ONLY_NO_EGL=0 ACTIONSKETCH_EVAL_DEFERRED=1 RUN_BASELINES=0 NUM_GPUS=1 WORK_ROOT={self.work_dir} RUN_TAG={self.state['run_tag']} bash scripts/run_pipeline.sh local"
                 ),
             }
             manifest_p = self.work_dir / "TRAIN_ONLY_MANIFEST.json"
@@ -8902,6 +9078,8 @@ class ActionSketchH100Pipeline:
 
         g_run_dir = self.runs_dir / "stage5_gripper_v2"
         if self.state["stage5"].get("upstream_s5_fp") not in (None, "", s5_upstream_fp):
+            if getattr(self.args, "eval_deferred", False):
+                raise RuntimeError("Deferred evaluation: Stage 5 input changed. Preserve G artifacts and verify AF, ODE and seed identities before migration.")
             print("[Stage 5] Upstream AF / p0p5 / top3 changed -> archiving stale Stage 5 directory (including C1 cache).", flush=True)
             _archive_path_safe(g_run_dir, self.archive_dir, "stale_stage5")
             self.state["stage5"] = {
@@ -8915,6 +9093,7 @@ class ActionSketchH100Pipeline:
             }
         self.state["stage5"]["upstream_s5_fp"] = s5_upstream_fp
         self.state["stage5"]["upstream_af_ckpt"] = cur_af
+        self.state["stage5"]["upstream_af_ckpt_sha256"] = cur_af_sha
         self.state["stage5"]["upstream_p0p5"] = cur_p0p5
 
         expected_seed_keys = {str(s) for s in SEEDS_9}
@@ -8931,6 +9110,10 @@ class ActionSketchH100Pipeline:
                 rep_s3_gate = rep_prev.get("stage3_af", {}).get("stage3_gate_passed")
                 win_sha_matches_rep = (
                     rep_prev.get("run_tag") == self.state["run_tag"]
+                    and rep_prev.get("stage3_af", {}).get("stage3_selection_detail", {}).get("rule_version") == STAGE3_SELECTION_RULE_VERSION
+                    and rep_prev.get("stage3_af", {}).get("dual_a035_a100_ns1_mean3") == self.state["stage3"]["locked_mean3"]
+                    and rep_prev.get("stage3_af", {}).get("dual_a035_a100_ns1_total_completed_3seeds") == self.state["stage3"]["locked_total_completed_3seeds"]
+                    and rep_prev.get("stage3_af", {}).get("locked_name") == self.state["stage3"]["locked_name"]
                     and _is_valid_sha256(rep_prev_sha)
                     and sha256_file(win_ckpt_prev) == str(rep_prev_sha)
                     and (rep_s3_tgt is not None and abs(float(rep_s3_tgt) - float(self.args.af_target_mean3)) <= 1e-9)
@@ -8938,15 +9121,13 @@ class ActionSketchH100Pipeline:
                 )
             except Exception:
                 win_sha_matches_rep = False
-        if (
+        already_delivered = (
             self.state["stage5"].get("done")
             and win_sha_matches_rep
             and set(self.state["stage5"].get("final_9seed", {}).keys()) == expected_seed_keys
             and set(self.state["stage5"].get("final_9seed_completed", {}).keys()) == expected_seed_keys
             and cur_deliv_prev in ("DELIVERY_UPLOADED", "DELIVERY_DISABLED")
-        ):
-            print(f"[Stage 5] Already complete and verified ({cur_deliv_prev}), skipping.", flush=True)
-            return
+        )
 
         af_ckpt = Path(cur_af).resolve(strict=True)
         locked_planner = Path(self.state["stage1"]["locked_planner_ckpt"]).resolve(strict=True)
@@ -9007,6 +9188,10 @@ class ActionSketchH100Pipeline:
                     _all9_ok = False
                     break
             if _all9_ok:
+                if (already_delivered and _v_final9_comp == self.state["stage5"]["final_9seed_completed"]
+                        and _v_final9 == self.state["stage5"]["final_9seed"]):
+                    print(f"[Stage 5] Verified 9 scores and delivery ({cur_deliv_prev}), skipping.", flush=True)
+                    return
                 delivery_only_resume = True
                 best_g = dict(win_cfg_prev)
                 win_g_ckpt = win_ckpt_prev.resolve()
@@ -9062,9 +9247,13 @@ class ActionSketchH100Pipeline:
                 ck_map_s = doc.get("checkpoints")
                 if not isinstance(ck_map_s, dict) or not ck_map_s:
                     return False
-                if not all(f"step_{int(st):06d}" in ck_map_s for st in exp_steps):
+                if not all(isinstance(ck_map_s.get(f"step_{int(st):06d}"), dict)
+                           and ck_map_s[f"step_{int(st):06d}"].get("step") == int(st)
+                           for st in exp_steps):
                     return False
                 if doc.get("use_proprio_width") is not False:
+                    return False
+                if doc.get("u3_online") is not True:
                     return False
                 if int(doc.get("world_size", -1)) != int(exp_ws):
                     return False
@@ -9082,7 +9271,19 @@ class ActionSketchH100Pipeline:
             except Exception:
                 return False
 
-        if not (_gripper_diag_summary_valid(g_sum_p, expected_save_steps, saved_g_ws) and all(p.is_file() for p in expected_ckpt_paths)):
+        def _promoted_g_valid() -> bool:
+            return (_gripper_diag_summary_valid(g_sum_p, expected_save_steps, saved_g_ws)
+                    and _verified_g_files(expected_ckpt_paths, self.state["stage5"].get("trained_file_sha256")))
+
+        if (not self.state["stage5"].get("trained_file_sha256")
+                and _gripper_diag_summary_valid(g_sum_p, expected_save_steps, saved_g_ws)
+                and _g_writer_record(g_sum_p, cur_af_sha, expected_save_steps, saved_g_ws,
+                                     p_cfg, expected_ckpt_paths)):
+            self.state["stage5"]["trained_file_sha256"] = json.loads(
+                g_sum_p.read_text(encoding="utf-8")
+            )["trained_file_sha256"]
+            atomic_write_json(self.state_path, self.state)
+        if not _promoted_g_valid():
             pre_g_map = self.state.get("stage5_train_only_grippers") or {}
             pre_g = pre_g_map.get(str(self.state["stage3"].get("locked_name", "")))
             if (
@@ -9113,26 +9314,32 @@ class ActionSketchH100Pipeline:
                     )
                 ):
                     (g_run_dir / "checkpoints").mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(str(src_sum), str(g_sum_p))
-                    for sp_g in src_ckpts:
-                        shutil.copy2(str(sp_g), str(g_run_dir / "checkpoints" / sp_g.name))
+                    for sp_g, item in zip(src_ckpts, src_items):
+                        _copy_verified_atomically(sp_g, g_run_dir / "checkpoints" / sp_g.name, item["sha256"])
+                    _copy_verified_atomically(src_sum, g_sum_p, sha256_file(src_sum))
                     expected_save_steps = list(pre_save_steps)
                     expected_ckpt_paths = [g_run_dir / "checkpoints" / f"gripper_v2_step_{st:06d}.pt" for st in expected_save_steps]
                     saved_g_ws = pre_ws
+                    self.state["stage5"]["trained_file_sha256"] = {
+                        p.name: item["sha256"] for p, item in zip(src_ckpts, src_items)
+                    }
                     self.state["stage5"]["train_world_size"] = pre_ws
                     self.state["stage5"]["expected_save_steps"] = list(expected_save_steps)
+                    atomic_write_json(self.state_path, self.state)
                     print(
                         f"[Stage 5] Reused pre-trained Gripper v2 checkpoints for {self.state['stage3'].get('locked_name')} "
                         f"(train_world_size={pre_ws}, exact ODE contract + SHA match -> skipping Gripper retrain).",
                         flush=True,
                     )
 
-        if not (_gripper_diag_summary_valid(g_sum_p, expected_save_steps, saved_g_ws) and all(p.is_file() for p in expected_ckpt_paths)):
-            if bool(getattr(self.args, "eval_deferred", False)) and int(self.slot_size) < 8:
+        if not _promoted_g_valid():
+            if bool(getattr(self.args, "eval_deferred", False)):
                 raise RuntimeError(
-                    f"Deferred eval on {self.slot_size} GPU(s) cannot retrain Gripper v2 (requires 8 GPUs for GBS=128). "
-                    f"Stage 4 locked ODE contract {p_cfg} did not match pre-trained Gripper v2 checkpoints; retrain Gripper v2 on 8 GPUs."
+                    "Deferred evaluation requires a matching G summary and verified checkpoint files. "
+                    "Check training world size, AF digest, ODE support, paths and recorded file hashes."
                 )
+            if g_sum_p.is_file() and all(cp.is_file() for cp in expected_ckpt_paths):
+                raise RuntimeError("Existing G bundle lacks a valid provenance check. Restore its trusted training manifest before retrying.")
             steps_per_ep = n_total_win // (16 * int(self.slot_size))
             expected_save_steps = sorted({max(1, int(math.ceil(f * steps_per_ep))) for f in (1.0, 1.5, 2.0)})
             expected_ckpt_paths = [g_run_dir / "checkpoints" / f"gripper_v2_step_{st:06d}.pt" for st in expected_save_steps]
@@ -9155,6 +9362,7 @@ class ActionSketchH100Pipeline:
                     "winning_config": None,
                 }
             )
+            self.state["stage5"].pop("trained_file_sha256", None)
             atomic_write_json(self.state_path, self.state)
             self._run_monitored(
                 self._torchrun_cmd(
@@ -9193,7 +9401,9 @@ class ActionSketchH100Pipeline:
                         "--pad-static", "10",
                         "--pad-wrist", "4",
                         "--photometric-prob", "0.0",
+                        "--static-view-drop", "0.30",
                         "--use-proprio-width", "0",
+                        "--u3-online", "1",
                         "--alpha-aug-mode", "online_range",
                         "--deterministic-train", "1",
                     ],
@@ -9207,8 +9417,12 @@ class ActionSketchH100Pipeline:
                 stall_timeout_s=5400.0,
             )
 
-        if not (g_sum_p.is_file() and all(p.is_file() for p in expected_ckpt_paths)):
+        if not (_gripper_diag_summary_valid(g_sum_p, expected_save_steps, int(self.state["stage5"]["train_world_size"]))
+                    and all(p.is_file() for p in expected_ckpt_paths)):
             raise FileNotFoundError(f"Expected Gripper v2 summary or 3 checkpoints missing under {g_run_dir}")
+        self.state["stage5"]["trained_file_sha256"] = {
+                p.name: sha256_file(p) for p in expected_ckpt_paths
+            }
         s5_g_uploads: List[Tuple[Path, str]] = [(g_sum_p, f"stage5/{g_sum_p.name}")]
         s5_tail = _write_log_tail_snapshot(self.logs_dir / "stage5_train_gripper_v2.log")
         if s5_tail is not None:
@@ -9218,55 +9432,49 @@ class ActionSketchH100Pipeline:
             extra_uploads=s5_g_uploads,
         )
 
-        ck_map = {r["tag"]: r for r in self.state["stage5"].get("ckpts_eval", [])}
+        ck_map: Dict[str, Dict[str, Any]] = {}
         b51_reqs: List[Dict[str, Any]] = []
         b51_acc: Dict[str, Dict[str, Any]] = {}
 
-        if not self.state["stage5"].get("dp_only_baseline"):
-            b51_acc["__dp_only__"] = {
-                "kind": "control",
-                "tag": "dp_only_m0p5_t4",
-                "scores": {},
-                "comps": {},
-                "edirs": {},
-                "uploads": [],
-            }
-            for seed in top3_seeds:
-                ev_d = g_run_dir / "eval_control" / f"dp_only_m0p5_t4_s{seed}"
-                ref_af = Path(af_9_edirs[str(seed)]) if str(seed) in af_9_edirs else None
-                b51_reqs.append(
-                    {
-                        "key": f"dp_only_s{seed}",
-                        "group": "__dp_only__",
-                        "af_ckpt": af_ckpt,
-                        "eval_dir": ev_d,
-                        "seed": seed,
-                        "stage_subdir": "stage5_control",
-                        "tag": "dp_only_m0p5_t4",
-                        "refine_p0": int(p_cfg["refine_p0"]),
-                        "refine_p5": int(p_cfg["refine_p5"]),
-                        "res_alpha_p0": float(p_cfg["res_alpha_p0"]),
-                        "res_alpha_p5": float(p_cfg["res_alpha_p5"]),
-                        "noise_scale_f": float(p_cfg["noise_scale_f"]),
-                        "noise_scale_a_p0": float(p_cfg["noise_scale_a_p0"]),
-                        "noise_scale_a_p5": float(p_cfg["noise_scale_a_p5"]),
-                        "gripper_ckpt": None,
-                        "gripper_dp_only": True,
-                        "gripper_dp_margin": 0.5,
-                        "gripper_tau_g": 4.0,
-                        "compare_to": [planner_eval_dir, ref_af],
-                    }
-                )
+        self.state["stage5"].pop("dp_only_baseline", None)
+        b51_acc["__dp_only__"] = {
+            "kind": "control",
+            "tag": "dp_only_m0p5_t4",
+            "scores": {},
+            "comps": {},
+            "edirs": {},
+            "uploads": [],
+        }
+        for seed in top3_seeds:
+            ev_d = g_run_dir / "eval_control" / f"dp_only_m0p5_t4_s{seed}"
+            ref_af = Path(af_9_edirs[str(seed)]) if str(seed) in af_9_edirs else None
+            b51_reqs.append(
+                {
+                    "key": f"dp_only_s{seed}",
+                    "group": "__dp_only__",
+                    "af_ckpt": af_ckpt,
+                    "eval_dir": ev_d,
+                    "seed": seed,
+                    "stage_subdir": "stage5_control",
+                    "tag": "dp_only_m0p5_t4",
+                    "refine_p0": int(p_cfg["refine_p0"]),
+                    "refine_p5": int(p_cfg["refine_p5"]),
+                    "res_alpha_p0": float(p_cfg["res_alpha_p0"]),
+                    "res_alpha_p5": float(p_cfg["res_alpha_p5"]),
+                    "noise_scale_f": float(p_cfg["noise_scale_f"]),
+                    "noise_scale_a_p0": float(p_cfg["noise_scale_a_p0"]),
+                    "noise_scale_a_p5": float(p_cfg["noise_scale_a_p5"]),
+                    "gripper_ckpt": None,
+                    "gripper_dp_only": True,
+                    "gripper_dp_margin": 0.5,
+                    "gripper_tau_g": 4.0,
+                    "compare_to": [planner_eval_dir, ref_af],
+                }
+            )
 
         for cp in expected_ckpt_paths:
             cp_sha = sha256_file(cp)
             tag = f"{cp.stem}_m0p5_t4"
-            if (
-                tag in ck_map
-                and ck_map[tag].get("total_completed_top3") is not None
-                and ck_map[tag].get("gripper_ckpt_sha256") == cp_sha
-            ):
-                continue
             b51_acc[tag] = {
                 "kind": "screen",
                 "tag": tag,
@@ -9359,7 +9567,7 @@ class ActionSketchH100Pipeline:
         best_g_ckpt = Path(best_g["gripper_ckpt"]).resolve(strict=True)
         best_g_ckpt_sha = sha256_file(best_g_ckpt)
 
-        dec_map = {r["tag"]: r for r in self.state["stage5"].get("decode_sweep", [])}
+        dec_map: Dict[str, Dict[str, Any]] = {}
         dec_grid = [
             (0.25, 4.0),
             (1.0, 4.0),
@@ -9370,12 +9578,6 @@ class ActionSketchH100Pipeline:
         b52_acc: Dict[str, Dict[str, Any]] = {}
         for dm, tg in dec_grid:
             tag = f"dec_m{str(dm).replace('.', 'p')}_t{str(tg).replace('.', 'p')}"
-            if (
-                tag in dec_map
-                and dec_map[tag].get("total_completed_top3") is not None
-                and dec_map[tag].get("gripper_ckpt_sha256") == best_g_ckpt_sha
-            ):
-                continue
             b52_acc[tag] = {
                 "tag": tag,
                 "dp_margin": dm,
@@ -9459,14 +9661,9 @@ class ActionSketchH100Pipeline:
         win_cfg_sig = _canon_hash({"gripper_ckpt_sha256": win_g_sha, "dp_margin": win_dm, "tau_g": win_tg})
 
         valid_s5 = {str(s) for s in SEEDS_9}
-        if self.state["stage5"].get("final_9seed_cfg_sig") != win_cfg_sig:
-            final_9: Dict[str, float] = {}
-            final_9_comp: Dict[str, int] = {}
-            final_9_edirs: Dict[str, str] = {}
-        else:
-            final_9 = {str(k): float(v) for k, v in self.state["stage5"].get("final_9seed", {}).items() if str(k) in valid_s5}
-            final_9_comp = {str(k): int(v) for k, v in self.state["stage5"].get("final_9seed_completed", {}).items() if str(k) in valid_s5}
-            final_9_edirs = {str(k): str(v) for k, v in self.state["stage5"].get("final_9seed_eval_dirs", {}).items() if str(k) in valid_s5}
+        final_9: Dict[str, float] = {}
+        final_9_comp: Dict[str, int] = {}
+        final_9_edirs: Dict[str, str] = {}
 
         for k, v in best_g["seed_scores"].items():
             if str(k) not in valid_s5:
@@ -9608,8 +9805,8 @@ class ActionSketchH100Pipeline:
                 "locked_name": self.state["stage3"]["locked_name"],
                 "locked_ckpt": self.state["stage3"]["locked_af_ckpt"],
                 "locked_ckpt_sha256": cur_af_sha,
-                "p5_only_mean3": self.state["stage3"]["locked_mean3"],
-                "p5_only_total_completed_3seeds": self.state["stage3"].get("locked_total_completed_3seeds"),
+                "dual_a035_a100_ns1_mean3": self.state["stage3"]["locked_mean3"],
+                "dual_a035_a100_ns1_total_completed_3seeds": self.state["stage3"].get("locked_total_completed_3seeds"),
                 "all_candidates_summary": [
                     {
                         "name": c["name"],
@@ -9623,6 +9820,8 @@ class ActionSketchH100Pipeline:
                 ],
             },
             "stage4_af_p0p5": {
+                "p5_control": self.state["stage4"].get("locked_p5"),
+                "delta_p0p5_vs_p5only_3seed": self.state["stage4"].get("delta_p0p5_vs_p5only_3seed"),
                 "locked_tag": self.state["stage4"].get("locked_p0p5_tag"),
                 "config": p_cfg,
                 "mean9": self.state["stage4"]["mean9"],
@@ -9687,7 +9886,7 @@ class ActionSketchH100Pipeline:
             group="pipeline_summary",
             metrics={
                 "final/stage1_planner_avg_len": float(self.state["stage1"].get("locked_avg_len") or 0.0),
-                "final/stage3_af_p5only_mean3": float(self.state["stage3"].get("locked_mean3") or 0.0),
+                "final/stage3_af_dual_a035_a100_ns1_mean3": float(self.state["stage3"].get("locked_mean3") or 0.0),
                 "final/stage4_af_p0p5_mean9": float(self.state["stage4"].get("mean9") or 0.0),
                 "final/stage5_post_selection_9seed_mean": float(round(mean9, 4)),
                 "final/stage5_post_selection_9seed_std": float(round(std9, 4)),
@@ -9750,7 +9949,8 @@ class ActionSketchH100Pipeline:
         print(f"\n[PIPELINE COMPLETE] {json.dumps(final_report, indent=2)}\n", flush=True)
         print(f"[DELIVERY RECEIPT] {json.dumps(receipt)}\n", flush=True)
         if (
-            delivery_status in ("DELIVERY_UPLOADED", "DELIVERY_DISABLED")
+            not getattr(self.args, "eval_deferred", False)
+            and delivery_status in ("DELIVERY_UPLOADED", "DELIVERY_DISABLED")
             and (not self.state.get("pending_uploads"))
             and (not self.state.get("blocked_missing_uploads"))
         ):

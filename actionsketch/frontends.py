@@ -409,7 +409,6 @@ class FrozenPlannerDV61(FrozenPlannerD):
             la_f64 = la.double().view(bsz, 10, 7, ACTION_BINS)
             del la
             arg_bins6 = torch.argmax(la_f64[:, :, :6, :], dim=-1)
-            arg_grip = torch.argmax(la_f64[:, :, 6, :], dim=-1)
             log_pa = F.log_softmax(la_f64, dim=-1)
             del la_f64
             pa = log_pa.exp()
@@ -424,8 +423,8 @@ class FrozenPlannerDV61(FrozenPlannerD):
             p_open_64 = pa_g[:, :, 8:16].sum(dim=-1).clamp(0.0, 1.0)
             ell_g_D = coarse_grip_logit_fp64(p_open_64).contiguous()
             p_open = p_open_64.to(torch.float32).contiguous()
-            g_D_hard = torch.where(arg_grip >= 8, 1.0, -1.0).to(torch.float32).contiguous()
-            del log_pa, pa, pa_g, log_pa_g, ent_g, arg_grip, p_open_64
+            g_D_hard = torch.where(p_open_64 >= 0.5, 1.0, -1.0).to(torch.float32).contiguous()
+            del log_pa, pa, pa_g, log_pa_g, ent_g, p_open_64
 
         return PlannerDForward0V61Output(
             instr_wte=instr_wte,

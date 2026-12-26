@@ -20,6 +20,7 @@ os.makedirs(os.environ["TRITON_CACHE_DIR"], exist_ok=True)
 os.makedirs(os.environ["TORCHINDUCTOR_CACHE_DIR"], exist_ok=True)
 
 import argparse
+from collections import deque
 from dataclasses import dataclass
 import gc
 import hashlib
@@ -46,13 +47,18 @@ from actionsketch.gripper import (
     AFv8GripperRefiner,
     GRIPPER_SCHEMA_VERSION,
     GRIPPER_SCHEMA_VERSION_V2,
+    GRIPPER_SCHEMA_VERSION_V3,
     SEED_ALGO_VERSION_V2,
+    SEED_ALGO_VERSION_V3,
     af_ode_contract_v2_matches,
     build_af_ode_contract_for_gripper,
     build_af_ode_contract_v2_for_gripper,
+    build_af_ode_contract_v3_online_for_gripper,
     compute_ell_g_prior_from_p_open_fp64,
     decode_grip5_anchored_fp64,
+    decode_grip_exec5_unanchored_fp64,
     validate_af_ckpt_for_dual_phase_p0,
+    validate_af_ckpt_for_paired_p5,
 )
 from actionsketch.model import AFv8Config, AFv8PairedBridgeFlowModel
 from actionsketch.schema import (
@@ -64,11 +70,12 @@ from actionsketch.schema import (
     OptionalWandbLogger,
     SCHEMA_SHA256_V8,
     SCHEMA_VERSION,
+    SUFFIX_LEN,
     compute_aff6_phys_bounds_fp64,
     compute_source_files_sha256_v8,
     decode_b1_from_action_logits_fp64,
     decode_calvin_action_v8_fp64,
-    encode_state22_fp64_to_fp32,
+    encode_state19_fp64_to_fp32,
     enforce_no_tf32_strict,
     extract_open_frac_fp64_to_fp32,
 )
@@ -241,10 +248,11 @@ class AFv8CALVINController:
         self.disable_action_live_kv = bool(disable_action_live_kv)
         self.disable_action_future_read = bool(disable_action_future_read)
         self.grip_margin = float(grip_margin)
-        self.grip4_mode = "state22_v2"
+        self.grip4_mode = "state19_v31"
         self.state_mask_profile = "full"
         self.executed_g4_zero = False
         self.use_joint_grip = False
+        self.dual_horizon_10_5 = bool(getattr(self.model.cfg, "dual_horizon_10_5", False))
         self.refine_p0 = bool(refine_p0)
         self.refine_p5 = bool(refine_p5)
         self.p0_zero_noise = bool(p0_zero_noise)
@@ -297,6 +305,12 @@ class AFv8CALVINController:
             raise ValueError(f"Unknown gripper_phase_mode={self.gripper_phase_mode!r}")
         if self.gripper_model is not None and self.gripper_phase_mode == "p0_p5" and (not self.gripper_model.cfg.use_phase_bit):
             raise ValueError("gripper_phase_mode='p0_p5' requires 14D v2 gripper with cfg.use_phase_bit=True!")
+        if (
+            self.gripper_model is not None
+            and bool(getattr(self.gripper_model.cfg, "dual_horizon_10_5", False))
+            and (not self.dual_horizon_10_5)
+        ):
+            raise ValueError("dual_horizon_10_5=True gripper_model cannot be paired with dual_horizon_10_5=False AF model!")
         if self.gripper_model is not None and self.use_joint_grip:
             raise ValueError("Cannot enable both legacy joint gripper and standalone G-A gripper_model!")
         if self.antithetic_samples == 2 and self.use_joint_grip:
@@ -323,44 +337,48 @@ class AFv8CALVINController:
             "sum_p5_h": 0.0, "n_p5_outer_sc": 0.0, "sum_p5_b_raw": 0.0, "sum_p5_b_clip": 0.0,
         }
         self.compile_ode = bool(compile_ode)
-        self._compiled_ode_fn = None
+        self._compiled_ode_p0 = None
+        self._compiled_ode_p5 = None
         self._inner_res_alpha: float = 1.0
 
         if self.compile_ode:
-            def _ode_step(
-                F_0: torch.Tensor,
-                A_D_10: torch.Tensor,
-                p_open_10: torch.Tensor,
-                Z_cur: torch.Tensor,
-                state_22: torch.Tensor,
-                phase_bit_t: torch.Tensor,
-                kl_f: torch.Tensor,
-                vl_f: torch.Tensor,
-                kl_a: torch.Tensor,
-                vl_a: torch.Tensor,
-                lang_valid: torch.Tensor,
-                eps_F: torch.Tensor,
-                eps_A: torch.Tensor,
-                f_static_f0: torch.Tensor,
-                ns_a_t64: torch.Tensor,
-                lam_override: Optional[torch.Tensor],
-            ) -> Tuple[torch.Tensor, torch.Tensor]:
-                f_end, a_end64 = self.model.sample_coupled_ode(
-                    F_0=F_0, A_D_10=A_D_10, p_open_10=p_open_10, Z_cur=Z_cur, state_22=state_22, phase_bit=phase_bit_t,
-                    lang_kv_f=(kl_f, vl_f), lang_kv_a=(kl_a, vl_a), lang_valid=lang_valid,
-                    eps_F=eps_F, eps_A=eps_A, ode_grid=self.ode_grid,
-                    ode_solver=self.ode_solver, res_alpha=1.0,
-                    noise_scale_F=self.noise_scale_f, noise_scale_A=1.0,
-                    freeze_future_ode=self.freeze_future_ode,
-                    disable_action_live_kv=self.disable_action_live_kv,
-                    disable_action_future_read=self.disable_action_future_read,
-                    f_static_f0=f_static_f0,
-                    action_lambda=lam_override,
-                    noise_scale_A_tensor=ns_a_t64,
-                )
-                return a_end64, torch.isfinite(f_end).all() & torch.isfinite(a_end64).all()
+            def _make_compiled_ode(ph_const: float):
+                def _ode_step(
+                    F_0: torch.Tensor,
+                    A_D_10: torch.Tensor,
+                    p_open_10: torch.Tensor,
+                    Z_cur: torch.Tensor,
+                    state_cond: torch.Tensor,
+                    kl_f: torch.Tensor,
+                    vl_f: torch.Tensor,
+                    kl_a: torch.Tensor,
+                    vl_a: torch.Tensor,
+                    lang_valid: torch.Tensor,
+                    eps_F: torch.Tensor,
+                    eps_A: torch.Tensor,
+                    f_static_f0: torch.Tensor,
+                    ns_a_t64: torch.Tensor,
+                    lam_override: Optional[torch.Tensor],
+                ) -> Tuple[torch.Tensor, torch.Tensor]:
+                    f_end, a_end64 = self.model.sample_coupled_ode(
+                        F_0=F_0, A_D_10=A_D_10, p_open_10=p_open_10, Z_cur=Z_cur, state_cond=state_cond, phase_bit=ph_const,
+                        lang_kv_f=(kl_f, vl_f), lang_kv_a=(kl_a, vl_a), lang_valid=lang_valid,
+                        eps_F=eps_F, eps_A=eps_A, ode_grid=self.ode_grid,
+                        ode_solver=self.ode_solver, res_alpha=1.0,
+                        noise_scale_F=self.noise_scale_f, noise_scale_A=1.0,
+                        freeze_future_ode=self.freeze_future_ode,
+                        disable_action_live_kv=self.disable_action_live_kv,
+                        disable_action_future_read=self.disable_action_future_read,
+                        f_static_f0=f_static_f0,
+                        action_lambda=lam_override,
+                        noise_scale_A_tensor=ns_a_t64,
+                    )
+                    return a_end64, torch.isfinite(f_end).all() & torch.isfinite(a_end64).all()
 
-            self._compiled_ode_fn = torch.compile(_ode_step, dynamic=False)
+                return torch.compile(_ode_step, dynamic=False)
+
+            self._compiled_ode_p0 = _make_compiled_ode(0.0)
+            self._compiled_ode_p5 = _make_compiled_ode(1.0)
 
     @staticmethod
     def _smoothstep(x: float) -> float:
@@ -439,7 +457,7 @@ class AFv8CALVINController:
         A_D_10: torch.Tensor,
         p_open_10: torch.Tensor,
         Z_cur: torch.Tensor,
-        state_22: torch.Tensor,
+        state_cond: torch.Tensor,
         phase_bit: float,
         lang_kv_f: Tuple[torch.Tensor, torch.Tensor],
         lang_kv_a: Tuple[torch.Tensor, torch.Tensor],
@@ -451,7 +469,6 @@ class AFv8CALVINController:
         tag: str,
     ) -> torch.Tensor:
         ns_a_t64 = torch.full((1,), float(ns_a_eff), device=A_D_10.device, dtype=torch.float64)
-        ph_t = torch.full((1,), float(phase_bit), device=A_D_10.device, dtype=torch.float32)
         eff_lam_t32 = (
             self._action_lam_t32
             if (
@@ -463,9 +480,10 @@ class AFv8CALVINController:
             )
             else None
         )
-        if self._compiled_ode_fn is not None:
-            a_end64, raw_fin = self._compiled_ode_fn(
-                F_0, A_D_10, p_open_10, Z_cur, state_22, ph_t,
+        compiled_fn = self._compiled_ode_p5 if float(phase_bit) > 0.5 else self._compiled_ode_p0
+        if compiled_fn is not None:
+            a_end64, raw_fin = compiled_fn(
+                F_0, A_D_10, p_open_10, Z_cur, state_cond,
                 lang_kv_f[0], lang_kv_f[1], lang_kv_a[0], lang_kv_a[1],
                 lang_valid, eps_F, eps_A, f_static_f0, ns_a_t64, eff_lam_t32,
             )
@@ -473,7 +491,7 @@ class AFv8CALVINController:
                 raise FloatingPointError(f"Non-finite ODE output in compiled {tag}!")
             return a_end64
         f_end, a_end64 = self.model.sample_coupled_ode(
-            F_0=F_0, A_D_10=A_D_10, p_open_10=p_open_10, Z_cur=Z_cur, state_22=state_22, phase_bit=ph_t,
+            F_0=F_0, A_D_10=A_D_10, p_open_10=p_open_10, Z_cur=Z_cur, state_cond=state_cond, phase_bit=float(phase_bit),
             lang_kv_f=lang_kv_f, lang_kv_a=lang_kv_a, lang_valid=lang_valid,
             eps_F=eps_F, eps_A=eps_A, ode_grid=self.ode_grid,
             ode_solver=self.ode_solver, res_alpha=1.0,
@@ -497,7 +515,7 @@ class AFv8CALVINController:
         A_D_10: torch.Tensor,
         p_open_10: torch.Tensor,
         Z_cur: torch.Tensor,
-        state_22: torch.Tensor,
+        state_cond: torch.Tensor,
         phase_bit: float,
         lang_kv_f: Tuple[torch.Tensor, torch.Tensor],
         lang_kv_a: Tuple[torch.Tensor, torch.Tensor],
@@ -509,7 +527,7 @@ class AFv8CALVINController:
         tag: str,
     ) -> torch.Tensor:
         a_plus = self._run_ode_once(
-            F_0=F_0, A_D_10=A_D_10, p_open_10=p_open_10, Z_cur=Z_cur, state_22=state_22, phase_bit=phase_bit,
+            F_0=F_0, A_D_10=A_D_10, p_open_10=p_open_10, Z_cur=Z_cur, state_cond=state_cond, phase_bit=phase_bit,
             lang_kv_f=lang_kv_f, lang_kv_a=lang_kv_a, lang_valid=lang_valid,
             eps_F=eps_F, eps_A=eps_A, f_static_f0=f_static_f0, ns_a_eff=ns_a_eff, tag=tag,
         )
@@ -517,7 +535,7 @@ class AFv8CALVINController:
             return a_plus
         a_plus_c = a_plus.clone()
         a_minus = self._run_ode_once(
-            F_0=F_0, A_D_10=A_D_10, p_open_10=p_open_10, Z_cur=Z_cur, state_22=state_22, phase_bit=phase_bit,
+            F_0=F_0, A_D_10=A_D_10, p_open_10=p_open_10, Z_cur=Z_cur, state_cond=state_cond, phase_bit=phase_bit,
             lang_kv_f=lang_kv_f, lang_kv_a=lang_kv_a, lang_valid=lang_valid,
             eps_F=-eps_F, eps_A=-eps_A, f_static_f0=f_static_f0, ns_a_eff=ns_a_eff, tag=f"{tag}_anti_neg",
         )
@@ -564,7 +582,7 @@ class AFv8CALVINController:
 
         ids = ff.assemble_717_token_template(cur_vq, text_ids, device=self.device)
         llada = self.planner.model.model
-        with torch.autocast("cuda", enabled=False):
+        with torch.autocast(self.device.type, enabled=False):
             x = llada.transformer.wte(ids)
             if llada.config.input_emb_norm:
                 x = x * (llada.config.d_model ** 0.5)
@@ -590,7 +608,7 @@ class AFv8CALVINController:
             _la_mot64 = la.to(torch.float64).reshape(1, HORIZON, ACTION_DIM, -1)[:, :, :MOTION_DIM, :]
             _log_pm = F.log_softmax(_la_mot64, dim=-1)
             _h_mot_10_6 = -(_log_pm.exp() * _log_pm).sum(dim=-1) / math.log(float(_la_mot64.shape[-1]))
-            h_mot_p0 = float(_h_mot_10_6[0, 0:5, :].mean().item())
+            h_mot_p0 = float((_h_mot_10_6 if self.dual_horizon_10_5 else _h_mot_10_6[0, 0:5, :]).mean().item())
             h_mot_p5 = float(_h_mot_10_6[0, 5:10, :].mean().item())
             del la, _la_mot64, _log_pm, _h_mot_10_6
             A_D_10 = self.planner.centers_16_f64[arg_bins6].to(torch.float32).contiguous()
@@ -622,12 +640,13 @@ class AFv8CALVINController:
         gen_f = torch.Generator(device=self.device).manual_seed(s_f)
         gen_a = torch.Generator(device=self.device).manual_seed(s_a)
         eps_F = torch.randn((1, 392, 768), device=self.device, dtype=torch.float32, generator=gen_f)
-        eps_A = torch.randn((1, 5, 6), device=self.device, dtype=torch.float32, generator=gen_a)
+        eps_A = torch.randn((1, SUFFIX_LEN, MOTION_DIM), device=self.device, dtype=torch.float32, generator=gen_a)
+        p0_len = HORIZON if self.dual_horizon_10_5 else SUFFIX_LEN
         if self.refine_p0:
             gen_f0 = torch.Generator(device=self.device).manual_seed(s_f0)
             gen_a0 = torch.Generator(device=self.device).manual_seed(s_a0)
             eps_F_p0: Optional[torch.Tensor] = torch.randn((1, 392, 768), device=self.device, dtype=torch.float32, generator=gen_f0)
-            eps_A_p0: Optional[torch.Tensor] = torch.randn((1, 5, 6), device=self.device, dtype=torch.float32, generator=gen_a0)
+            eps_A_p0: Optional[torch.Tensor] = torch.randn((1, p0_len, MOTION_DIM), device=self.device, dtype=torch.float32, generator=gen_a0)
             if self.p0_zero_noise:
                 eps_F_p0 = torch.zeros_like(eps_F_p0)
                 eps_A_p0 = torch.zeros_like(eps_A_p0)
@@ -636,36 +655,43 @@ class AFv8CALVINController:
             eps_A_p0 = None
 
         b1_actions_10 = decode_calvin_action_v8_fp64(A_D_10[0], g_D_10[0], self.q01_eff, self.q99_eff)
-        exec_actions_10 = b1_actions_10.copy()
-        ad0 = A_D_10[:, 0:5, :].contiguous()
-        gd0 = g_D_10[:, 0:5].contiguous()
+        exec_actions_5 = b1_actions_10[0:SUFFIX_LEN].copy()
+        ad0_full = A_D_10 if self.dual_horizon_10_5 else A_D_10[:, 0:SUFFIX_LEN, :].contiguous()
+        bins0_full = arg_bins6 if self.dual_horizon_10_5 else arg_bins6[:, 0:SUFFIX_LEN, :]
+        gd0 = g_D_10[:, 0:SUFFIX_LEN].contiguous()
         if self.refine_p0:
             assert eps_F_p0 is not None and eps_A_p0 is not None
-            st22_p0 = encode_state22_fp64_to_fp32(
+            st19_p0 = encode_state19_fp64_to_fp32(
                 state7_cur=st7_0, state7_cur_valid=st7_0_v,
                 state7_prev5=(prev5_state[0] if prev5_state is not None else None),
                 state7_prev5_valid=(prev5_state[1] if prev5_state is not None else None),
                 has_prev5=(torch.ones((1,), device=self.device, dtype=torch.bool) if prev5_state is not None else None),
             )
             a0_ode64 = self._run_ode(
-                F_0=F_0, A_D_10=A_D_10, p_open_10=p_open_10_f32, Z_cur=Z_0, state_22=st22_p0, phase_bit=0.0,
+                F_0=F_0, A_D_10=A_D_10, p_open_10=p_open_10_f32, Z_cur=Z_0, state_cond=st19_p0, phase_bit=0.0,
                 lang_kv_f=lang_kv_f, lang_kv_a=lang_kv_a, lang_valid=instr_valid,
                 eps_F=eps_F_p0, eps_A=eps_A_p0, f_static_f0=f_static_f0,
                 ns_a_eff=(0.0 if self.p0_zero_noise else self.noise_scale_a_p0),
                 tag="p=0 refine",
             )
-            a0_end64 = self._apply_post_ode_damping_and_gate(
-                a0_ode64, ad0, arg_bins6[:, 0:5, :], h_mot_p0, phase_tag="p0", alpha_phase=self.res_alpha_p0
+            a0_end64_full = self._apply_post_ode_damping_and_gate(
+                a0_ode64, ad0_full, bins0_full, h_mot_p0, phase_tag="p0", alpha_phase=self.res_alpha_p0
             )
-            a0_res64 = a0_end64 - ad0.to(torch.float64)
+            a0_res64_full = a0_end64_full - ad0_full.to(torch.float64)
         else:
-            a0_end64 = ad0.to(torch.float64)
-            a0_res64 = torch.zeros_like(a0_end64)
+            a0_end64_full = ad0_full.to(torch.float64)
+            a0_res64_full = torch.zeros_like(a0_end64_full)
 
+        a0_exec64 = a0_end64_full[:, :SUFFIX_LEN, :]
         g_exec_0 = gd0
         if (self.gripper_model is not None or self.gripper_dp_only) and self.gripper_phase_mode == "p0_p5":
+            g_dual_h = bool(self.gripper_model is not None and self.gripper_model.cfg.dual_horizon_10_5)
+            p_open_p0_g = p_open_64 if g_dual_h else p_open_64[:, 0:SUFFIX_LEN]
+            g_d_p0_g = g_D_10 if g_dual_h else gd0
+            a_in_p0_g = a0_end64_full if g_dual_h else a0_exec64
+            a_res_p0_g = a0_res64_full if g_dual_h else a0_res64_full[:, :SUFFIX_LEN, :]
             ell0_64 = compute_ell_g_prior_from_p_open_fp64(
-                p_open_64[:, 0:5],
+                p_open_p0_g,
                 prior_eps=(self.gripper_model.cfg.prior_eps if self.gripper_model is not None else 1e-6),
                 prior_clip=(self.gripper_model.cfg.prior_clip if self.gripper_model is not None else 12.0),
             )
@@ -674,7 +700,7 @@ class AFv8CALVINController:
                 of0, wv0 = extract_open_frac_fp64_to_fp32(st7_0, st7_0_v)
                 zg0, _ = self.gripper_model(
                     Z_5=Z_0, instr_wte=None, instr_valid=instr_valid,
-                    A_in_f32=a0_end64.to(torch.float32), A_res_f32=a0_res64.to(torch.float32),
+                    A_in_f32=a_in_p0_g.to(torch.float32), A_res_f32=a_res_p0_g.to(torch.float32),
                     ell_D_64=ell0_64, lang_kv=g_lang_kv, phase_bit=0.0,
                     open_frac_cur=of0, width_valid_cur=wv0,
                 )
@@ -682,19 +708,27 @@ class AFv8CALVINController:
             else:
                 zg0 = ell0_64
                 bc0 = 4.0
-            h_anc = None if last_executed_grip is None else torch.tensor([float(last_executed_grip)], device=self.device, dtype=torch.float32)
-            g_exec_0, g_st0 = decode_grip5_anchored_fp64(
-                zg0, ell0_64, gd0, h_anc,
-                mode=self.gripper_decode_mode, margin_m=self.gripper_dp_margin,
-                tau_g=self.gripper_tau_g, bound_c=bc0,
-            )
+            if g_dual_h or self.gripper_dp_only:
+                g_exec_0, g_st0 = decode_grip_exec5_unanchored_fp64(
+                    zg0, ell0_64, g_d_p0_g,
+                    mode=self.gripper_decode_mode, margin_m=self.gripper_dp_margin,
+                    tau_g=self.gripper_tau_g, bound_c=bc0,
+                )
+            else:
+                h_anc = None if last_executed_grip is None else torch.tensor([float(last_executed_grip)], device=self.device, dtype=torch.float32)
+                g_exec_0, g_st0 = decode_grip5_anchored_fp64(
+                    zg0, ell0_64, gd0, h_anc,
+                    mode=self.gripper_decode_mode, margin_m=self.gripper_dp_margin,
+                    tau_g=self.gripper_tau_g, bound_c=bc0,
+                )
             for _gk, _gv in g_st0.items():
                 self.grip_stats_accum[_gk] = self.grip_stats_accum.get(_gk, 0) + int(_gv)
 
         if self.refine_p0 or ((self.gripper_model is not None or self.gripper_dp_only) and self.gripper_phase_mode == "p0_p5"):
-            exec_actions_10[0:5] = decode_calvin_action_v8_fp64(a0_end64[0], g_exec_0[0], self.q01_eff, self.q99_eff, clip_aff6=self.clip_aff6)
+            exec_actions_5 = decode_calvin_action_v8_fp64(a0_exec64[0], g_exec_0[0], self.q01_eff, self.q99_eff, clip_aff6=self.clip_aff6)
 
-        torch.cuda.synchronize()
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()
         dt_ms = (time.perf_counter() - t0) * 1000.0
         bundle = PlanBundleV8(
             A_D_10=A_D_10, g_D_10=g_D_10, p_open_64=p_open_64, F_0=F_0, Z_0=Z_0, f_static_f0=f_static_f0,
@@ -703,10 +737,10 @@ class AFv8CALVINController:
             eps_F=eps_F, eps_A=eps_A, eps_F_p0=eps_F_p0, eps_A_p0=eps_A_p0, g_lang_kv=g_lang_kv,
             arg_bins6_10=arg_bins6, h_mot_p0=h_mot_p0, h_mot_p5=h_mot_p5,
         )
-        return bundle, b1_actions_10, exec_actions_10, dt_ms
+        return bundle, b1_actions_10, exec_actions_5, dt_ms
 
     @torch.no_grad()
-    def refine_at_p5(self, bundle: PlanBundleV8, obs5: Dict[str, Any], executed_g4: float) -> Tuple[np.ndarray, float]:
+    def refine_at_p5(self, bundle: PlanBundleV8, obs5: Dict[str, Any], executed_g4: Optional[float] = None) -> Tuple[np.ndarray, float]:
         t0 = time.perf_counter()
         need_live_dino = (not self.stale_vision) or (self.gripper_model is not None)
         if need_live_dino:
@@ -721,7 +755,7 @@ class AFv8CALVINController:
         ad5 = bundle.A_D_10[:, 5:10, :].contiguous()
         gd5 = bundle.g_D_10[:, 5:10].contiguous()
         if self.refine_p5:
-            st22 = encode_state22_fp64_to_fp32(
+            st19 = encode_state19_fp64_to_fp32(
                 state7_cur=st7_5, state7_cur_valid=st7_5_v,
                 state7_prev5=bundle.state7_0_f64, state7_prev5_valid=bundle.state7_0_valid,
                 has_prev5=None,
@@ -735,7 +769,7 @@ class AFv8CALVINController:
             p_open_10_f32 = bundle.p_open_64.to(torch.float32).contiguous()
 
             a_ode64 = self._run_ode(
-                F_0=F_0_eff, A_D_10=bundle.A_D_10, p_open_10=p_open_10_f32, Z_cur=Z_5, state_22=st22, phase_bit=1.0,
+                F_0=F_0_eff, A_D_10=bundle.A_D_10, p_open_10=p_open_10_f32, Z_cur=Z_5, state_cond=st19, phase_bit=1.0,
                 lang_kv_f=bundle.lang_kv_f, lang_kv_a=bundle.lang_kv_a, lang_valid=bundle.lang_valid,
                 eps_F=bundle.eps_F, eps_A=bundle.eps_A, f_static_f0=f_static_f0_eff,
                 ns_a_eff=self.noise_scale_a_p5, tag="refine_at_p5",
@@ -752,6 +786,7 @@ class AFv8CALVINController:
             a_res64 = torch.zeros_like(a_end64)
 
         if self.gripper_model is not None or self.gripper_dp_only:
+            g_dual_h = bool(self.gripper_model is not None and self.gripper_model.cfg.dual_horizon_10_5)
             ell_d64 = compute_ell_g_prior_from_p_open_fp64(
                 bundle.p_open_64[:, 5:10],
                 prior_eps=(self.gripper_model.cfg.prior_eps if self.gripper_model is not None else 1e-6),
@@ -776,22 +811,36 @@ class AFv8CALVINController:
             else:
                 z_g = ell_d64
                 bc5 = 4.0
-            g_exec_5, g_st = decode_grip5_anchored_fp64(
-                z_g,
-                ell_d64,
-                gd5,
-                torch.tensor([float(executed_g4)], device=self.device, dtype=torch.float32),
-                mode=self.gripper_decode_mode,
-                margin_m=self.gripper_dp_margin,
-                tau_g=self.gripper_tau_g,
-                bound_c=bc5,
-            )
+            if g_dual_h or self.gripper_dp_only:
+                g_exec_5, g_st = decode_grip_exec5_unanchored_fp64(
+                    z_g,
+                    ell_d64,
+                    gd5,
+                    mode=self.gripper_decode_mode,
+                    margin_m=self.gripper_dp_margin,
+                    tau_g=self.gripper_tau_g,
+                    bound_c=bc5,
+                )
+            else:
+                if executed_g4 is None:
+                    raise ValueError("Legacy v1/v2 anchored gripper requires executed_g4!")
+                g_exec_5, g_st = decode_grip5_anchored_fp64(
+                    z_g,
+                    ell_d64,
+                    gd5,
+                    torch.tensor([float(executed_g4)], device=self.device, dtype=torch.float32),
+                    mode=self.gripper_decode_mode,
+                    margin_m=self.gripper_dp_margin,
+                    tau_g=self.gripper_tau_g,
+                    bound_c=bc5,
+                )
             for _gk, _gv in g_st.items():
                 self.grip_stats_accum[_gk] = self.grip_stats_accum.get(_gk, 0) + int(_gv)
         else:
             g_exec_5 = gd5
         refined_5 = decode_calvin_action_v8_fp64(a_end64[0], g_exec_5[0], self.q01_eff, self.q99_eff, clip_aff6=self.clip_aff6)
-        torch.cuda.synchronize()
+        if self.device.type == "cuda":
+            torch.cuda.synchronize()
         dt_ms = (time.perf_counter() - t0) * 1000.0
         return refined_5, dt_ms
 
@@ -801,13 +850,14 @@ class AFv8CALVINController:
         saved_gate = dict(self.soft_gate_accum)
         try:
             for i in range(4):
-                b, _, exec_a10, _ = self.create_plan_bundle(obs, instr, chunk_seed=100 + i)
+                b, _, exec_a5, _ = self.create_plan_bundle(obs, instr, chunk_seed=100 + i)
                 if self.refine_p5 or self.gripper_model is not None or self.gripper_dp_only:
-                    _, _ = self.refine_at_p5(b, obs, float(exec_a10[4, 6]))
+                    _, _ = self.refine_at_p5(b, obs, float(exec_a5[4, 6]))
         finally:
             self.grip_stats_accum = saved_stats
             self.soft_gate_accum = saved_gate
-            torch.cuda.synchronize()
+            if self.device.type == "cuda":
+                torch.cuda.synchronize()
 
 
 def _extract_start_contacts_s0(start_info: Dict[str, Any]) -> Dict[str, Any]:
@@ -979,6 +1029,8 @@ def _run_worker(args: argparse.Namespace) -> None:
     ck_args = ck.get("args", {}) if isinstance(ck.get("args"), dict) else {}
     if bool(args.refine_p0):
         validate_af_ckpt_for_dual_phase_p0(ck, cfg)
+    if bool(args.refine_p5):
+        validate_af_ckpt_for_paired_p5(ck, cfg)
 
     _af_hasher = hashlib.sha256()
     for _kn in sorted(model.state_dict().keys()):
@@ -999,21 +1051,23 @@ def _run_worker(args: argparse.Namespace) -> None:
         staged_g_ckpt = stage_ckpt_for_load(Path(args.gripper_checkpoint).resolve(strict=True))
         g_ck = torch.load(str(staged_g_ckpt), map_location="cpu", weights_only=False)
         g_schema = g_ck.get("gripper_schema_version")
-        if g_schema not in (GRIPPER_SCHEMA_VERSION, GRIPPER_SCHEMA_VERSION_V2):
+        if g_schema not in (GRIPPER_SCHEMA_VERSION, GRIPPER_SCHEMA_VERSION_V2, GRIPPER_SCHEMA_VERSION_V3):
             raise ValueError(f"unsupported gripper_schema_version={g_schema!r}")
+        is_v3_gripper = (g_schema == GRIPPER_SCHEMA_VERSION_V3)
         is_v2_gripper = (g_schema == GRIPPER_SCHEMA_VERSION_V2)
+        is_dual_phase_g = is_v2_gripper or is_v3_gripper
         effective_gripper_schema = str(g_schema)
-        effective_gripper_phase_mode = "p0_p5" if is_v2_gripper else "p5_only"
-        effective_gripper_dp_margin = float(args.gripper_dp_margin) if args.gripper_dp_margin is not None else (0.5 if is_v2_gripper else 0.0)
+        effective_gripper_phase_mode = "p0_p5" if is_dual_phase_g else "p5_only"
+        effective_gripper_dp_margin = float(args.gripper_dp_margin) if args.gripper_dp_margin is not None else (0.5 if is_dual_phase_g else 0.0)
         if (not math.isfinite(effective_gripper_dp_margin)) or effective_gripper_dp_margin < 0.0:
             raise ValueError(f"Invalid effective gripper_dp_margin={effective_gripper_dp_margin!r}")
-        if is_v2_gripper and str(args.gripper_decode_mode) == "shift_late":
-            raise ValueError("--gripper-decode-mode shift_late is unsupported for unanchored v2 dual-phase p=0!")
+        if is_dual_phase_g and str(args.gripper_decode_mode) == "shift_late":
+            raise ValueError("--gripper-decode-mode shift_late is unsupported for unanchored dual-phase gripper!")
         if g_ck.get("schema_sha256") != SCHEMA_SHA256_V8:
             raise ValueError(f"gripper AF schema_sha256 mismatch: {g_ck.get('schema_sha256')} != {SCHEMA_SHA256_V8}")
         if g_ck.get("frontend_manifest") != actual_frontend_manifest:
             raise ValueError("gripper checkpoint frontend_manifest mismatch vs live Planner/DINO/stats!")
-        if (is_v2_gripper or bool(args.refine_p0) or bool(args.refine_p5)) and (not bool(args.allow_cross_af_gripper)):
+        if (is_dual_phase_g or bool(args.refine_p0) or bool(args.refine_p5)) and (not bool(args.allow_cross_af_gripper)):
             exp_af_sha = g_ck.get("af_weights_sha256")
             if (not isinstance(exp_af_sha, str)) or (not exp_af_sha) or exp_af_sha != loaded_af_weights_sha256:
                 raise ValueError(
@@ -1031,7 +1085,30 @@ def _run_worker(args: argparse.Namespace) -> None:
                 raise ValueError("--soft-gate-mode alters G-A inputs! Pass --allow-cross-af-gripper explicitly.")
             if float(args.action_lambda) >= 0.0 or abs(float(args.antithetic_weight) - 0.5) > 1e-12:
                 raise ValueError("--action-lambda / --antithetic-weight alters G-A inputs! Pass --allow-cross-af-gripper explicitly.")
-            if is_v2_gripper:
+            if is_v3_gripper:
+                expected_v3 = build_af_ode_contract_v3_online_for_gripper(
+                    ode_grid=str(args.ode_grid),
+                    ode_solver=str(args.ode_solver),
+                    res_alpha_p0=_eff_a_p0,
+                    res_alpha_p5=_eff_a_p5,
+                    noise_scale_f=float(args.noise_scale_f),
+                    noise_scale_a_p0=_eff_nsa_p0,
+                    noise_scale_a_p5=_eff_nsa_p5,
+                    refine_p0=bool(args.refine_p0),
+                    refine_p5=bool(args.refine_p5),
+                    antithetic_samples=int(args.antithetic_samples),
+                    use_ema=(not bool(args.no_use_ema)),
+                    ttok_weights_sha256=str(ck["ttok_weights_sha256"]),
+                    stale_vision=bool(args.stale_vision),
+                    freeze_future_ode=bool(args.freeze_future_ode),
+                    disable_action_live_kv=bool(args.disable_action_live_kv),
+                    disable_action_future_read=bool(args.disable_action_future_read),
+                    gripper_phase_mode="p0_p5",
+                    seed_algo_version=SEED_ALGO_VERSION_V3,
+                )
+                if bool(args.p0_zero_noise) or (not isinstance(ode_c, dict)) or (not af_ode_contract_v2_matches(ode_c, expected_v3)):
+                    raise ValueError(f"v3 af_ode_contract mismatch! ckpt={ode_c!r} vs eval={expected_v3!r}")
+            elif is_v2_gripper:
                 expected_v2 = build_af_ode_contract_v2_for_gripper(
                     ode_grid=str(args.ode_grid),
                     ode_solver=str(args.ode_solver),
@@ -1045,7 +1122,7 @@ def _run_worker(args: argparse.Namespace) -> None:
                     refine_p5=bool(args.refine_p5),
                     antithetic_samples=int(args.antithetic_samples),
                     use_ema=(not bool(args.no_use_ema)),
-                    grip4_mode="state22_v2",
+                    grip4_mode="state19_v31",
                     state_mask_profile="full",
                     executed_g4_source="none",
                     ttok_weights_sha256=str(ck["ttok_weights_sha256"]),
@@ -1173,6 +1250,8 @@ def _run_worker(args: argparse.Namespace) -> None:
             robot, scene = base.initial_observation(seq["initial_state"])
             obs = env.reset(robot_obs=robot, scene_obs=scene)
             last_executed_grip: Optional[float] = None
+            pose_ring: deque[Tuple[torch.Tensor, torch.Tensor]] = deque(maxlen=6)
+            pose_ring.append(_extract_obs_state7_fp64(obs, device))
             if not warmed_up:
                 controller.warmup(obs, str(annotations[seq["tasks"][0]][0]))
                 warmed_up = True
@@ -1195,32 +1274,34 @@ def _run_worker(args: argparse.Namespace) -> None:
                 solved = False
                 steps = 0
                 bundle: Optional[PlanBundleV8] = None
-                cur_actions: Optional[np.ndarray] = None
+                cur_actions_5: Optional[np.ndarray] = None
                 b1_actions_chunk: Optional[np.ndarray] = None
-                prev_p5_state: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
 
                 while steps < eu.EP_LEN:
                     p_in_chunk = steps % HORIZON
                     if p_in_chunk == 0:
                         chunk_seed = _derive_chunk_seeds(base_seed, ci, si, steps)
-                        bundle, b1_actions_chunk, cur_actions, dt_p0 = controller.create_plan_bundle(
-                            obs, instr, chunk_seed=chunk_seed, last_executed_grip=last_executed_grip, prev5_state=prev_p5_state
+                        prev5_state = pose_ring[0] if len(pose_ring) == 6 else None
+                        bundle, b1_actions_chunk, cur_actions_5, dt_p0 = controller.create_plan_bundle(
+                            obs, instr, chunk_seed=chunk_seed, last_executed_grip=last_executed_grip, prev5_state=prev5_state
                         )
-                        if controller.gripper_phase_mode == "p5_only" and float(cur_actions[4, 6]) != float(b1_actions_chunk[4, 6]):
-                            raise AssertionError(f"p=0 modified slot-4 gripper in p5_only mode ({cur_actions[4,6]} != {b1_actions_chunk[4,6]})!")
+                        if cur_actions_5.shape != (SUFFIX_LEN, ACTION_DIM):
+                            raise AssertionError(f"p=0 queue must be exact 5 steps, got {cur_actions_5.shape}")
+                        if controller.gripper_phase_mode == "p5_only" and float(cur_actions_5[4, 6]) != float(b1_actions_chunk[4, 6]):
+                            raise AssertionError(f"p=0 modified slot-4 gripper in p5_only mode ({cur_actions_5[4,6]} != {b1_actions_chunk[4,6]})!")
                         lat_p0_ms.append(dt_p0)
                     elif p_in_chunk == 5:
-                        assert bundle is not None and cur_actions is not None and last_executed_grip is not None
-                        prev_p5_state = _extract_obs_state7_fp64(obs, device)
-                        if abs(float(last_executed_grip) - float(cur_actions[4, 6])) > 1e-6:
-                            raise AssertionError(f"last_executed_grip ({last_executed_grip}) != cur_actions[4,6] ({cur_actions[4,6]})!")
+                        assert bundle is not None and cur_actions_5 is not None and b1_actions_chunk is not None and last_executed_grip is not None
+                        if abs(float(last_executed_grip) - float(cur_actions_5[4, 6])) > 1e-6:
+                            raise AssertionError(f"last_executed_grip ({last_executed_grip}) != cur_actions_5[4,6] ({cur_actions_5[4,6]})!")
                         if controller.refine_p5 or (controller.gripper_model is not None) or controller.gripper_dp_only:
-                            refined_5, dt_p5 = controller.refine_at_p5(bundle, obs, executed_g4=float(last_executed_grip))
-                            cur_actions[5:10] = refined_5
+                            cur_actions_5, dt_p5 = controller.refine_at_p5(bundle, obs, executed_g4=float(last_executed_grip))
                             lat_p5_ms.append(dt_p5)
+                        else:
+                            cur_actions_5 = b1_actions_chunk[SUFFIX_LEN:HORIZON].copy()
 
-                    assert cur_actions is not None
-                    act_phys = cur_actions[p_in_chunk]
+                    assert cur_actions_5 is not None
+                    act_phys = cur_actions_5[p_in_chunk % SUFFIX_LEN]
                     if (not np.isfinite(act_phys).all()) or float(np.abs(act_phys[:6]).max()) > 1.0001 or (abs(float(act_phys[6])) != 1.0):
                         raise FloatingPointError(f"Invalid physical action at chain={ci}, subtask={si}, step={steps}: {act_phys}")
                     if tracker is not None and p_in_chunk >= 5 and b1_actions_chunk is not None:
@@ -1229,6 +1310,7 @@ def _run_worker(args: argparse.Namespace) -> None:
                     prev_g_before_step = last_executed_grip
                     step_cmd = act_phys.copy() if args.action_step_fp64 else act_phys.astype(np.float32)
                     obs, _, _, current_info = env.step(step_cmd)
+                    pose_ring.append(_extract_obs_state7_fp64(obs, device))
                     sent_g = float(act_phys[6])
                     last_executed_grip = sent_g
                     if b1_actions_chunk is not None and abs(sent_g - float(b1_actions_chunk[p_in_chunk, 6])) > 1e-6:
@@ -1248,6 +1330,8 @@ def _run_worker(args: argparse.Namespace) -> None:
                     if tracker is not None:
                         tracker.on_step(steps, act_phys, current_info, force_trace=(solved or steps == eu.EP_LEN))
                     if solved:
+                        bundle = None
+                        cur_actions_5 = None
                         break
 
                 tr_rec: Dict[str, Any] = {"subtask_idx": si, "task_name": task_name, "success": solved, "steps": steps}
@@ -1334,7 +1418,7 @@ def _run_worker(args: argparse.Namespace) -> None:
                 "p_pair0_train": float(ck_args.get("p_pair0", 0.0)),
                 "route_mode": str(cfg.route_mode),
                 "action_target_mode": str(controller.action_target_mode),
-                "action_lambda_emb_mode": str(getattr(cfg, "action_lambda_emb_mode", "t_log2")),
+                "action_lambda_emb_mode": str(getattr(cfg, "action_lambda_emb_mode", "bell_log2")),
                 "future_lambda_cond": bool(getattr(cfg, "future_lambda_cond", True)),
                 "clip_aff6": bool(controller.clip_aff6),
                 "use_lang_1d_pe": bool(cfg.use_lang_1d_pe),
@@ -1436,9 +1520,9 @@ def _run_coordinator(args: argparse.Namespace) -> None:
         staged_g_hdr = stage_ckpt_for_load(Path(args.gripper_checkpoint).resolve(strict=True))
         g_hdr = torch.load(str(staged_g_hdr), map_location="meta", weights_only=False)
         g_schema_hdr = str(g_hdr.get("gripper_schema_version", ""))
-        if g_schema_hdr not in (GRIPPER_SCHEMA_VERSION, GRIPPER_SCHEMA_VERSION_V2):
+        if g_schema_hdr not in (GRIPPER_SCHEMA_VERSION, GRIPPER_SCHEMA_VERSION_V2, GRIPPER_SCHEMA_VERSION_V3):
             raise ValueError(f"unsupported gripper_schema_version={g_schema_hdr!r}")
-        g_phase_hdr = "p0_p5" if g_schema_hdr == GRIPPER_SCHEMA_VERSION_V2 else "p5_only"
+        g_phase_hdr = "p0_p5" if g_schema_hdr in (GRIPPER_SCHEMA_VERSION_V2, GRIPPER_SCHEMA_VERSION_V3) else "p5_only"
         g_cfg_hdr = dict(g_hdr.get("cfg", {})) if isinstance(g_hdr.get("cfg"), dict) else {}
         eff_dp_margin_hdr = float(args.gripper_dp_margin) if args.gripper_dp_margin is not None else (0.5 if g_phase_hdr == "p0_p5" else 0.0)
         if g_phase_hdr == "p0_p5" and str(args.gripper_decode_mode) == "shift_late":
@@ -1710,7 +1794,10 @@ def _run_coordinator(args: argparse.Namespace) -> None:
         "per_task_sr": {k: round(float(t_suc.get(k, 0)) / float(max(1, v)), 4) for k, v in sorted(t_att.items())},
         "latency_p0_ms": (eu.percentile_summary(p0_ms) if p0_ms else {"count": 0, "p50": 0.0, "p95": 0.0, "mean": 0.0}),
         "latency_plate_ms": (eu.percentile_summary(pl_ms) if pl_ms else {"count": 0, "p50": 0.0, "p95": 0.0, "mean": 0.0}),
-        "gripper_stats": g_stats_tot if g_stats_tot.get("n_windows", 0) > 0 else None,
+        "gripper_stats": {
+            **g_stats_tot,
+            "decoder_active": bool(g_stats_tot.get("n_windows", 0) > 0),
+        },
         "soft_gate_stats": sg_summary,
         "physics_summary": phys_summary,
         "paired_bootstrap_vs_refs": paired,
@@ -1768,7 +1855,7 @@ def main() -> None:
     ap.add_argument("--antithetic-weight", type=float, default=0.5)
     ap.add_argument("--action-lambda", type=float, default=-1.0)
     ap.add_argument("--res-alpha", type=float, default=1.0)
-    ap.add_argument("--res-alpha-p0", type=float, default=0.15)
+    ap.add_argument("--res-alpha-p0", type=float, default=0.35)
     ap.add_argument("--res-alpha-p5", type=float, default=-1.0)
     ap.add_argument("--noise-scale-f", type=float, default=1.0)
     ap.add_argument("--noise-scale-a", type=float, default=1.0)

@@ -13,10 +13,12 @@ from actionsketch.schema import (
     DINO_FEAT_DIM,
     DINO_TOTAL_TOKENS,
     DINO_VIEW_TOKENS,
+    HORIZON,
     LLADA_WTE_DIM,
     MOTION_DIM,
     PE_TARGET_RMS,
     SUFFIX_LEN,
+    build_1d_pe_fixed_period_fp32,
     build_1d_pe_fp32,
     build_2d_dualview_pe_fp32,
     build_batched_shifted_2d_pe_fp32,
@@ -25,7 +27,9 @@ from actionsketch.schema import (
 
 GRIPPER_SCHEMA_VERSION = "af_v8_gripper_ga_v1"
 GRIPPER_SCHEMA_VERSION_V2 = "af_v9_gripper_ga_v2_dual_width"
+GRIPPER_SCHEMA_VERSION_V3 = "af_v31_gripper_u3_online_10_5"
 SEED_ALGO_VERSION_V2 = "v2_6group_knuth30_even_odd_v1"
+SEED_ALGO_VERSION_V3 = "v3_u3_online_dual_phase_v1"
 
 
 @dataclass(frozen=True)
@@ -47,6 +51,7 @@ class AFv8GripperConfig:
     lang_pe_mode: str = "postnorm_perhead"
     use_phase_bit: bool = False
     use_proprio_width: bool = False
+    dual_horizon_10_5: bool = False
 
 
 def compute_ell_g_prior_from_p_open_fp64(
@@ -135,6 +140,8 @@ class AFv8GripperRefiner(nn.Module):
             raise ValueError(f"Unsupported gripper lang_pe_mode={cfg.lang_pe_mode!r}")
         if cfg.use_lang_1d_pe and (hd % 2 != 0):
             raise ValueError(f"use_lang_1d_pe requires even head_dim, got {hd}")
+        if cfg.dual_horizon_10_5 and (not cfg.use_phase_bit):
+            raise ValueError("dual_horizon_10_5=True requires use_phase_bit=True!")
 
         slot_in_dim = 2 * MOTION_DIM + (2 if cfg.use_phase_bit else 1) + (2 if cfg.use_proprio_width else 0)
         self.slot_in_proj = nn.Linear(slot_in_dim, d, bias=False)
@@ -158,7 +165,12 @@ class AFv8GripperRefiner(nn.Module):
         self.out_norm = AffineFreeFP32RMSNorm()
         self.head = nn.Linear(d, 1, bias=False)
 
-        self.register_buffer("pe_slot", build_1d_pe_fp32(SUFFIX_LEN, d, target_rms=PE_TARGET_RMS))
+        pe_slot_init = (
+            build_1d_pe_fixed_period_fp32(HORIZON, d, target_rms=PE_TARGET_RMS)
+            if cfg.dual_horizon_10_5
+            else build_1d_pe_fp32(SUFFIX_LEN, d, target_rms=PE_TARGET_RMS)
+        )
+        self.register_buffer("pe_slot", pe_slot_init)
         self.register_buffer("pe_vis_zero", build_2d_dualview_pe_fp32(14, 14, d, target_rms=PE_TARGET_RMS))
         self.register_buffer("pe_lang_128", build_1d_pe_fp32(128, d, target_rms=PE_TARGET_RMS), persistent=False)
 
@@ -260,7 +272,22 @@ class AFv8GripperRefiner(nn.Module):
                 wv_t = width_valid_cur.to(device=A_in_f32.device, dtype=torch.float32).reshape(B, 1, 1).expand(B, T, 1)
                 parts.extend([of_t, wv_t])
             slot_in = torch.cat(parts, dim=-1)
-            x = self.slot_in_proj(slot_in) + self.pe_slot.to(device=A_in_f32.device, dtype=torch.float32).unsqueeze(0)
+            if self.cfg.dual_horizon_10_5:
+                if phase_bit in (0, 0.0):
+                    if T != HORIZON:
+                        raise ValueError(f"dual_horizon_10_5 p=0 requires T={HORIZON}, got {T}")
+                    pe_s = self.pe_slot[0:HORIZON]
+                elif phase_bit in (1, 1.0):
+                    if T != SUFFIX_LEN:
+                        raise ValueError(f"dual_horizon_10_5 p=5 requires T={SUFFIX_LEN}, got {T}")
+                    pe_s = self.pe_slot[SUFFIX_LEN:HORIZON]
+                else:
+                    raise ValueError(f"dual_horizon_10_5 requires phase_bit in {{0, 1}}, got {phase_bit!r}")
+            else:
+                if T != SUFFIX_LEN:
+                    raise ValueError(f"legacy 5-slot gripper requires T={SUFFIX_LEN}, got {T}")
+                pe_s = self.pe_slot
+            x = self.slot_in_proj(slot_in) + pe_s.to(device=A_in_f32.device, dtype=torch.float32).unsqueeze(0)
             for blk in self.blocks:
                 x = blk(x, vis_kv=vis_kv, vis_valid=vis_valid, lang_kv=lang_kv, lang_valid=lang_valid)
             delta = self.head(self.out_norm(x)).squeeze(-1)
@@ -353,13 +380,17 @@ class GripperDualPhaseLossWrapper(nn.Module):
         bce_p5 = F.binary_cross_entropy_with_logits(z5.float(), y5, reduction="mean")
         reg = 0.5 * (d0.float().pow(2).mean() + d5.float().pow(2).mean())
         loss = 0.5 * (bce_p0 + bce_p5) + float(self.g_model.cfg.reg_delta_l2) * reg
-        return {
+        out: Dict[str, torch.Tensor] = {
             "loss": loss,
             "bce_p0": bce_p0.detach(),
             "bce_p5": bce_p5.detach(),
             "reg": reg.detach(),
             "delta_abs_mean": (0.5 * (d0.detach().abs().mean() + d5.detach().abs().mean())),
         }
+        if int(z0.shape[1]) == HORIZON:
+            out["bce_p0_head5"] = F.binary_cross_entropy_with_logits(z0[:, :SUFFIX_LEN].detach().float(), y0[:, :SUFFIX_LEN], reduction="mean")
+            out["bce_p0_tail5"] = F.binary_cross_entropy_with_logits(z0[:, SUFFIX_LEN:].detach().float(), y0[:, SUFFIX_LEN:], reduction="mean")
+        return out
 
 
 class GripperDualInputLossWrapper(nn.Module):
@@ -547,9 +578,147 @@ def build_af_ode_contract_v2_for_gripper(
     return out
 
 
+def build_af_ode_contract_v3_online_for_gripper(
+    *,
+    ode_grid: str,
+    ode_solver: str,
+    res_alpha_p0: float,
+    res_alpha_p5: float,
+    noise_scale_f: float,
+    noise_scale_a_p0: float,
+    noise_scale_a_p5: float,
+    refine_p0: bool,
+    refine_p5: bool,
+    antithetic_samples: int,
+    use_ema: bool,
+    ttok_weights_sha256: str,
+    noise_scale_a_support: Tuple[float, ...] = (0.75, 1.0),
+    stale_vision: bool = False,
+    freeze_future_ode: bool = False,
+    disable_action_live_kv: bool = False,
+    disable_action_future_read: bool = False,
+    gripper_phase_mode: str = "p0_p5",
+    seed_algo_version: str = SEED_ALGO_VERSION_V3,
+) -> Dict[str, Any]:
+    if int(antithetic_samples) not in (1, 2):
+        raise ValueError(f"antithetic_samples must be 1 or 2, got {antithetic_samples!r}")
+    sup = sorted(float(x) for x in noise_scale_a_support)
+    if (not sup) or any((not math.isfinite(x)) or x <= 0.0 for x in sup):
+        raise ValueError(f"Invalid noise_scale_a_support={noise_scale_a_support!r}")
+    for _nm, _v in (
+        ("res_alpha_p0", res_alpha_p0),
+        ("res_alpha_p5", res_alpha_p5),
+        ("noise_scale_f", noise_scale_f),
+        ("noise_scale_a_p0", noise_scale_a_p0),
+        ("noise_scale_a_p5", noise_scale_a_p5),
+    ):
+        if not math.isfinite(float(_v)):
+            raise ValueError(f"Non-finite {_nm}={_v!r} in v3 online ODE contract!")
+    if float(noise_scale_f) < 0.0 or float(noise_scale_a_p0) < 0.0 or float(noise_scale_a_p5) < 0.0:
+        raise ValueError("Negative noise scale in v3 online ODE contract!")
+    return {
+        "contract_version": "v3_u3_online_dual_phase",
+        "ode_grid": str(ode_grid),
+        "ode_solver": str(ode_solver),
+        "res_alpha_p0": float(res_alpha_p0),
+        "res_alpha_p5": float(res_alpha_p5),
+        "res_alpha_p0_range": [0.0, 1.0] if bool(refine_p0) else [0.0, 0.0],
+        "res_alpha_p5_range": [0.5, 1.2],
+        "supports_p0_off": True,
+        "noise_scale_f": float(noise_scale_f),
+        "noise_scale_a_p0": float(noise_scale_a_p0),
+        "noise_scale_a_p5": float(noise_scale_a_p5),
+        "noise_scale_a_p0_range": [sup[0], sup[-1]],
+        "noise_scale_a_p5_range": [sup[0], sup[-1]],
+        "noise_scale_a_support": sup,
+        "p0_zero_noise": False,
+        "refine_p0": bool(refine_p0),
+        "refine_p5": bool(refine_p5),
+        "antithetic_samples": int(antithetic_samples),
+        "use_ema": bool(use_ema),
+        "grip4_mode": "state19_v31",
+        "state_mask_profile": "full",
+        "executed_g4_source": "none",
+        "ttok_weights_sha256": str(ttok_weights_sha256),
+        "stale_vision": bool(stale_vision),
+        "freeze_future_ode": bool(freeze_future_ode),
+        "disable_action_live_kv": bool(disable_action_live_kv),
+        "disable_action_future_read": bool(disable_action_future_read),
+        "gripper_phase_mode": str(gripper_phase_mode),
+        "seed_algo_version": str(seed_algo_version),
+        "alpha_aug_mode": "online_range",
+        "u3_online": True,
+        "dual_horizon_10_5": True,
+        "gripper_decode_contract": "exec5_unanchored_dp",
+    }
+
+
 def af_ode_contract_v2_matches(ckpt_contract: Any, eval_contract: Any) -> bool:
     if not isinstance(ckpt_contract, dict) or not isinstance(eval_contract, dict):
         return False
+    if ckpt_contract.get("contract_version") == "v3_u3_online_dual_phase":
+        exact_v3 = (
+            "contract_version",
+            "ode_grid",
+            "ode_solver",
+            "noise_scale_f",
+            "refine_p5",
+            "antithetic_samples",
+            "use_ema",
+            "grip4_mode",
+            "state_mask_profile",
+            "executed_g4_source",
+            "ttok_weights_sha256",
+            "stale_vision",
+            "freeze_future_ode",
+            "disable_action_live_kv",
+            "disable_action_future_read",
+            "gripper_phase_mode",
+            "dual_horizon_10_5",
+            "gripper_decode_contract",
+        )
+        for k in exact_v3:
+            if ckpt_contract.get(k) != eval_contract.get(k):
+                return False
+        if ckpt_contract.get("refine_p5") is not True or ckpt_contract.get("u3_online") is not True:
+            return False
+        p0_rng = ckpt_contract.get("res_alpha_p0_range", [0.0, 1.0])
+        p5_rng = ckpt_contract.get("res_alpha_p5_range", [0.5, 1.2])
+        nsa_sup = ckpt_contract.get("noise_scale_a_support", [0.75, 1.0])
+        if (
+            (not isinstance(p0_rng, list))
+            or len(p0_rng) != 2
+            or (not isinstance(p5_rng, list))
+            or len(p5_rng) != 2
+            or (not isinstance(nsa_sup, list))
+            or len(nsa_sup) == 0
+        ):
+            return False
+        try:
+            sup_f = [float(x) for x in nsa_sup]
+            ev_a5 = float(eval_contract["res_alpha_p5"])
+            ev_ns5 = float(eval_contract["noise_scale_a_p5"])
+            if (not math.isfinite(ev_a5)) or ev_a5 < float(p5_rng[0]) - 1e-9 or ev_a5 > float(p5_rng[1]) + 1e-9:
+                return False
+            if (not math.isfinite(ev_ns5)) or (not any(abs(ev_ns5 - s) <= 1e-9 for s in sup_f)):
+                return False
+            ev_rp0 = bool(eval_contract["refine_p0"])
+            if ev_rp0:
+                if ckpt_contract.get("refine_p0") is not True:
+                    return False
+                if eval_contract.get("p0_zero_noise") is not False:
+                    return False
+                ev_a0 = float(eval_contract["res_alpha_p0"])
+                ev_ns0 = float(eval_contract["noise_scale_a_p0"])
+                if (not math.isfinite(ev_a0)) or ev_a0 < float(p0_rng[0]) - 1e-9 or ev_a0 > float(p0_rng[1]) + 1e-9:
+                    return False
+                if (not math.isfinite(ev_ns0)) or (not any(abs(ev_ns0 - s) <= 1e-9 for s in sup_f)):
+                    return False
+            elif ckpt_contract.get("supports_p0_off") is not True:
+                return False
+        except (KeyError, TypeError, ValueError):
+            return False
+        return True
     if ckpt_contract.get("alpha_aug_mode") != "online_range":
         return ckpt_contract == eval_contract
     exact_keys = (
@@ -636,6 +805,18 @@ def validate_af_ckpt_for_paired_p5(af_ck: Dict[str, Any], af_cfg: Any) -> None:
         raise ValueError(f"Invalid paired p=5 prob in AF ckpt: p_pair0={p0_tr!r}!")
     if (not math.isfinite(la_tr)) or la_tr <= 0.0:
         raise ValueError(f"--refine-p5 1 requires lambda_a > 0, got {la_tr!r}!")
+    dp_stats = af_ck.get("dual_phase_stats")
+    is_v31 = str(af_ck.get("schema_version", "")).startswith("af_v31")
+    has_p5_keys = isinstance(dp_stats, dict) and (("n_pair5_total" in dp_stats) or ("n_act_p5_total" in dp_stats))
+    if is_v31 or has_p5_keys:
+        if (
+            (not isinstance(dp_stats, dict))
+            or int(dp_stats.get("n_pair5_total", 0)) <= 0
+            or int(dp_stats.get("n_act_p5_total", 0)) <= 0
+        ):
+            raise ValueError(
+                f"--refine-p5 1 requires dual_phase_stats with positive n_pair5_total & n_act_p5_total, got {dp_stats!r}!"
+            )
 
 
 def select_gripper_checkpoint_gate(
@@ -919,3 +1100,36 @@ def decode_grip5_anchored_fp64(
         "n_b1_seq_overrides": n_b1_seq_overrides,
     }
     return out.to(device=dev, dtype=torch.float32).contiguous(), stats
+
+
+@torch.no_grad()
+def decode_grip_exec5_unanchored_fp64(
+    z_logits: torch.Tensor,
+    ell_D_64: torch.Tensor,
+    g_D: torch.Tensor,
+    *,
+    mode: str = "dp",
+    margin_m: float = 0.5,
+    tau_g: float = 4.0,
+    bound_c: float = 4.0,
+) -> Tuple[torch.Tensor, Dict[str, int]]:
+    if z_logits.ndim != 2 or int(z_logits.shape[1]) not in (SUFFIX_LEN, HORIZON):
+        raise ValueError(
+            f"decode_grip_exec5_unanchored_fp64 expects z_logits [B, {SUFFIX_LEN}|{HORIZON}], got {tuple(z_logits.shape)}"
+        )
+    if ell_D_64.shape != z_logits.shape or g_D.shape != z_logits.shape:
+        raise ValueError(
+            f"Shape mismatch in decode_grip_exec5_unanchored_fp64: z={tuple(z_logits.shape)}, e={tuple(ell_D_64.shape)}, g={tuple(g_D.shape)}"
+        )
+    if not (torch.isfinite(z_logits).all() and torch.isfinite(ell_D_64).all() and torch.isfinite(g_D).all()):
+        raise FloatingPointError("Non-finite tensor in decode_grip_exec5_unanchored_fp64!")
+    return decode_grip5_anchored_fp64(
+        z_logits[:, :SUFFIX_LEN],
+        ell_D_64[:, :SUFFIX_LEN],
+        g_D[:, :SUFFIX_LEN],
+        None,
+        mode=mode,
+        margin_m=margin_m,
+        tau_g=tau_g,
+        bound_c=bound_c,
+    )

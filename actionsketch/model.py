@@ -20,6 +20,7 @@ from actionsketch.schema import (
     STATE_COND_DIM,
     SUFFIX_LEN,
     TAU_FOURIER_DIM,
+    build_1d_pe_fixed_period_fp32,
     build_1d_pe_fp32,
     build_2d_dualview_pe_fp32,
     compute_soft_grip_from_p_open,
@@ -45,10 +46,13 @@ class AFv8Config:
     lang_pe_mode: str = "legacy_prenorm"
     action_lambda_cond: bool = True
     action_target_mode: str = "aff6_unclipped"
-    action_lambda_emb_mode: str = "t_log2"
+    action_lambda_emb_mode: str = "bell_log2"
     future_lambda_cond: bool = True
     state_cond_dim: int = STATE_COND_DIM
     use_future_intent_kv: bool = True
+    single_tau_cond: bool = True
+    dual_horizon_10_5: bool = True
+    use_grip_uncertainty_2d: bool = True
 
 
 class AffineFreeFP32RMSNorm(nn.Module):
@@ -154,10 +158,10 @@ class AFv8PairedBridgeFlowModel(nn.Module):
             raise ValueError(f"postnorm_perhead requires even head_dim, got {hd}")
         if cfg.action_target_mode not in ("aff6_clipped", "aff6_unclipped"):
             raise ValueError(f"Unknown AFv8Config.action_target_mode={cfg.action_target_mode!r}")
-        if cfg.action_lambda_emb_mode not in ("legacy_linear", "gated_log2", "t_log2"):
+        if cfg.action_lambda_emb_mode not in ("legacy_linear", "gated_log2", "t_log2", "bell_log2"):
             raise ValueError(f"Unknown AFv8Config.action_lambda_emb_mode={cfg.action_lambda_emb_mode!r}")
         if (cfg.action_lambda_emb_mode != "legacy_linear" or cfg.future_lambda_cond) and (not cfg.action_lambda_cond):
-            raise ValueError("gated_log2 / t_log2 / future_lambda_cond require action_lambda_cond=True!")
+            raise ValueError("bell_log2 / gated_log2 / t_log2 / future_lambda_cond require action_lambda_cond=True!")
         if int(cfg.state_cond_dim) != STATE_COND_DIM:
             raise ValueError(f"AFv8Config.state_cond_dim must be {STATE_COND_DIM}, got {cfg.state_cond_dim}")
         assert nh * hd == dk
@@ -165,7 +169,8 @@ class AFv8PairedBridgeFlowModel(nn.Module):
         self.f_proj_zcur = nn.Linear(df, df, bias=False)
         self.f_proj_f0 = nn.Linear(df, df, bias=False)
         self.f_state_norm = nn.Identity()
-        cond_dim = 2 * TAU_FOURIER_DIM + STATE_COND_DIM + 1
+        tau_cond_dim = TAU_FOURIER_DIM if bool(cfg.single_tau_cond) else (2 * TAU_FOURIER_DIM)
+        cond_dim = tau_cond_dim + int(cfg.state_cond_dim) + 1
         self.f_cond_mlp = nn.Sequential(
             nn.Linear(cond_dim, df, bias=True),
             nn.SiLU(),
@@ -178,7 +183,8 @@ class AFv8PairedBridgeFlowModel(nn.Module):
         self.f_lang_kv = nn.Linear(LLADA_WTE_DIM, 2 * dk, bias=False)
         self.f_lang_k_norm = AffineFreeFP32RMSNorm()
         if cfg.use_future_intent_kv:
-            self.f_intent_proj = nn.Linear(MOTION_DIM + 1, dk, bias=True)
+            intent_in_dim = MOTION_DIM + (2 if bool(cfg.use_grip_uncertainty_2d) else 1)
+            self.f_intent_proj = nn.Linear(intent_in_dim, dk, bias=True)
             self.f_intent_in_norm = AffineFreeFP32RMSNorm()
             self.f_intent_kv = nn.Linear(dk, 2 * dk, bias=False)
             self.f_intent_k_norm = AffineFreeFP32RMSNorm()
@@ -194,7 +200,12 @@ class AFv8PairedBridgeFlowModel(nn.Module):
         self.future_head = nn.Linear(df, df, bias=False)
 
         self.a_in_proj = nn.Linear(2 * MOTION_DIM, da, bias=True)
-        self.grip_plan_emb_A = nn.Parameter(torch.zeros(da, dtype=torch.float32))
+        if bool(cfg.use_grip_uncertainty_2d):
+            self.a_grip_plan_proj: Optional[nn.Linear] = nn.Linear(2, da, bias=False)
+            self.grip_plan_emb_A: Optional[nn.Parameter] = None
+        else:
+            self.a_grip_plan_proj = None
+            self.grip_plan_emb_A = nn.Parameter(torch.zeros(da, dtype=torch.float32))
         self.a_state_norm = nn.Identity()
         cond_dim_a = cond_dim + (1 if cfg.action_lambda_cond else 0)
         self.a_cond_mlp = nn.Sequential(
@@ -223,8 +234,8 @@ class AFv8PairedBridgeFlowModel(nn.Module):
         self.action_head = nn.Linear(da, MOTION_DIM, bias=False)
 
         self.register_buffer("pe_future_zero", build_2d_dualview_pe_fp32(14, 14, df, target_rms=PE_TARGET_RMS))
-        self.register_buffer("pe_action_10", build_1d_pe_fp32(HORIZON, da, target_rms=PE_TARGET_RMS))
-        self.register_buffer("pe_intent_10", build_1d_pe_fp32(HORIZON, dk, target_rms=PE_TARGET_RMS))
+        self.register_buffer("pe_action_10", build_1d_pe_fixed_period_fp32(HORIZON, da, target_rms=PE_TARGET_RMS))
+        self.register_buffer("pe_intent_10", build_1d_pe_fixed_period_fp32(HORIZON, dk, target_rms=PE_TARGET_RMS))
         self.register_buffer("pe_lang_128", build_1d_pe_fp32(128, dk, target_rms=PE_TARGET_RMS), persistent=False)
         self.register_buffer("sigma_a_vec", torch.tensor(cfg.sigma_a, dtype=torch.float32))
         if (not torch.isfinite(self.sigma_a_vec).all()) or bool((self.sigma_a_vec <= 0.0).any().item()):
@@ -258,7 +269,10 @@ class AFv8PairedBridgeFlowModel(nn.Module):
             self.a_adaln_bias.zero_()
             self.a_adaln_bias[:, 2 * da : 3 * da] = 1.0
             self.a_adaln_bias[:, 5 * da : 6 * da] = 1.0
-            self.grip_plan_emb_A.zero_()
+            if self.a_grip_plan_proj is not None:
+                self.a_grip_plan_proj.weight.zero_()
+            if self.grip_plan_emb_A is not None:
+                self.grip_plan_emb_A.zero_()
         nn.init.zeros_(self.future_head.weight)
         nn.init.zeros_(self.action_head.weight)
 
@@ -347,6 +361,8 @@ class AFv8PairedBridgeFlowModel(nn.Module):
         A_D_10: torch.Tensor,
         g_soft_10: torch.Tensor,
         phase_bit: torch.Tensor,
+        *,
+        g_cond_keep: Optional[torch.Tensor] = None,
     ) -> Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
         if self.f_intent_proj is None or self.f_intent_in_norm is None or self.f_intent_kv is None or self.f_intent_k_norm is None:
             return None
@@ -356,8 +372,20 @@ class AFv8PairedBridgeFlowModel(nn.Module):
         is_p5 = phase_bit.reshape(B) > 0.5
         slot_idx = torch.arange(HORIZON, device=dev).unsqueeze(0)
         intent_valid = (~is_p5[:, None]) | (slot_idx >= SUFFIX_LEN)
-        raw_in = torch.cat([A_D_10.to(torch.float32), g_soft_10.to(torch.float32).unsqueeze(-1)], dim=-1)
-        raw_in = torch.where(intent_valid.unsqueeze(-1), raw_in, torch.zeros_like(raw_in))
+        ad_s = torch.where(intent_valid.unsqueeze(-1), A_D_10.to(torch.float32), torch.zeros_like(A_D_10, dtype=torch.float32))
+        gs_s = torch.where(intent_valid, g_soft_10.to(torch.float32), torch.zeros_like(g_soft_10, dtype=torch.float32))
+        if bool(self.cfg.use_grip_uncertainty_2d):
+            g_unc = torch.where(intent_valid, 1.0 - gs_s.abs(), torch.zeros_like(gs_s))
+            if g_cond_keep is not None:
+                gk = g_cond_keep.to(device=dev, dtype=torch.bool).reshape(B, 1)
+                gs_s = torch.where(gk, gs_s, torch.zeros_like(gs_s))
+                g_unc = torch.where(gk, g_unc, torch.zeros_like(g_unc))
+            raw_in = torch.cat([ad_s, gs_s.unsqueeze(-1), g_unc.unsqueeze(-1)], dim=-1)
+        else:
+            if g_cond_keep is not None:
+                gk = g_cond_keep.to(device=dev, dtype=torch.bool).reshape(B, 1)
+                gs_s = torch.where(gk, gs_s, torch.zeros_like(gs_s))
+            raw_in = torch.cat([ad_s, gs_s.unsqueeze(-1)], dim=-1)
         h_act = F.silu(self.f_intent_proj(raw_in))
         h_act_safe = torch.where(intent_valid.unsqueeze(-1), h_act, torch.ones_like(h_act))
         pe_int = self.pe_intent_10.to(device=dev, dtype=torch.float32).unsqueeze(0)
@@ -379,7 +407,7 @@ class AFv8PairedBridgeFlowModel(nn.Module):
         F_0: torch.Tensor,
         A_D_10: torch.Tensor,
         g_soft_10: torch.Tensor,
-        state_22: torch.Tensor,
+        state_cond: torch.Tensor,
         phase_bit: torch.Tensor,
         vis_valid: torch.Tensor,
         lang_kv_f: Tuple[torch.Tensor, torch.Tensor],
@@ -393,8 +421,10 @@ class AFv8PairedBridgeFlowModel(nn.Module):
         disable_action_live_kv: bool = False,
         disable_action_future_read: bool = False,
         action_lambda: Optional[torch.Tensor] = None,
+        g_cond_keep: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         B = int(F_s.shape[0])
+        S_a = int(A_t.shape[1])
         dev = F_s.device
         dev_type = "cuda" if dev.type == "cuda" else "cpu"
 
@@ -406,16 +436,21 @@ class AFv8PairedBridgeFlowModel(nn.Module):
             if pe_f is None:
                 pe_f = self.pe_future_zero.to(device=dev, dtype=torch.float32).unsqueeze(0).expand(B, -1, -1)
 
-            emb_s = sinusoidal_1d_fp64(s_tau.view(B), TAU_FOURIER_DIM)
-            emb_t = sinusoidal_1d_fp64(t_tau.view(B), TAU_FOURIER_DIM)
-            st_f = self.f_state_norm(state_22.to(torch.float32))
-            st_a = self.a_state_norm(state_22.to(torch.float32))
-            cond_raw_f = torch.cat([emb_s, emb_t, st_f, ph_f], dim=-1)
-            cond_raw_a = torch.cat([emb_s, emb_t, st_a, ph_f], dim=-1)
+            st_f = self.f_state_norm(state_cond.to(torch.float32))
+            st_a = self.a_state_norm(state_cond.to(torch.float32))
+            if bool(self.cfg.single_tau_cond):
+                emb_tau = sinusoidal_1d_fp64(t_tau.view(B), TAU_FOURIER_DIM)
+                cond_raw_f = torch.cat([emb_tau, st_f, ph_f], dim=-1)
+                cond_raw_a = torch.cat([emb_tau, st_a, ph_f], dim=-1)
+            else:
+                emb_s = sinusoidal_1d_fp64(s_tau.view(B), TAU_FOURIER_DIM)
+                emb_t = sinusoidal_1d_fp64(t_tau.view(B), TAU_FOURIER_DIM)
+                cond_raw_f = torch.cat([emb_s, emb_t, st_f, ph_f], dim=-1)
+                cond_raw_a = torch.cat([emb_s, emb_t, st_a, ph_f], dim=-1)
 
             lam_feat: Optional[torch.Tensor] = None
             if self.cfg.action_lambda_cond:
-                if self.cfg.action_lambda_emb_mode in ("gated_log2", "t_log2"):
+                if self.cfg.action_lambda_emb_mode in ("bell_log2", "gated_log2", "t_log2"):
                     if action_lambda is None:
                         lam_safe = torch.ones((B,), device=dev, dtype=torch.float32)
                     else:
@@ -424,11 +459,12 @@ class AFv8PairedBridgeFlowModel(nn.Module):
                         if (not torch.isfinite(lam_safe).all()) or bool((lam_safe <= 0.0).any().item()):
                             raise ValueError(f"{self.cfg.action_lambda_emb_mode} requires finite action_lambda > 0!")
                     t_f = t_tau.to(device=dev, dtype=torch.float32).reshape(B)
-                    t_gate = (
-                        t_f.clamp(0.0, 1.0)
-                        if self.cfg.action_lambda_emb_mode == "t_log2"
-                        else (8.0 * t_f).clamp(0.0, 1.0)
-                    )
+                    if self.cfg.action_lambda_emb_mode == "bell_log2":
+                        t_gate = (8.0 * t_f).clamp(0.0, 1.0) * (1.0 - t_f).clamp(0.0, 1.0)
+                    elif self.cfg.action_lambda_emb_mode == "t_log2":
+                        t_gate = t_f.clamp(0.0, 1.0)
+                    else:
+                        t_gate = (8.0 * t_f).clamp(0.0, 1.0)
                     lam_feat = (t_gate * torch.log2(lam_safe)).view(B, 1)
                 else:
                     if action_lambda is None:
@@ -459,18 +495,56 @@ class AFv8PairedBridgeFlowModel(nn.Module):
             )
 
             if f_intent_kv is None and self.f_intent_kv is not None:
-                f_intent_kv = self.precompute_future_intent_kv(A_D_10, g_soft_10, ph_f)
+                f_intent_kv = self.precompute_future_intent_kv(A_D_10, g_soft_10, ph_f, g_cond_keep=g_cond_keep)
 
-            ad_active = torch.where(is_p5[:, None, None], A_D_10[:, SUFFIX_LEN:, :], A_D_10[:, :SUFFIX_LEN, :]).to(torch.float32)
-            gs_active = torch.where(is_p5[:, None], g_soft_10[:, SUFFIX_LEN:], g_soft_10[:, :SUFFIX_LEN]).to(torch.float32)
             pe_a10 = self.pe_action_10.to(device=dev, dtype=torch.float32)
-            pe_a_active = torch.where(
-                is_p5[:, None, None],
-                pe_a10[SUFFIX_LEN:, :].unsqueeze(0),
-                pe_a10[:SUFFIX_LEN, :].unsqueeze(0),
-            )
-            a_in = torch.cat([A_t, ad_active], dim=-1)
-            h_a = self.a_in_proj(a_in) + gs_active.unsqueeze(-1) * self.grip_plan_emb_A.view(1, 1, -1) + pe_a_active
+            slot_valid: Optional[torch.Tensor] = None
+            if bool(self.cfg.dual_horizon_10_5):
+                if S_a == HORIZON:
+                    slot_idx = torch.arange(HORIZON, device=dev).unsqueeze(0)
+                    slot_valid = (~is_p5[:, None]) | (slot_idx >= SUFFIX_LEN)
+                    A_t_s = torch.where(slot_valid.unsqueeze(-1), A_t, torch.zeros_like(A_t))
+                    ad_active = torch.where(slot_valid.unsqueeze(-1), A_D_10.to(torch.float32), torch.zeros_like(A_D_10, dtype=torch.float32))
+                    gs_active = torch.where(slot_valid, g_soft_10.to(torch.float32), torch.zeros_like(g_soft_10, dtype=torch.float32))
+                    pe_a_active = pe_a10.unsqueeze(0)
+                elif S_a == SUFFIX_LEN:
+                    if (not torch.compiler.is_compiling()) and (not bool(is_p5.all().item())):
+                        raise ValueError("dual_horizon_10_5 native 5-slot forward requires all rows to be phase p5 (phase_bit=1)!")
+                    A_t_s = A_t
+                    ad_active = A_D_10[:, SUFFIX_LEN:, :].to(torch.float32)
+                    gs_active = g_soft_10[:, SUFFIX_LEN:].to(torch.float32)
+                    pe_a_active = pe_a10[SUFFIX_LEN:, :].unsqueeze(0)
+                else:
+                    raise ValueError(f"dual_horizon_10_5 expects A_t length 10 or 5, got {S_a}")
+            else:
+                A_t_s = A_t
+                ad_active = torch.where(is_p5[:, None, None], A_D_10[:, SUFFIX_LEN:, :], A_D_10[:, :SUFFIX_LEN, :]).to(torch.float32)
+                gs_active = torch.where(is_p5[:, None], g_soft_10[:, SUFFIX_LEN:], g_soft_10[:, :SUFFIX_LEN]).to(torch.float32)
+                pe_a_active = torch.where(
+                    is_p5[:, None, None],
+                    pe_a10[SUFFIX_LEN:, :].unsqueeze(0),
+                    pe_a10[:SUFFIX_LEN, :].unsqueeze(0),
+                )
+
+            a_in = torch.cat([A_t_s, ad_active], dim=-1)
+            if self.a_grip_plan_proj is not None:
+                g_unc_a = 1.0 - gs_active.abs()
+                if slot_valid is not None:
+                    g_unc_a = torch.where(slot_valid, g_unc_a, torch.zeros_like(g_unc_a))
+                if g_cond_keep is not None:
+                    gk_a = g_cond_keep.to(device=dev, dtype=torch.bool).reshape(B, 1)
+                    gs_active = torch.where(gk_a, gs_active, torch.zeros_like(gs_active))
+                    g_unc_a = torch.where(gk_a, g_unc_a, torch.zeros_like(g_unc_a))
+                grip_emb = self.a_grip_plan_proj(torch.stack([gs_active, g_unc_a], dim=-1))
+            else:
+                assert self.grip_plan_emb_A is not None
+                if g_cond_keep is not None:
+                    gk_a = g_cond_keep.to(device=dev, dtype=torch.bool).reshape(B, 1)
+                    gs_active = torch.where(gk_a, gs_active, torch.zeros_like(gs_active))
+                grip_emb = gs_active.unsqueeze(-1) * self.grip_plan_emb_A.view(1, 1, -1)
+            h_a = self.a_in_proj(a_in) + grip_emb + pe_a_active
+            if slot_valid is not None:
+                h_a = torch.where(slot_valid.unsqueeze(-1), h_a, torch.zeros_like(h_a))
 
             a_c = self.a_cond_mlp(cond_raw_a)
             mod_a = (
@@ -489,7 +563,7 @@ class AFv8PairedBridgeFlowModel(nn.Module):
 
                 attn_f = (
                     _safe_sdpa_group(q_f, k_f, v_f, vis_valid)
-                    + _safe_sdpa_group(q_f, k_a.detach(), v_a.detach(), None)
+                    + _safe_sdpa_group(q_f, k_a.detach(), v_a.detach(), slot_valid)
                     + _safe_sdpa_group(q_f, kl_f, vl_f, lang_valid_f)
                 )
                 if f_intent_kv is not None:
@@ -497,16 +571,20 @@ class AFv8PairedBridgeFlowModel(nn.Module):
                 h_f = self.future_blocks[l_idx].finish_layer(h_f, attn_f, post_f)
                 h_f = torch.where(vv3, h_f, torch.zeros_like(h_f))
 
-                attn_a = _safe_sdpa_group(q_a, k_a, v_a, None) + _safe_sdpa_group(q_a, kl_a, vl_a, lang_valid_a)
+                attn_a = _safe_sdpa_group(q_a, k_a, v_a, slot_valid) + _safe_sdpa_group(q_a, kl_a, vl_a, lang_valid_a)
                 if not disable_action_future_read:
                     attn_a = attn_a + _safe_sdpa_group(q_a, k_f.detach(), v_f.detach(), vis_valid)
                 if (a_live_vis_kv is not None) and (not disable_action_live_kv):
                     attn_a = attn_a + _safe_sdpa_group(q_a, a_live_vis_kv[0], a_live_vis_kv[1], vis_valid)
                 h_a = self.action_blocks[l_idx].finish_layer(h_a, attn_a, post_a)
+                if slot_valid is not None:
+                    h_a = torch.where(slot_valid.unsqueeze(-1), h_a, torch.zeros_like(h_a))
 
             v_F = self.future_head(self.future_out_norm(h_f))
             v_F = torch.where(vv3, v_F, torch.zeros_like(v_F))
             v_A = self.action_head(self.action_out_norm(h_a))
+            if slot_valid is not None:
+                v_A = torch.where(slot_valid.unsqueeze(-1), v_A, torch.zeros_like(v_A))
             return v_F, v_A
 
     @torch.no_grad()
@@ -517,7 +595,7 @@ class AFv8PairedBridgeFlowModel(nn.Module):
         A_D_10: torch.Tensor,
         p_open_10: torch.Tensor,
         Z_cur: torch.Tensor,
-        state_22: torch.Tensor,
+        state_cond: torch.Tensor,
         phase_bit: Union[float, int, torch.Tensor],
         lang_kv_f: Tuple[torch.Tensor, torch.Tensor],
         lang_kv_a: Tuple[torch.Tensor, torch.Tensor],
@@ -533,6 +611,7 @@ class AFv8PairedBridgeFlowModel(nn.Module):
         disable_action_live_kv: bool = False,
         disable_action_future_read: bool = False,
         vis_valid: Optional[torch.Tensor] = None,
+        pe_f: Optional[torch.Tensor] = None,
         f_static_f0: Optional[torch.Tensor] = None,
         action_lambda: Optional[torch.Tensor] = None,
         noise_scale_A_tensor: Optional[torch.Tensor] = None,
@@ -564,14 +643,33 @@ class AFv8PairedBridgeFlowModel(nn.Module):
         with torch.autocast(dev_type, enabled=False):
             if vis_valid is None:
                 vis_valid = torch.ones((B, DINO_TOTAL_TOKENS), device=dev, dtype=torch.bool)
+            slot_v: Optional[torch.Tensor] = None
             if isinstance(phase_bit, torch.Tensor):
                 ph_t = phase_bit.to(device=dev, dtype=torch.float32).reshape(B)
+                is_p5 = ph_t > 0.5
+                if bool(self.cfg.dual_horizon_10_5):
+                    if bool(is_p5.all().item()):
+                        A_D_active = A_D_10[:, SUFFIX_LEN:, :]
+                    elif not bool(is_p5.any().item()):
+                        A_D_active = A_D_10
+                    else:
+                        slot_idx = torch.arange(HORIZON, device=dev).unsqueeze(0)
+                        slot_v = (~is_p5[:, None]) | (slot_idx >= SUFFIX_LEN)
+                        A_D_active = torch.where(slot_v.unsqueeze(-1), A_D_10, torch.zeros_like(A_D_10))
+                else:
+                    A_D_active = torch.where(is_p5[:, None, None], A_D_10[:, SUFFIX_LEN:, :], A_D_10[:, :SUFFIX_LEN, :])
             else:
-                ph_t = torch.full((B,), float(phase_bit), device=dev, dtype=torch.float32)
-            is_p5 = ph_t > 0.5
+                ph_val = float(phase_bit)
+                ph_t = torch.full((B,), ph_val, device=dev, dtype=torch.float32)
+                if bool(self.cfg.dual_horizon_10_5):
+                    A_D_active = A_D_10[:, SUFFIX_LEN:, :] if ph_val > 0.5 else A_D_10
+                else:
+                    A_D_active = A_D_10[:, SUFFIX_LEN:, :] if ph_val > 0.5 else A_D_10[:, :SUFFIX_LEN, :]
             g_soft_10 = compute_soft_grip_from_p_open(p_open_10.to(device=dev))
-            A_D_active = torch.where(is_p5[:, None, None], A_D_10[:, SUFFIX_LEN:, :], A_D_10[:, :SUFFIX_LEN, :])
-            pe_f = self.pe_future_zero.to(device=dev, dtype=torch.float32).unsqueeze(0).expand(B, -1, -1)
+            if pe_f is None:
+                pe_f_eff = self.pe_future_zero.to(device=dev, dtype=torch.float32).unsqueeze(0).expand(B, -1, -1)
+            else:
+                pe_f_eff = pe_f.to(device=dev, dtype=torch.float32)
 
             vv3 = vis_valid.unsqueeze(-1)
             Z_cur_s = torch.where(vv3, Z_cur.to(torch.float32), torch.zeros_like(Z_cur, dtype=torch.float32))
@@ -580,7 +678,7 @@ class AFv8PairedBridgeFlowModel(nn.Module):
                 f_static_ctx = self.f_proj_zcur(Z_cur_s) + self.f_proj_f0(F_0_s)
             else:
                 f_static_ctx = self.f_proj_zcur(Z_cur_s) + torch.where(vv3, f_static_f0.to(torch.float32), torch.zeros_like(Z_cur_s))
-            a_live_vis_kv = self.precompute_action_live_vis_kv(Z_cur_s, vis_valid, pe_f)
+            a_live_vis_kv = self.precompute_action_live_vis_kv(Z_cur_s, vis_valid, pe_f_eff)
             f_intent_kv = self.precompute_future_intent_kv(A_D_10, g_soft_10, ph_t)
 
             F_cur = F_0_s
@@ -590,22 +688,34 @@ class AFv8PairedBridgeFlowModel(nn.Module):
 
             A_cur_64 = A_D_active.to(torch.float64)
             if eps_A is not None:
+                if tuple(eps_A.shape) != tuple(A_D_active.shape):
+                    raise ValueError(f"eps_A shape {tuple(eps_A.shape)} != active A_D shape {tuple(A_D_active.shape)}!")
                 if noise_scale_A_tensor is not None:
-                    sig_a64 = self.sigma_a_vec.to(device=dev, dtype=torch.float64).view(1, 1, MOTION_DIM) * noise_scale_A_tensor.to(device=dev, dtype=torch.float64).view(1, 1, 1)
+                    nsa_t = noise_scale_A_tensor.to(device=dev, dtype=torch.float64)
+                    if nsa_t.numel() == 1:
+                        nsa_b = nsa_t.view(1, 1, 1)
+                    elif nsa_t.numel() == B:
+                        nsa_b = nsa_t.view(B, 1, 1)
+                    else:
+                        raise ValueError(f"noise_scale_A_tensor numel={nsa_t.numel()} incompatible with B={B}!")
+                    sig_a64 = self.sigma_a_vec.to(device=dev, dtype=torch.float64).view(1, 1, MOTION_DIM) * nsa_b
                     A_cur_64 = A_cur_64 + sig_a64 * eps_A.to(device=dev, dtype=torch.float64)
                 elif noise_scale_A > 0.0:
                     sig_a64 = self.sigma_a_vec.to(device=dev, dtype=torch.float64).view(1, 1, MOTION_DIM) * float(noise_scale_A)
                     A_cur_64 = A_cur_64 + sig_a64 * eps_A.to(device=dev, dtype=torch.float64)
+            if slot_v is not None:
+                A_cur_64 = torch.where(slot_v.unsqueeze(-1), A_cur_64, torch.zeros_like(A_cur_64))
 
             lam_t_eff: Optional[torch.Tensor] = None
             if self.cfg.action_lambda_cond:
                 if action_lambda is not None:
                     lam_t_eff = action_lambda.to(device=dev, dtype=torch.float32).reshape(B)
                 elif noise_scale_A_tensor is not None:
-                    lam_t_eff = noise_scale_A_tensor.to(device=dev, dtype=torch.float32).reshape(1).expand(B)
+                    nsa_f = noise_scale_A_tensor.to(device=dev, dtype=torch.float32)
+                    lam_t_eff = nsa_f.reshape(1).expand(B) if nsa_f.numel() == 1 else nsa_f.reshape(B)
                 else:
                     lam_t_eff = torch.full((B,), float(noise_scale_A), device=dev, dtype=torch.float32)
-                if (not torch.compiler.is_compiling()) and self.cfg.action_lambda_emb_mode in ("gated_log2", "t_log2"):
+                if (not torch.compiler.is_compiling()) and self.cfg.action_lambda_emb_mode in ("bell_log2", "gated_log2", "t_log2"):
                     if (not torch.isfinite(lam_t_eff).all()) or bool((lam_t_eff <= 0.0).any().item()):
                         raise ValueError(f"{self.cfg.action_lambda_emb_mode} sample_coupled_ode requires strictly positive action_lambda > 0!")
 
@@ -620,14 +730,14 @@ class AFv8PairedBridgeFlowModel(nn.Module):
                     F_0=F_0_s,
                     A_D_10=A_D_10,
                     g_soft_10=g_soft_10,
-                    state_22=state_22,
+                    state_cond=state_cond,
                     phase_bit=ph_t,
                     vis_valid=vis_valid,
                     lang_kv_f=lang_kv_f,
                     lang_kv_a=lang_kv_a,
                     lang_valid_f=lang_valid,
                     lang_valid_a=lang_valid,
-                    pe_f=pe_f,
+                    pe_f=pe_f_eff,
                     a_live_vis_kv=a_live_vis_kv,
                     f_intent_kv=f_intent_kv,
                     f_static_ctx=f_static_ctx,

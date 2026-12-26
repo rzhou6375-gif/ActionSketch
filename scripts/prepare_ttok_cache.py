@@ -582,8 +582,8 @@ def extract_uD_cache_ddp(
             if not read_fp.is_file() or _sha256_file_chunked(read_fp) != exp_sha:
                 raise ValueError(f"Reference planner cache file {fn} failed SHA-256 verification!")
     dist.barrier()
-    if ref_manifest.get("grip_hard_decode") != "logits_argmax_ge8":
-        raise ValueError(f"Reference planner cache grip_hard_decode={ref_manifest.get('grip_hard_decode')!r} != 'logits_argmax_ge8'")
+    if ref_manifest.get("grip_hard_decode") != "p64_ge_0p5":
+        raise ValueError(f"Reference planner cache grip_hard_decode={ref_manifest.get('grip_hard_decode')!r} != 'p64_ge_0p5'")
     ref_sig_sha = ref_manifest.get("row_sig_sha256")
     ref_det = ref_manifest.get("deterministic")
     ref_cmp = ref_manifest.get("compile_blocks")
@@ -607,7 +607,7 @@ def extract_uD_cache_ddp(
         "ref_deterministic": ref_det,
         "ref_compile_blocks": ref_cmp,
         "ref_batch_size": ref_bsz,
-        "ref_grip_hard_decode": "logits_argmax_ge8",
+        "ref_grip_hard_decode": "p64_ge_0p5",
         "world_size": int(world_size),
         "batch_per_gpu": int(batch_per_gpu),
         "compile_planner": bool(compile_planner),

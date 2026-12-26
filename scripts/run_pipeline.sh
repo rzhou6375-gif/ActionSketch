@@ -290,7 +290,7 @@ else
     PRUNE_AF_INTERMEDIATE="${PRUNE_AF_INTERMEDIATE:-1}"
 fi
 ALLOW_STAGE3_BEST_ON_MISS="${ALLOW_STAGE3_BEST_ON_MISS:-1}"
-ALLOW_P5ONLY_FALLBACK="${ALLOW_P5ONLY_FALLBACK:-1}"
+ALLOW_P5ONLY_FALLBACK="${ALLOW_P5ONLY_FALLBACK:-0}"
 ALLOW_NON_8GPU="${ALLOW_NON_8GPU:-0}"
 CLUSTER_ROLE="${CLUSTER_ROLE:-auto}"
 AUTO_SETUP_UV="${AUTO_SETUP_UV:-0}"
@@ -932,6 +932,7 @@ run_baselines_phase() {
         fi
     elif [ "${_DO_BASE_TRAIN_ONLY}" = "1" ]; then
         BASE_PACKS_DST="${EFF_CHAIN_WORK_ROOT}/baselines_work/${BASE_TAG}/packs"
+        _PACKS_START_MARK="${BASE_PACKS_DST}/.packs_assembled_${BASELINE_RC_MODE}_${BASELINE_RC_ACTION_MODE}.started"
         _PACKS_DONE_MARK="${BASE_PACKS_DST}/.packs_assembled_${BASELINE_RC_MODE}_${BASELINE_RC_ACTION_MODE}.done"
         _PACKS_FAIL_MARK="${BASE_PACKS_DST}/.packs_assembled_${BASELINE_RC_MODE}_${BASELINE_RC_ACTION_MODE}.failed"
         _EXPECTED_RC_DIM="${BASELINE_RC_ACTION_MODE%d}"
@@ -1019,18 +1020,19 @@ run_baselines_phase() {
                     if [ "${_IS_PRIMARY_NODE}" = "1" ]; then
                         mkdir -p "${BASE_PACKS_DST}"
                         rm -f "${_PACKS_FAIL_MARK}" "${_PACKS_DONE_MARK}" 2>/dev/null || true
+                        printf '%s %s %s\n' "${BASE_TAG}" "${HOST_TAG}" "$$" > "${_PACKS_START_MARK}.tmp" && mv -f "${_PACKS_START_MARK}.tmp" "${_PACKS_START_MARK}"
                         log_msg "[PREFLIGHT] Primary node assembling zero-EGL pre-rendered baseline packs from ${_FOUND_ARCH} -> ${BASE_PACKS_DST} (rc_action_mode=${BASELINE_RC_ACTION_MODE})..."
                         if ! (cd "${REPO_DIR}/baselines" && env -u PYTHONPATH PYTHONNOUSERSITE=1 "${REPO_DIR}/baselines/.venv_train/bin/python" -Bu -m scripts.assemble_packs \
                             --archive-root "${_FOUND_ARCH}" \
                             --out-root "${BASE_PACKS_DST}" \
                             --rc-mode "${BASELINE_RC_MODE}" \
                             --rc-action-mode "${BASELINE_RC_ACTION_MODE}") 2>&1 | tee -a "${MASTER_LOG}"; then
-                            touch "${_PACKS_FAIL_MARK}" 2>/dev/null || true
+                            printf '%s %s %s\n' "${BASE_TAG}" "${HOST_TAG}" "$$" > "${_PACKS_FAIL_MARK}.tmp" && mv -f "${_PACKS_FAIL_MARK}.tmp" "${_PACKS_FAIL_MARK}"
                             log_msg "[ERROR] Primary baseline pack assembly failed."
                             exit 1
                         fi
                         if ! _packs_all_ready "${BASE_PACKS_DST}"; then
-                            touch "${_PACKS_FAIL_MARK}" 2>/dev/null || true
+                            printf '%s %s %s\n' "${BASE_TAG}" "${HOST_TAG}" "$$" > "${_PACKS_FAIL_MARK}.tmp" && mv -f "${_PACKS_FAIL_MARK}.tmp" "${_PACKS_FAIL_MARK}"
                             log_msg "[ERROR] Assembled packs incomplete under ${BASE_PACKS_DST} (expected all 12 MG12 + ${BASELINE_RC_MODE} action_dim=${_EXPECTED_RC_DIM})."
                             exit 1
                         fi
@@ -1042,7 +1044,8 @@ run_baselines_phase() {
                         while ! { [ -f "${_PACKS_DONE_MARK}" ] && _packs_all_ready "${BASE_PACKS_DST}"; }; do
                             if [ -f "${_PACKS_FAIL_MARK}" ]; then
                                 _fail_mt="$(stat -c %Y "${_PACKS_FAIL_MARK}" 2>/dev/null || echo 0)"
-                                if [ "${_WAIT_START_S}" -le 0 ] || [ "${_fail_mt}" -ge $((_WAIT_START_S - 60)) ]; then
+                                _start_mt="$(stat -c %Y "${_PACKS_START_MARK}" 2>/dev/null || echo 0)"
+                                if [ "${_WAIT_START_S}" -le 0 ] || [ "${_fail_mt}" -ge "${_WAIT_START_S}" ] || { [ "${_wait_pk}" -ge 30 ] && [ "${_fail_mt}" -ge "${_start_mt}" ]; }; then
                                     log_msg "[ERROR] Primary node failed baseline pack assembly (${_PACKS_FAIL_MARK}); aborting helper."
                                     exit 1
                                 fi

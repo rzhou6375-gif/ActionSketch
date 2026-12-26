@@ -55,12 +55,16 @@ from actionsketch.gripper import (
     AFv8GripperConfig,
     AFv8GripperRefiner,
     GRIPPER_SCHEMA_VERSION_V2,
+    GRIPPER_SCHEMA_VERSION_V3,
     GripperDualPhaseLossWrapper,
     SEED_ALGO_VERSION_V2,
+    SEED_ALGO_VERSION_V3,
     build_af_ode_contract_v2_for_gripper,
+    build_af_ode_contract_v3_online_for_gripper,
     build_gripper_optimizer_param_groups,
     compute_ell_g_prior_from_p_open_fp64,
     decode_grip5_anchored_fp64,
+    decode_grip_exec5_unanchored_fp64,
     select_gripper_v2_fixed_dp_gate,
     validate_af_ckpt_for_dual_phase_p0,
     validate_af_ckpt_for_paired_p5,
@@ -70,14 +74,18 @@ from actionsketch.model import AFv8Config, AFv8PairedBridgeFlowModel, EMAModelFp
 from actionsketch.schema import (
     DINO_TOTAL_TOKENS,
     DINO_VIEW_TOKENS,
+    HORIZON,
+    MOTION_DIM,
     ODE_GRIDS_V8,
     OptionalWandbLogger,
     SCHEMA_SHA256_V8,
-    encode_state22_fp64_to_fp32,
+    SUFFIX_LEN,
+    build_batched_shifted_2d_pe_fp32,
+    encode_state19_fp64_to_fp32,
     enforce_no_tf32_strict,
     extract_open_frac_fp64_to_fp32,
 )
-from actionsketch.ttok import load_frozen_ttok
+from actionsketch.ttok import load_frozen_ttok, warp_dino_grid_subpatch_fp32
 from actionsketch.frontends import (
     DEFAULT_CALVIN_STATS_PATH,
     DEFAULT_DINOV3_DIR,
@@ -441,7 +449,7 @@ def sample_frozen_af_phase_endpoints(
 
     if phase == 0:
         Z_cur = z0_clean
-        st22 = encode_state22_fp64_to_fp32(
+        st19 = encode_state19_fp64_to_fp32(
             state7_cur=batch["state7_t0_f64"].to(device, non_blocking=True),
             state7_cur_valid=batch["state7_t0_valid"].to(device, non_blocking=True),
             state7_prev5=batch["state7_t0_prev5_f64"].to(device, non_blocking=True),
@@ -451,7 +459,7 @@ def sample_frozen_af_phase_endpoints(
         ph_val = 0.0
     else:
         Z_cur = z5_clean
-        st22 = encode_state22_fp64_to_fp32(
+        st19 = encode_state19_fp64_to_fp32(
             state7_cur=batch["state7_t5_f64"].to(device, non_blocking=True),
             state7_cur_valid=batch["state7_t5_valid"].to(device, non_blocking=True),
             state7_prev5=batch["state7_t0_f64"].to(device, non_blocking=True),
@@ -463,8 +471,9 @@ def sample_frozen_af_phase_endpoints(
     lkv_f, lkv_a = precomputed_lang_kv if precomputed_lang_kv is not None else af_model.encode_lang_kv_pair(wte_clean, instr_valid)
 
     win_ids = batch["window_idx"].tolist()
+    act_len = HORIZON if (phase == 0 and bool(getattr(af_model.cfg, "dual_horizon_10_5", False))) else SUFFIX_LEN
     eps_F = torch.empty((B, DINO_TOTAL_TOKENS, 768), device=device, dtype=torch.float32)
-    eps_A = torch.empty((B, 5, 6), device=device, dtype=torch.float32)
+    eps_A = torch.empty((B, act_len, MOTION_DIM), device=device, dtype=torch.float32)
     for i, wi in enumerate(win_ids):
         sf, sa = compute_v2_ode_seeds(
             int(wi), phase=phase, epoch=epoch, split_role=split_role, base_seed=base_seed, n_total_windows=n_total_windows
@@ -472,14 +481,14 @@ def sample_frozen_af_phase_endpoints(
         gf = torch.Generator(device=device).manual_seed(sf)
         ga = torch.Generator(device=device).manual_seed(sa)
         eps_F[i] = torch.randn((DINO_TOTAL_TOKENS, 768), device=device, dtype=torch.float32, generator=gf)
-        eps_A[i] = torch.randn((5, 6), device=device, dtype=torch.float32, generator=ga)
+        eps_A[i] = torch.randn((act_len, MOTION_DIM), device=device, dtype=torch.float32, generator=ga)
 
     eff_ns_f = 0.0 if (phase == 0 and p0_zero_noise) else float(noise_scale_f)
     eff_ns_a = 0.0 if (phase == 0 and p0_zero_noise) else float(noise_scale_a)
     ns_a_t64 = torch.full((1,), eff_ns_a, device=device, dtype=torch.float64)
 
     F_end, A_ode64 = af_model.sample_coupled_ode(
-        F_0=F0, A_D_10=A_D_10, p_open_10=p_open_10, Z_cur=Z_cur, state_22=st22, phase_bit=ph_val,
+        F_0=F0, A_D_10=A_D_10, p_open_10=p_open_10, Z_cur=Z_cur, state_cond=st19, phase_bit=ph_val,
         lang_kv_f=lkv_f, lang_kv_a=lkv_a, lang_valid=instr_valid,
         eps_F=eps_F, eps_A=eps_A, ode_grid=ode_grid, ode_solver=ode_solver,
         res_alpha=1.0, noise_scale_F=eff_ns_f, noise_scale_A=1.0, noise_scale_A_tensor=ns_a_t64,
@@ -488,7 +497,7 @@ def sample_frozen_af_phase_endpoints(
         raise FloatingPointError(f"Non-finite ODE output on phase={phase}!")
     if int(antithetic_samples) == 2:
         F_m, A_m = af_model.sample_coupled_ode(
-            F_0=F0, A_D_10=A_D_10, p_open_10=p_open_10, Z_cur=Z_cur, state_22=st22, phase_bit=ph_val,
+            F_0=F0, A_D_10=A_D_10, p_open_10=p_open_10, Z_cur=Z_cur, state_cond=st19, phase_bit=ph_val,
             lang_kv_f=lkv_f, lang_kv_a=lkv_a, lang_valid=instr_valid,
             eps_F=-eps_F, eps_A=-eps_A, ode_grid=ode_grid, ode_solver=ode_solver,
             res_alpha=1.0, noise_scale_F=eff_ns_f, noise_scale_A=1.0, noise_scale_A_tensor=ns_a_t64,
@@ -496,6 +505,8 @@ def sample_frozen_af_phase_endpoints(
         if not (torch.isfinite(F_m).all() and torch.isfinite(A_m).all()):
             raise FloatingPointError(f"Non-finite antithetic (-eps) output on phase={phase}!")
         A_ode64 = 0.5 * (A_ode64 + A_m)
+    if phase == 0 and int(A_ode64.shape[1]) == HORIZON:
+        A_ode64 = A_ode64[:, :SUFFIX_LEN, :]
 
     if abs(float(res_alpha) - 1.0) > 1e-12:
         ad64 = A_D.to(torch.float64)
@@ -1112,6 +1123,483 @@ def evaluate_dual_phase_holdout_v2(
     }
 
 
+@torch.no_grad()
+def online_frozen_af_dual_phase_step(
+    af_model: AFv8PairedBridgeFlowModel,
+    ttok: torch.nn.Module,
+    *,
+    z0_a: torch.Tensor,
+    z5_a: torch.Tensor,
+    dy_s0: torch.Tensor,
+    dx_s0: torch.Tensor,
+    dy_w0: torch.Tensor,
+    dx_w0: torch.Tensor,
+    dy_s5: torch.Tensor,
+    dx_s5: torch.Tensor,
+    dy_w5: torch.Tensor,
+    dx_w5: torch.Tensor,
+    batch: Dict[str, torch.Tensor],
+    wte: torch.Tensor,
+    instr_valid: torch.Tensor,
+    ode_grid: Tuple[float, ...],
+    ode_solver: str,
+    noise_scale_f: float,
+    ns_a_0_t64: torch.Tensor,
+    ns_a_5_t64: torch.Tensor,
+    refine_p0: bool,
+    refine_p5: bool,
+    antithetic_samples: int,
+    rng_ode0: torch.Generator,
+    rng_ode5: torch.Generator,
+    device: torch.device,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    B = int(z0_a.shape[0])
+    A_D_10 = batch["A_D_10"].to(device, non_blocking=True)
+    p_open_10 = batch["p_open_10"].to(device, non_blocking=True)
+    dual_h = bool(getattr(af_model.cfg, "dual_horizon_10_5", False))
+    ad0_full = A_D_10 if dual_h else batch["A_D_0"].to(device, non_blocking=True)
+    ad5 = batch["A_D_5"].to(device, non_blocking=True)
+
+    if af_model.cfg.route_mode == "route2_z5":
+        F0_p0 = z0_a
+        F0_p5 = z5_a
+    elif af_model.cfg.route_mode == "route1_ttok":
+        F0_raw = ttok.lift_from_u(batch["u_D"].to(device, non_blocking=True))
+        F0_p0 = warp_dino_grid_subpatch_fp32(F0_raw, dy_s0, dx_s0, dy_w0, dx_w0)
+        F0_p5 = warp_dino_grid_subpatch_fp32(F0_raw, dy_s5, dx_s5, dy_w5, dx_w5)
+    elif af_model.cfg.route_mode == "route1_delta":
+        has_shift = (
+            float(dy_s0.abs().max().item()) > 0.0
+            or float(dx_s0.abs().max().item()) > 0.0
+            or float(dy_w0.abs().max().item()) > 0.0
+            or float(dx_w0.abs().max().item()) > 0.0
+            or float(dy_s5.abs().max().item()) > 0.0
+            or float(dx_s5.abs().max().item()) > 0.0
+            or float(dy_w5.abs().max().item()) > 0.0
+            or float(dx_w5.abs().max().item()) > 0.0
+        )
+        if has_shift:
+            raise ValueError("U3-Online with route1_delta requires zero shift or route1_ttok/route2_z5!")
+        F0_d = ttok.lift_from_u(batch["u_D"].to(device, non_blocking=True)) - ttok.lift_from_hard_vq(batch["cur_vq"].to(device, non_blocking=True))
+        F0_p0 = z0_a + F0_d
+        F0_p5 = z0_a + F0_d
+    else:
+        raise ValueError(f"Unknown route_mode={af_model.cfg.route_mode!r}")
+
+    pe_f0 = build_batched_shifted_2d_pe_fp32(dy_s0, dx_s0, dy_w0, dx_w0, af_model.cfg.d_future, base_pe_zero=af_model.pe_future_zero)
+    pe_f5 = build_batched_shifted_2d_pe_fp32(dy_s5, dx_s5, dy_w5, dx_w5, af_model.cfg.d_future, base_pe_zero=af_model.pe_future_zero)
+    lkv_f, lkv_a = af_model.encode_lang_kv_pair(wte, instr_valid)
+
+    if refine_p0:
+        st19_0 = encode_state19_fp64_to_fp32(
+            state7_cur=batch["state7_t0_f64"].to(device, non_blocking=True),
+            state7_cur_valid=batch["state7_t0_valid"].to(device, non_blocking=True),
+            state7_prev5=batch["state7_t0_prev5_f64"].to(device, non_blocking=True),
+            state7_prev5_valid=batch["state7_t0_prev5_valid"].to(device, non_blocking=True),
+            has_prev5=batch["has_t0_prev5"].to(device, non_blocking=True),
+        )
+        eps_F0 = torch.randn((B, DINO_TOTAL_TOKENS, 768), device=device, dtype=torch.float32, generator=rng_ode0)
+        eps_A0 = torch.randn((B, int(ad0_full.shape[1]), MOTION_DIM), device=device, dtype=torch.float32, generator=rng_ode0)
+        f0_end, ae0_ode64 = af_model.sample_coupled_ode(
+            F_0=F0_p0, A_D_10=A_D_10, p_open_10=p_open_10, Z_cur=z0_a, state_cond=st19_0, phase_bit=0.0,
+            lang_kv_f=lkv_f, lang_kv_a=lkv_a, lang_valid=instr_valid,
+            eps_F=eps_F0, eps_A=eps_A0, ode_grid=ode_grid, ode_solver=ode_solver,
+            res_alpha=1.0, noise_scale_F=float(noise_scale_f), noise_scale_A=1.0,
+            pe_f=pe_f0, noise_scale_A_tensor=ns_a_0_t64,
+        )
+        if not (torch.isfinite(f0_end).all() and torch.isfinite(ae0_ode64).all()):
+            raise FloatingPointError("Non-finite U3-Online ODE output on p=0!")
+        if int(antithetic_samples) == 2:
+            f0_m, ae0_m = af_model.sample_coupled_ode(
+                F_0=F0_p0, A_D_10=A_D_10, p_open_10=p_open_10, Z_cur=z0_a, state_cond=st19_0, phase_bit=0.0,
+                lang_kv_f=lkv_f, lang_kv_a=lkv_a, lang_valid=instr_valid,
+                eps_F=-eps_F0, eps_A=-eps_A0, ode_grid=ode_grid, ode_solver=ode_solver,
+                res_alpha=1.0, noise_scale_F=float(noise_scale_f), noise_scale_A=1.0,
+                pe_f=pe_f0, noise_scale_A_tensor=ns_a_0_t64,
+            )
+            if not (torch.isfinite(f0_m).all() and torch.isfinite(ae0_m).all()):
+                raise FloatingPointError("Non-finite U3-Online antithetic ODE output on p=0!")
+            ae0_ode64 = 0.5 * (ae0_ode64 + ae0_m)
+    else:
+        ae0_ode64 = ad0_full.to(torch.float64).contiguous()
+
+    if refine_p5:
+        st19_5 = encode_state19_fp64_to_fp32(
+            state7_cur=batch["state7_t5_f64"].to(device, non_blocking=True),
+            state7_cur_valid=batch["state7_t5_valid"].to(device, non_blocking=True),
+            state7_prev5=batch["state7_t0_f64"].to(device, non_blocking=True),
+            state7_prev5_valid=batch["state7_t0_valid"].to(device, non_blocking=True),
+            has_prev5=None,
+        )
+        eps_F5 = torch.randn((B, DINO_TOTAL_TOKENS, 768), device=device, dtype=torch.float32, generator=rng_ode5)
+        eps_A5 = torch.randn((B, SUFFIX_LEN, MOTION_DIM), device=device, dtype=torch.float32, generator=rng_ode5)
+        f5_end, ae5_ode64 = af_model.sample_coupled_ode(
+            F_0=F0_p5, A_D_10=A_D_10, p_open_10=p_open_10, Z_cur=z5_a, state_cond=st19_5, phase_bit=1.0,
+            lang_kv_f=lkv_f, lang_kv_a=lkv_a, lang_valid=instr_valid,
+            eps_F=eps_F5, eps_A=eps_A5, ode_grid=ode_grid, ode_solver=ode_solver,
+            res_alpha=1.0, noise_scale_F=float(noise_scale_f), noise_scale_A=1.0,
+            pe_f=pe_f5, noise_scale_A_tensor=ns_a_5_t64,
+        )
+        if not (torch.isfinite(f5_end).all() and torch.isfinite(ae5_ode64).all()):
+            raise FloatingPointError("Non-finite U3-Online ODE output on p=5!")
+        if int(antithetic_samples) == 2:
+            f5_m, ae5_m = af_model.sample_coupled_ode(
+                F_0=F0_p5, A_D_10=A_D_10, p_open_10=p_open_10, Z_cur=z5_a, state_cond=st19_5, phase_bit=1.0,
+                lang_kv_f=lkv_f, lang_kv_a=lkv_a, lang_valid=instr_valid,
+                eps_F=-eps_F5, eps_A=-eps_A5, ode_grid=ode_grid, ode_solver=ode_solver,
+                res_alpha=1.0, noise_scale_F=float(noise_scale_f), noise_scale_A=1.0,
+                pe_f=pe_f5, noise_scale_A_tensor=ns_a_5_t64,
+            )
+            if not (torch.isfinite(f5_m).all() and torch.isfinite(ae5_m).all()):
+                raise FloatingPointError("Non-finite U3-Online antithetic ODE output on p=5!")
+            ae5_ode64 = 0.5 * (ae5_ode64 + ae5_m)
+    else:
+        ae5_ode64 = ad5.to(torch.float64).contiguous()
+
+    return ae0_ode64.detach(), ae5_ode64.detach()
+
+
+def validate_u3_online_noise_scale_a(
+    noise_scale_a_p0: float,
+    noise_scale_a_p5: float,
+    *,
+    refine_p0: bool,
+    refine_p5: bool,
+    support: Tuple[float, ...] = (0.75, 1.0),
+) -> None:
+    if refine_p0 and (not any(abs(float(noise_scale_a_p0) - float(v)) <= 1e-9 for v in support)):
+        raise ValueError(f"--u3-online 1 requires --noise-scale-a-p0 in {support}, got {noise_scale_a_p0!r}!")
+    if refine_p5 and (not any(abs(float(noise_scale_a_p5) - float(v)) <= 1e-9 for v in support)):
+        raise ValueError(f"--u3-online 1 requires --noise-scale-a-p5 in {support}, got {noise_scale_a_p5!r}!")
+
+
+@torch.no_grad()
+def measure_clean_af_mae_u3_online(
+    af_model: AFv8PairedBridgeFlowModel,
+    dino: FrozenDINOv3FrontendV61,
+    ttok: torch.nn.Module,
+    store: CalvinV8TripleStore,
+    wte_gpu: torch.Tensor,
+    device: torch.device,
+    *,
+    win_indices: np.ndarray,
+    ode_grid: Tuple[float, ...],
+    ode_solver: str,
+    noise_scale_f: float,
+    noise_scale_a_p0: float,
+    noise_scale_a_p5: float,
+    refine_p0: bool,
+    refine_p5: bool,
+    antithetic_samples: int,
+    batch_size: int = 32,
+    seed: int = 202606,
+) -> Tuple[float, float]:
+    enforce_no_tf32_strict()
+    win_arr = np.asarray(win_indices, dtype=np.int64)
+    if win_arr.ndim != 1 or len(win_arr) == 0:
+        raise ValueError("Empty or non-1D window index array for clean AF MAE!")
+    af_model.eval()
+    dual_h = bool(getattr(af_model.cfg, "dual_horizon_10_5", False))
+    is_unc = str(getattr(af_model.cfg, "action_target_mode", "aff6_unclipped")) == "aff6_unclipped"
+    if is_unc:
+        from actionsketch.schema import compute_aff6_phys_bounds_fp64
+        _lo6, _hi6 = compute_aff6_phys_bounds_fp64(store.q01_6, store.q99_6)
+        lo6_t = torch.from_numpy(_lo6).to(device=device, dtype=torch.float64).view(1, 1, MOTION_DIM)
+        hi6_t = torch.from_numpy(_hi6).to(device=device, dtype=torch.float64).view(1, 1, MOTION_DIM)
+    else:
+        lo6_t = None
+        hi6_t = None
+    l1_p0 = 0.0
+    cnt_p0 = 0.0
+    l1_p5 = 0.0
+    cnt_p5 = 0.0
+    rng0 = torch.Generator(device=device).manual_seed(int(seed) + 17)
+    rng5 = torch.Generator(device=device).manual_seed(int(seed) + 59)
+    fd = os.open(str(store.base.bin_path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    try:
+        for off in range(0, len(win_arr), batch_size):
+            wids = win_arr[off : off + batch_size]
+            batch = store.assemble_batch(fd, wids, load_t10=False, load_uD=True)
+            B = int(len(wids))
+            st0 = resize_224_bilinear_u8_to_f32(batch["t0_static_u8"].to(device))
+            wr0 = resize_224_bilinear_u8_to_f32(batch["t0_wrist_u8"].to(device))
+            st5 = resize_224_bilinear_u8_to_f32(batch["t5_static_u8"].to(device))
+            wr5 = resize_224_bilinear_u8_to_f32(batch["t5_wrist_u8"].to(device))
+            h = dino.encode_l12_batch(torch.cat([st0, wr0, st5, wr5], dim=0))
+            z0 = torch.cat([h[0 * B : 1 * B], h[1 * B : 2 * B]], dim=1).contiguous()
+            z5 = torch.cat([h[2 * B : 3 * B], h[3 * B : 4 * B]], dim=1).contiguous()
+            z_sh = torch.zeros((B,), device=device, dtype=torch.float32)
+            instr_ids = batch["instr_ids"].to(device)
+            instr_valid = batch["instr_valid"].to(device)
+            ids_safe = torch.where(instr_valid, instr_ids, torch.zeros_like(instr_ids))
+            wte = torch.where(instr_valid.unsqueeze(-1), F.embedding(ids_safe, wte_gpu), torch.zeros((B, instr_ids.shape[1], wte_gpu.shape[1]), device=device))
+            ns0_t = torch.full((B,), float(noise_scale_a_p0), device=device, dtype=torch.float64)
+            ns5_t = torch.full((B,), float(noise_scale_a_p5), device=device, dtype=torch.float64)
+            ae0_raw, ae5_raw = online_frozen_af_dual_phase_step(
+                af_model, ttok, z0_a=z0, z5_a=z5,
+                dy_s0=z_sh, dx_s0=z_sh, dy_w0=z_sh, dx_w0=z_sh,
+                dy_s5=z_sh, dx_s5=z_sh, dy_w5=z_sh, dx_w5=z_sh,
+                batch=batch, wte=wte, instr_valid=instr_valid,
+                ode_grid=ode_grid, ode_solver=ode_solver, noise_scale_f=noise_scale_f,
+                ns_a_0_t64=ns0_t, ns_a_5_t64=ns5_t,
+                refine_p0=refine_p0, refine_p5=refine_p5,
+                antithetic_samples=antithetic_samples,
+                rng_ode0=rng0, rng_ode5=rng5, device=device,
+            )
+            tgt0 = (batch["A_exec_phys_10" if dual_h else "A_exec_phys_0"] if is_unc else batch["A_star_clip_10" if dual_h else "A_star_clip_0"]).to(device=device, dtype=torch.float64)
+            tgt5 = (batch["A_exec_phys_5"] if is_unc else batch["A_star_clip_5"]).to(device=device, dtype=torch.float64)
+            ae0_c = torch.clamp(ae0_raw, min=lo6_t, max=hi6_t) if is_unc else ae0_raw.clamp(-1.0, 1.0)
+            ae5_c = torch.clamp(ae5_raw, min=lo6_t, max=hi6_t) if is_unc else ae5_raw.clamp(-1.0, 1.0)
+            l1_p0 += float((ae0_c - tgt0).abs().sum().item())
+            cnt_p0 += float(ae0_raw.numel())
+            l1_p5 += float((ae5_c - tgt5).abs().sum().item())
+            cnt_p5 += float(ae5_raw.numel())
+    finally:
+        os.close(fd)
+    return l1_p0 / max(1.0, cnt_p0), l1_p5 / max(1.0, cnt_p5)
+
+
+@torch.no_grad()
+def evaluate_dual_phase_holdout_u3_online(
+    g_models_by_tag: Dict[str, AFv8GripperRefiner],
+    af_model: AFv8PairedBridgeFlowModel,
+    dino: FrozenDINOv3FrontendV61,
+    ttok: torch.nn.Module,
+    store: CalvinV8TripleStore,
+    wte_gpu: torch.Tensor,
+    device: torch.device,
+    *,
+    ho_win_indices: np.ndarray,
+    ode_grid: Tuple[float, ...],
+    ode_solver: str,
+    noise_scale_f: float,
+    noise_scale_a_p0: float,
+    noise_scale_a_p5: float,
+    refine_p0: bool,
+    refine_p5: bool,
+    antithetic_samples: int,
+    eval_alpha_p0: float,
+    eval_alpha_p5: float,
+    batch_size: int = 32,
+    dp_margin: float = 0.5,
+    tau_g: float = 4.0,
+    seed: int = 202606,
+) -> Tuple[Dict[str, Any], float, float]:
+    enforce_no_tf32_strict()
+    ho_win_arr = np.asarray(ho_win_indices, dtype=np.int64)
+    if ho_win_arr.ndim != 1 or len(ho_win_arr) == 0:
+        raise ValueError("Empty or non-1D holdout window index array!")
+    if len(np.unique(ho_win_arr)) != len(ho_win_arr):
+        raise ValueError("Duplicate window indices in holdout array!")
+    af_model.eval()
+    for gm in g_models_by_tag.values():
+        gm.eval()
+
+    dual_h = bool(getattr(af_model.cfg, "dual_horizon_10_5", False))
+    is_unc = str(getattr(af_model.cfg, "action_target_mode", "aff6_unclipped")) == "aff6_unclipped"
+    if is_unc:
+        from actionsketch.schema import compute_aff6_phys_bounds_fp64
+        _lo6, _hi6 = compute_aff6_phys_bounds_fp64(store.q01_6, store.q99_6)
+        lo6_t = torch.from_numpy(_lo6).to(device=device, dtype=torch.float64).view(1, 1, MOTION_DIM)
+        hi6_t = torch.from_numpy(_hi6).to(device=device, dtype=torch.float64).view(1, 1, MOTION_DIM)
+    else:
+        lo6_t = None
+        hi6_t = None
+
+    acc: Dict[str, Dict[str, Any]] = {
+        tag: {
+            "bce_p0_sum": 0.0, "bce_p0_head5_sum": 0.0, "bce_p5_sum": 0.0,
+            "slots_p0": 0, "slots_p0_head5": 0, "slots_p5": 0,
+            "fixed_p0": 0, "broken_p0": 0, "fixed_p5": 0, "broken_p5": 0,
+            "n_highconf_violations": 0, "dp_infeasible": 0, "n_b1_infeasible": 0, "n_forced_projection": 0,
+        }
+        for tag in g_models_by_tag
+    }
+    dp_only_acc = {
+        "fixed_p0": 0, "broken_p0": 0, "fixed_p5": 0, "broken_p5": 0,
+        "n_b1_infeasible": 0, "n_forced_projection": 0,
+    }
+    ho_af_l1_p0 = 0.0
+    ho_af_cnt_p0 = 0.0
+    ho_af_l1_p5 = 0.0
+    ho_af_cnt_p5 = 0.0
+
+    rng_ho0 = torch.Generator(device=device).manual_seed(int(seed) + 17)
+    rng_ho5 = torch.Generator(device=device).manual_seed(int(seed) + 59)
+    seen_wids = set()
+    fd = os.open(str(store.base.bin_path), os.O_RDONLY | getattr(os, "O_BINARY", 0))
+    try:
+        for off in range(0, len(ho_win_arr), batch_size):
+            wids = ho_win_arr[off : off + batch_size]
+            for wi in wids.tolist():
+                wi_i = int(wi)
+                if wi_i in seen_wids:
+                    raise AssertionError(f"Duplicate evaluated holdout window_idx={wi_i}!")
+                seen_wids.add(wi_i)
+            batch = store.assemble_batch(fd, wids, load_t10=False, load_uD=True)
+            B = int(len(wids))
+            st0 = resize_224_bilinear_u8_to_f32(batch["t0_static_u8"].to(device))
+            wr0 = resize_224_bilinear_u8_to_f32(batch["t0_wrist_u8"].to(device))
+            st5 = resize_224_bilinear_u8_to_f32(batch["t5_static_u8"].to(device))
+            wr5 = resize_224_bilinear_u8_to_f32(batch["t5_wrist_u8"].to(device))
+            h = dino.encode_l12_batch(torch.cat([st0, wr0, st5, wr5], dim=0))
+            z0 = torch.cat([h[0 * B : 1 * B], h[1 * B : 2 * B]], dim=1).contiguous()
+            z5 = torch.cat([h[2 * B : 3 * B], h[3 * B : 4 * B]], dim=1).contiguous()
+            z_sh = torch.zeros((B,), device=device, dtype=torch.float32)
+
+            instr_ids = batch["instr_ids"].to(device)
+            instr_valid = batch["instr_valid"].to(device)
+            ids_safe = torch.where(instr_valid, instr_ids, torch.zeros_like(instr_ids))
+            wte = torch.where(instr_valid.unsqueeze(-1), F.embedding(ids_safe, wte_gpu), torch.zeros((B, instr_ids.shape[1], wte_gpu.shape[1]), device=device))
+
+            ns0_t = torch.full((B,), float(noise_scale_a_p0), device=device, dtype=torch.float64)
+            ns5_t = torch.full((B,), float(noise_scale_a_p5), device=device, dtype=torch.float64)
+            ae0_raw, ae5_raw = online_frozen_af_dual_phase_step(
+                af_model, ttok, z0_a=z0, z5_a=z5,
+                dy_s0=z_sh, dx_s0=z_sh, dy_w0=z_sh, dx_w0=z_sh,
+                dy_s5=z_sh, dx_s5=z_sh, dy_w5=z_sh, dx_w5=z_sh,
+                batch=batch, wte=wte, instr_valid=instr_valid,
+                ode_grid=ode_grid, ode_solver=ode_solver, noise_scale_f=noise_scale_f,
+                ns_a_0_t64=ns0_t, ns_a_5_t64=ns5_t,
+                refine_p0=refine_p0, refine_p5=refine_p5,
+                antithetic_samples=antithetic_samples,
+                rng_ode0=rng_ho0, rng_ode5=rng_ho5, device=device,
+            )
+            tgt0 = (batch["A_exec_phys_10" if dual_h else "A_exec_phys_0"] if is_unc else batch["A_star_clip_10" if dual_h else "A_star_clip_0"]).to(device=device, dtype=torch.float64)
+            tgt5 = (batch["A_exec_phys_5"] if is_unc else batch["A_star_clip_5"]).to(device=device, dtype=torch.float64)
+            ae0_c = torch.clamp(ae0_raw, min=lo6_t, max=hi6_t) if is_unc else ae0_raw.clamp(-1.0, 1.0)
+            ae5_c = torch.clamp(ae5_raw, min=lo6_t, max=hi6_t) if is_unc else ae5_raw.clamp(-1.0, 1.0)
+            ho_af_l1_p0 += float((ae0_c - tgt0).abs().sum().item())
+            ho_af_cnt_p0 += float(ae0_raw.numel())
+            ho_af_l1_p5 += float((ae5_c - tgt5).abs().sum().item())
+            ho_af_cnt_p5 += float(ae5_raw.numel())
+
+            ad0_64 = (batch["A_D_10"] if dual_h else batch["A_D_0"]).to(device=device, dtype=torch.float64)
+            ad5_64 = batch["A_D_5"].to(device=device, dtype=torch.float64)
+            ae0_64 = ad0_64 + float(eval_alpha_p0) * (ae0_raw - ad0_64)
+            ae5_64 = ad5_64 + float(eval_alpha_p5) * (ae5_raw - ad5_64)
+
+            gd0_full = (batch["g_D_10"] if dual_h else batch["g_D_0"]).to(device)
+            gd0_exec = batch["g_D_0"].to(device)
+            gd5 = batch["g_D_5"].to(device)
+            gs0_full = (batch["g_star_10"] if dual_h else batch["g_star_0"]).to(device)
+            gs0_exec = batch["g_star_0"].to(device)
+            gs5 = batch["g_star_5"].to(device)
+            y0_full = (gs0_full > 0.0).to(torch.float32)
+            y0_exec = (gs0_exec > 0.0).to(torch.float32)
+            y5 = (gs5 > 0.0).to(torch.float32)
+            po0_full = (batch["p_open_10"] if dual_h else batch["p_open_0"]).to(device)
+            po5 = batch["p_open_5"].to(device)
+
+            ell0_ref = compute_ell_g_prior_from_p_open_fp64(po0_full)
+            ell5_ref = compute_ell_g_prior_from_p_open_fp64(po5)
+            d0_u, dst0 = decode_grip_exec5_unanchored_fp64(ell0_ref, ell0_ref, gd0_full, mode="dp", margin_m=dp_margin, tau_g=tau_g, bound_c=4.0)
+            d5_u, dst5 = decode_grip_exec5_unanchored_fp64(ell5_ref, ell5_ref, gd5, mode="dp", margin_m=dp_margin, tau_g=tau_g, bound_c=4.0)
+            dp_only_acc["fixed_p0"] += int(((gd0_exec != gs0_exec) & (d0_u == gs0_exec)).sum().item())
+            dp_only_acc["broken_p0"] += int(((gd0_exec == gs0_exec) & (d0_u != gs0_exec)).sum().item())
+            dp_only_acc["fixed_p5"] += int(((gd5 != gs5) & (d5_u == gs5)).sum().item())
+            dp_only_acc["broken_p5"] += int(((gd5 == gs5) & (d5_u != gs5)).sum().item())
+            dp_only_acc["n_b1_infeasible"] += int(dst0["n_b1_infeasible"]) + int(dst5["n_b1_infeasible"])
+            dp_only_acc["n_forced_projection"] += int(dst0["n_forced_projection"]) + int(dst5["n_forced_projection"])
+
+            of0, wv0 = extract_open_frac_fp64_to_fp32(batch["state7_t0_f64"].to(device), batch["state7_t0_valid"].to(device))
+            of5, wv5 = extract_open_frac_fp64_to_fp32(batch["state7_t5_f64"].to(device), batch["state7_t5_valid"].to(device))
+            for tag, gm in g_models_by_tag.items():
+                ell0 = compute_ell_g_prior_from_p_open_fp64(po0_full, prior_eps=gm.cfg.prior_eps, prior_clip=gm.cfg.prior_clip)
+                ell5 = compute_ell_g_prior_from_p_open_fp64(po5, prior_eps=gm.cfg.prior_eps, prior_clip=gm.cfg.prior_clip)
+                lkv = gm.encode_lang_kv(wte, instr_valid)
+                zg0, _ = gm(
+                    Z_5=z0, instr_wte=None, instr_valid=instr_valid,
+                    A_in_f32=ae0_64.float(), A_res_f32=(ae0_64 - ad0_64).float(),
+                    ell_D_64=ell0, lang_kv=lkv, phase_bit=0.0,
+                    open_frac_cur=of0, width_valid_cur=wv0,
+                )
+                zg5, _ = gm(
+                    Z_5=z5, instr_wte=None, instr_valid=instr_valid,
+                    A_in_f32=ae5_64.float(), A_res_f32=(ae5_64 - ad5_64).float(),
+                    ell_D_64=ell5, lang_kv=lkv, phase_bit=1.0,
+                    open_frac_cur=of5, width_valid_cur=wv5,
+                )
+                g0_pred, st0_d = decode_grip_exec5_unanchored_fp64(zg0, ell0, gd0_full, mode="dp", margin_m=dp_margin, tau_g=tau_g, bound_c=gm.cfg.bound_c)
+                g5_pred, st5_d = decode_grip_exec5_unanchored_fp64(zg5, ell5, gd5, mode="dp", margin_m=dp_margin, tau_g=tau_g, bound_c=gm.cfg.bound_c)
+
+                a = acc[tag]
+                a["bce_p0_sum"] += float(F.binary_cross_entropy_with_logits(zg0.float(), y0_full, reduction="sum").item())
+                a["bce_p0_head5_sum"] += float(F.binary_cross_entropy_with_logits(zg0[:, :SUFFIX_LEN].float(), y0_exec, reduction="sum").item())
+                a["bce_p5_sum"] += float(F.binary_cross_entropy_with_logits(zg5.float(), y5, reduction="sum").item())
+                a["slots_p0"] += int(y0_full.numel())
+                a["slots_p0_head5"] += int(y0_exec.numel())
+                a["slots_p5"] += int(y5.numel())
+                a["fixed_p0"] += int(((gd0_exec != gs0_exec) & (g0_pred == gs0_exec)).sum().item())
+                a["broken_p0"] += int(((gd0_exec == gs0_exec) & (g0_pred != gs0_exec)).sum().item())
+                a["fixed_p5"] += int(((gd5 != gs5) & (g5_pred == gs5)).sum().item())
+                a["broken_p5"] += int(((gd5 == gs5) & (g5_pred != gs5)).sum().item())
+                for k in ("n_highconf_violations", "dp_infeasible", "n_b1_infeasible", "n_forced_projection"):
+                    a[k] += int(st0_d[k]) + int(st5_d[k])
+    finally:
+        os.close(fd)
+
+    n_seen = len(seen_wids)
+    expected_set = {int(x) for x in ho_win_arr.tolist()}
+    if n_seen != len(expected_set) or seen_wids != expected_set:
+        raise AssertionError(f"Evaluated U3-Online diagnostic set (n={n_seen}) != expected {len(expected_set)}!")
+
+    decode_key = _format_dp_decode_key(dp_margin, tau_g)
+    out_ckpts: Dict[str, Any] = {}
+    for tag, a in acc.items():
+        bce0 = a["bce_p0_sum"] / max(1.0, float(a["slots_p0"]))
+        bce0_h5 = a["bce_p0_head5_sum"] / max(1.0, float(a["slots_p0_head5"]))
+        bce5 = a["bce_p5_sum"] / max(1.0, float(a["slots_p5"]))
+        out_ckpts[tag] = {
+            decode_key: {
+                "dp_margin": float(dp_margin),
+                "tau_g": float(tau_g),
+                "fixed_p0": a["fixed_p0"], "broken_p0": a["broken_p0"], "net_fixes_p0": a["fixed_p0"] - a["broken_p0"],
+                "fixed_p5": a["fixed_p5"], "broken_p5": a["broken_p5"], "net_fixes_p5": a["fixed_p5"] - a["broken_p5"],
+                "fixed_total": a["fixed_p0"] + a["fixed_p5"],
+                "broken_total": a["broken_p0"] + a["broken_p5"],
+                "net_fixes_total": (a["fixed_p0"] - a["broken_p0"]) + (a["fixed_p5"] - a["broken_p5"]),
+                "bce_p0_exact": bce0,
+                "bce_p0_head5_exact": bce0_h5,
+                "bce_p5_exact": bce5,
+                "bce_total_exact": 0.5 * (bce0 + bce5),
+                "n_highconf_violations": a["n_highconf_violations"],
+                "dp_infeasible": a["dp_infeasible"],
+                "n_b1_infeasible": a["n_b1_infeasible"],
+                "n_forced_projection": a["n_forced_projection"],
+            }
+        }
+    dp_only_summary = {
+        "net_fixes_p0": dp_only_acc["fixed_p0"] - dp_only_acc["broken_p0"],
+        "net_fixes_p5": dp_only_acc["fixed_p5"] - dp_only_acc["broken_p5"],
+        "net_fixes_total": (dp_only_acc["fixed_p0"] - dp_only_acc["broken_p0"]) + (dp_only_acc["fixed_p5"] - dp_only_acc["broken_p5"]),
+        "n_b1_infeasible": dp_only_acc["n_b1_infeasible"],
+        "n_forced_projection": dp_only_acc["n_forced_projection"],
+    }
+    is_pure_full = len(store.base.holdout_window_indices) == 0
+    ho_mae_p0 = ho_af_l1_p0 / max(1.0, ho_af_cnt_p0)
+    ho_mae_p5 = ho_af_l1_p5 / max(1.0, ho_af_cnt_p5)
+    res_doc = {
+        "eval_scope": "full_subset_diag" if is_pure_full else "full",
+        "in_sample": bool(is_pure_full),
+        "u3_online": True,
+        "gripper_decode_contract": "exec5_unanchored_dp",
+        "diag_seed": int(seed) if is_pure_full else None,
+        "diag_subset_windows": int(n_seen),
+        "total_full_windows": int(store.base.n_total_windows),
+        "fixed_decode_key": decode_key,
+        "dp_margin": float(dp_margin),
+        "tau_g": float(tau_g),
+        "n_windows": int(n_seen),
+        "expected_full_windows": int(len(expected_set)),
+        "ho_af_mae_p0": float(ho_mae_p0),
+        "ho_af_mae_p5": float(ho_mae_p5),
+        "dp_only_baseline": dp_only_summary,
+        "checkpoints": out_ckpts,
+    }
+    return res_doc, ho_mae_p0, ho_mae_p5
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--af-checkpoint", type=str, required=True)
@@ -1124,9 +1612,11 @@ def main() -> None:
     ap.add_argument("--out-dir", type=str, required=True)
     ap.add_argument("--c1-cache-dir", type=str, default="")
     ap.add_argument("--build-c1-cache-only", type=int, default=0, choices=(0, 1))
+    ap.add_argument("--u3-online", type=int, default=1, choices=(0, 1))
+    ap.add_argument("--static-view-drop", type=float, default=0.30)
     ap.add_argument("--refine-p0", type=int, default=1, choices=(0, 1))
     ap.add_argument("--refine-p5", type=int, default=1, choices=(0, 1))
-    ap.add_argument("--res-alpha-p0", type=float, default=1.0)
+    ap.add_argument("--res-alpha-p0", type=float, default=0.35)
     ap.add_argument("--res-alpha-p5", type=float, default=1.0)
     ap.add_argument("--noise-scale-f", type=float, default=1.0)
     ap.add_argument("--noise-scale-a-p0", type=float, default=1.0)
@@ -1161,6 +1651,10 @@ def main() -> None:
         raise ValueError("pad_static / pad_wrist must be >= 0!")
     if (not math.isfinite(float(args.photometric_prob))) or float(args.photometric_prob) < 0.0 or float(args.photometric_prob) > 1.0:
         raise ValueError(f"--photometric-prob must be in [0, 1], got {args.photometric_prob!r}!")
+    if (not math.isfinite(float(args.static_view_drop))) or float(args.static_view_drop) < 0.0 or float(args.static_view_drop) > 1.0:
+        raise ValueError(f"--static-view-drop must be in [0, 1], got {args.static_view_drop!r}!")
+    if bool(args.u3_online) and bool(args.build_c1_cache_only):
+        raise ValueError("--u3-online 1 does not use C1 disk cache and cannot combine with --build-c1-cache-only 1!")
 
     if int(args.epochs) not in (1, 2):
         raise ValueError(f"--epochs must be in {{1, 2}} (6-group seed domain), got {args.epochs!r}!")
@@ -1221,6 +1715,7 @@ def main() -> None:
 
         af_path = Path(args.af_checkpoint).resolve(strict=True)
         staged_af_path = stage_ckpt_for_load(af_path)
+        af_checkpoint_file_sha256 = _sha256_file_stream(staged_af_path) if rank == 0 else None
         af_ck = torch.load(str(staged_af_path), map_location="cpu", weights_only=False)
         if af_ck.get("schema_sha256") != SCHEMA_SHA256_V8:
             raise ValueError("AF schema mismatch!")
@@ -1280,15 +1775,41 @@ def main() -> None:
             _af_h.update(af_model.state_dict()[_kn].detach().cpu().to(torch.float32).contiguous().numpy().tobytes())
         af_weights_sha256 = _af_h.hexdigest()
 
-        af_ode_contract = build_v2_af_ode_contract(
-            ode_grid=args.ode_grid, ode_solver=args.ode_solver,
-            res_alpha_p0=c1_alpha_p0, res_alpha_p5=c1_alpha_p5,
-            noise_scale_f=args.noise_scale_f, noise_scale_a_p0=args.noise_scale_a_p0, noise_scale_a_p5=args.noise_scale_a_p5,
-            p0_zero_noise=bool(args.p0_zero_noise), refine_p0=c1_refine_p0, refine_p5=c1_refine_p5,
-            antithetic_samples=int(args.antithetic_samples), grip4_mode="state22_v2", state_mask_profile="full",
-            executed_g4_source="none", ttok_weights_sha256=str(af_ck["ttok_weights_sha256"]),
-            alpha_aug_mode=str(args.alpha_aug_mode),
-        )
+        use_u3_online = bool(args.u3_online)
+        if use_u3_online:
+            if not bool(af_cfg.dual_horizon_10_5):
+                raise ValueError("--u3-online 1 requires an AF checkpoint with dual_horizon_10_5=True!")
+            if not online_alpha:
+                raise ValueError("--u3-online 1 requires --alpha-aug-mode online_range!")
+            if bool(args.p0_zero_noise):
+                raise ValueError("--u3-online 1 forbids --p0-zero-noise 1!")
+            validate_u3_online_noise_scale_a(
+                args.noise_scale_a_p0,
+                args.noise_scale_a_p5,
+                refine_p0=c1_refine_p0,
+                refine_p5=c1_refine_p5,
+                support=(0.75, 1.0),
+            )
+            af_ode_contract = build_af_ode_contract_v3_online_for_gripper(
+                ode_grid=args.ode_grid, ode_solver=args.ode_solver,
+                res_alpha_p0=c1_alpha_p0, res_alpha_p5=c1_alpha_p5,
+                noise_scale_f=args.noise_scale_f, noise_scale_a_p0=args.noise_scale_a_p0, noise_scale_a_p5=args.noise_scale_a_p5,
+                refine_p0=c1_refine_p0, refine_p5=c1_refine_p5,
+                antithetic_samples=int(args.antithetic_samples),
+                use_ema=True,
+                ttok_weights_sha256=str(af_ck["ttok_weights_sha256"]),
+                noise_scale_a_support=(0.75, 1.0),
+            )
+        else:
+            af_ode_contract = build_v2_af_ode_contract(
+                ode_grid=args.ode_grid, ode_solver=args.ode_solver,
+                res_alpha_p0=c1_alpha_p0, res_alpha_p5=c1_alpha_p5,
+                noise_scale_f=args.noise_scale_f, noise_scale_a_p0=args.noise_scale_a_p0, noise_scale_a_p5=args.noise_scale_a_p5,
+                p0_zero_noise=bool(args.p0_zero_noise), refine_p0=c1_refine_p0, refine_p5=c1_refine_p5,
+                antithetic_samples=int(args.antithetic_samples), grip4_mode="state19_v31", state_mask_profile="full",
+                executed_g4_source="none", ttok_weights_sha256=str(af_ck["ttok_weights_sha256"]),
+                alpha_aug_mode=str(args.alpha_aug_mode),
+            )
 
         stage1_dir = Path(args.stage1_dir).resolve(strict=True)
         ttok, ttok_doc = load_frozen_ttok(str(stage1_dir / "ttok_frozen.pt"), device=device)
@@ -1320,48 +1841,70 @@ def main() -> None:
 
         out_dir = Path(args.out_dir)
         c1_dir = Path(args.c1_cache_dir) if args.c1_cache_dir else (out_dir / "c1_fp64_cache")
-        man_p = c1_dir / "c1_manifest.json"
-        if not man_p.is_file():
-            build_c1_fp64_cache_ddp(
-                cache_dir=c1_dir, af_model=af_model, dino=dino, ttok=ttok, store=store, wte_gpu=wte_gpu,
-                device=device, rank=rank, world_size=world_size, split=args.split, epochs=args.epochs,
-                batch_size=args.cache_batch_size, ode_grid=ODE_GRIDS_V8[args.ode_grid], ode_solver=args.ode_solver,
-                res_alpha_p0=c1_alpha_p0, res_alpha_p5=c1_alpha_p5, noise_scale_f=args.noise_scale_f,
-                noise_scale_a_p0=args.noise_scale_a_p0, noise_scale_a_p5=args.noise_scale_a_p5,
-                p0_zero_noise=bool(args.p0_zero_noise), refine_p0=c1_refine_p0, refine_p5=c1_refine_p5,
-                antithetic_samples=int(args.antithetic_samples), base_seed=args.seed,
-                af_weights_sha256=af_weights_sha256, af_cfg=af_ck.get("cfg"), af_ode_contract=af_ode_contract,
-                frontend_manifest=actual_frontend_manifest,
-            )
+        tr_a_end64_mm = None
+        c1_man: Optional[Dict[str, Any]] = None
+        tr_pos_lut: Optional[np.ndarray] = None
+        stacking_ratio_p0 = 1.0
+        stacking_ratio_p5 = 1.0
+        if use_u3_online:
+            tr_win_idx, ho_win_idx = _canonical_split_indices(store, args.split)
+            af_is_unc = str(getattr(af_cfg, "action_target_mode", "aff6_unclipped")) == "aff6_unclipped"
+            if af_is_unc:
+                from actionsketch.schema import compute_aff6_phys_bounds_fp64
+                _u_lo6, _u_hi6 = compute_aff6_phys_bounds_fp64(store.q01_6, store.q99_6)
+                u_lo6_t = torch.from_numpy(_u_lo6).to(device=device, dtype=torch.float64).view(1, 1, MOTION_DIM)
+                u_hi6_t = torch.from_numpy(_u_hi6).to(device=device, dtype=torch.float64).view(1, 1, MOTION_DIM)
+            else:
+                u_lo6_t = None
+                u_hi6_t = None
+        else:
+            man_p = c1_dir / "c1_manifest.json"
+            if not man_p.is_file():
+                build_c1_fp64_cache_ddp(
+                    cache_dir=c1_dir, af_model=af_model, dino=dino, ttok=ttok, store=store, wte_gpu=wte_gpu,
+                    device=device, rank=rank, world_size=world_size, split=args.split, epochs=args.epochs,
+                    batch_size=args.cache_batch_size, ode_grid=ODE_GRIDS_V8[args.ode_grid], ode_solver=args.ode_solver,
+                    res_alpha_p0=c1_alpha_p0, res_alpha_p5=c1_alpha_p5, noise_scale_f=args.noise_scale_f,
+                    noise_scale_a_p0=args.noise_scale_a_p0, noise_scale_a_p5=args.noise_scale_a_p5,
+                    p0_zero_noise=bool(args.p0_zero_noise), refine_p0=c1_refine_p0, refine_p5=c1_refine_p5,
+                    antithetic_samples=int(args.antithetic_samples), base_seed=args.seed,
+                    af_weights_sha256=af_weights_sha256, af_cfg=af_ck.get("cfg"), af_ode_contract=af_ode_contract,
+                    frontend_manifest=actual_frontend_manifest,
+                )
 
-        c1_err_msg: Optional[str] = None
-        c1_loaded = None
-        try:
-            c1_loaded = validate_and_load_c1_cache(
-                cache_dir=c1_dir, store=store, split=args.split, requested_epochs=int(args.epochs), base_seed=int(args.seed),
-                af_weights_sha256=af_weights_sha256, af_cfg=af_ck.get("cfg"), af_ode_contract=af_ode_contract,
-                frontend_manifest=actual_frontend_manifest, verify_payload_hashes=(rank == 0),
-            )
-        except Exception as exc:
-            c1_err_msg = f"[rank {rank}] {type(exc).__name__}: {exc}"
-        ok_flag = torch.tensor([0 if c1_err_msg is not None else 1], device=device, dtype=torch.int32)
-        dist.all_reduce(ok_flag, op=dist.ReduceOp.MIN)
-        if int(ok_flag.item()) == 0:
-            raise RuntimeError(
-                c1_err_msg if c1_err_msg is not None else f"[rank {rank}] Peer rank failed C1 cache validation; aborting synchronized DDP cleanly."
-            )
-        assert c1_loaded is not None
-        c1_man, tr_pos_lut, tr_win_idx, ho_win_idx, stacking_ratio_p0, stacking_ratio_p5 = c1_loaded
-        dist.barrier()
-        if bool(args.build_c1_cache_only):
-            return
+            c1_err_msg: Optional[str] = None
+            c1_loaded = None
+            try:
+                c1_loaded = validate_and_load_c1_cache(
+                    cache_dir=c1_dir, store=store, split=args.split, requested_epochs=int(args.epochs), base_seed=int(args.seed),
+                    af_weights_sha256=af_weights_sha256, af_cfg=af_ck.get("cfg"), af_ode_contract=af_ode_contract,
+                    frontend_manifest=actual_frontend_manifest, verify_payload_hashes=(rank == 0),
+                )
+            except Exception as exc:
+                c1_err_msg = f"[rank {rank}] {type(exc).__name__}: {exc}"
+            ok_flag = torch.tensor([0 if c1_err_msg is not None else 1], device=device, dtype=torch.int32)
+            dist.all_reduce(ok_flag, op=dist.ReduceOp.MIN)
+            if int(ok_flag.item()) == 0:
+                raise RuntimeError(
+                    c1_err_msg if c1_err_msg is not None else f"[rank {rank}] Peer rank failed C1 cache validation; aborting synchronized DDP cleanly."
+                )
+            assert c1_loaded is not None
+            c1_man, tr_pos_lut, tr_win_idx, ho_win_idx, stacking_ratio_p0, stacking_ratio_p5 = c1_loaded
+            dist.barrier()
+            if bool(args.build_c1_cache_only):
+                return
 
-        del af_model, ttok
-        torch.cuda.empty_cache()
+            del af_model, ttok
+            torch.cuda.empty_cache()
+            tr_a_end64_mm = np.load(str(c1_dir / str(c1_man["train_file"])), mmap_mode="r")
 
-        tr_a_end64_mm = np.load(str(c1_dir / str(c1_man["train_file"])), mmap_mode="r")
-
-        g_cfg = AFv8GripperConfig(use_phase_bit=True, use_proprio_width=bool(args.use_proprio_width))
+        g_dual_h = bool(use_u3_online and getattr(af_cfg, "dual_horizon_10_5", False))
+        g_cfg = AFv8GripperConfig(
+            static_view_drop=float(args.static_view_drop),
+            use_phase_bit=True,
+            use_proprio_width=bool(args.use_proprio_width),
+            dual_horizon_10_5=g_dual_h,
+        )
         torch.manual_seed(args.seed + 777); np.random.seed(args.seed + 777)
         g_model = AFv8GripperRefiner(g_cfg).to(device=device, dtype=torch.float32)
         for p in g_model.parameters():
@@ -1378,7 +1921,7 @@ def main() -> None:
 
         loader = PrefetchedCalvinV8Loader(
             store, split=args.split, batch_size=args.batch_size, rank=rank, world_size=world_size,
-            seed=args.seed, pin_memory=True, cuda_device_idx=local_rank, load_t10=False, load_uD=False,
+            seed=args.seed, pin_memory=True, cuda_device_idx=local_rank, load_t10=False, load_uD=use_u3_online,
         )
         total_steps = loader.steps_per_epoch * int(args.epochs)
         if loader.steps_per_epoch <= 0 or total_steps <= 0:
@@ -1403,15 +1946,15 @@ def main() -> None:
             wb_logger = OptionalWandbLogger(
                 enabled=True,
                 project="ActionSketch",
-                run_name=f"gripper_v2_{out_dir.name}",
-                group="gripper_v2",
-                config={"cfg": asdict(g_cfg), "args": vars(args), "total_steps": int(total_steps)},
+                run_name=f"gripper_v31_{out_dir.name}",
+                group="gripper_v31",
+                config={"cfg": asdict(g_cfg), "args": vars(args), "total_steps": int(total_steps), "u3_online": use_u3_online},
                 save_dir=Path(wb_dir_env) if wb_dir_env else (out_dir / "swanlog"),
             )
             print(
-                f"[Gripper v2 C1 TRAIN] params={sum(p.numel() for p in g_model.parameters()):,} "
-                f"proprio_width={g_cfg.use_proprio_width} pad=({args.pad_static},{args.pad_wrist}) "
-                f"photo={args.photometric_prob} steps={total_steps} save={save_steps}",
+                f"[Gripper {'U3-Online' if use_u3_online else 'v2 C1'} TRAIN] params={sum(p.numel() for p in g_model.parameters()):,} "
+                f"dual10_5={g_cfg.dual_horizon_10_5} proprio_width={g_cfg.use_proprio_width} sdrop={g_cfg.static_view_drop} "
+                f"pad=({args.pad_static},{args.pad_wrist}) photo={args.photometric_prob} steps={total_steps} save={save_steps}",
                 flush=True,
             )
 
@@ -1420,7 +1963,11 @@ def main() -> None:
         rng_sd0 = torch.Generator(device=device).manual_seed(args.seed + 5003 * rank + 29)
         rng_sd5 = torch.Generator(device=device).manual_seed(args.seed + 5003 * rank + 69)
         rng_alpha = torch.Generator(device=device).manual_seed(args.seed + 6007 * rank + 37)
+        rng_nsa = torch.Generator(device=device).manual_seed(args.seed + 7001 * rank + 41)
+        rng_ode0 = torch.Generator(device=device).manual_seed(args.seed + 8009 * rank + 43)
+        rng_ode5 = torch.Generator(device=device).manual_seed(args.seed + 9001 * rank + 47)
 
+        tr_af_mae_acc = torch.zeros(4, device=device, dtype=torch.float64)
         saved_ckpts: List[Tuple[int, Path]] = []
         g_step = 0
         t_start = time.time()
@@ -1433,31 +1980,6 @@ def main() -> None:
                     pg["lr"] = lr_now
 
                 B = int(batch["A_D_5"].shape[0])
-                wids_np = batch["window_idx"].numpy()
-                if (wids_np < 0).any() or (wids_np >= len(tr_pos_lut)).any():
-                    raise ValueError(f"Training window_idx out of valid [0, {len(tr_pos_lut)}) range!")
-                pos = tr_pos_lut[wids_np]
-                if (pos < 0).any():
-                    raise ValueError("Training window_idx missing from C1 cache!")
-                a_end_pair = torch.from_numpy(np.array(tr_a_end64_mm[ep, pos], dtype=np.float64, copy=True)).to(device, non_blocking=True)
-                ae0_64 = a_end_pair[:, 0]
-                ae5_64 = a_end_pair[:, 1]
-                ad0_64 = batch["A_D_0"].to(device=device, dtype=torch.float64, non_blocking=True)
-                ad5_64 = batch["A_D_5"].to(device=device, dtype=torch.float64, non_blocking=True)
-                if online_alpha:
-                    u_m0 = torch.rand((B,), device=device, generator=rng_alpha)
-                    u_v0 = torch.rand((B,), device=device, generator=rng_alpha)
-                    a0_w = torch.where(
-                        u_m0 < 0.35,
-                        torch.zeros((B,), device=device, dtype=torch.float32),
-                        torch.where(u_m0 < 0.50, torch.ones((B,), device=device, dtype=torch.float32), u_v0),
-                    ).to(torch.float64)
-                    u_m5 = torch.rand((B,), device=device, generator=rng_alpha)
-                    u_v5 = 0.5 + 0.7 * torch.rand((B,), device=device, generator=rng_alpha)
-                    a5_w = torch.where(u_m5 < 0.50, torch.ones((B,), device=device, dtype=torch.float32), u_v5).to(torch.float64)
-                    ae0_64 = ad0_64 + a0_w.view(B, 1, 1) * (ae0_64 - ad0_64)
-                    ae5_64 = ad5_64 + a5_w.view(B, 1, 1) * (ae5_64 - ad5_64)
-
                 st0 = resize_224_bilinear_u8_to_f32(batch["t0_static_u8"].to(device, non_blocking=True))
                 wr0 = resize_224_bilinear_u8_to_f32(batch["t0_wrist_u8"].to(device, non_blocking=True))
                 st5 = resize_224_bilinear_u8_to_f32(batch["t5_static_u8"].to(device, non_blocking=True))
@@ -1482,8 +2004,74 @@ def main() -> None:
                 ids_safe = torch.where(instr_valid, instr_ids, torch.zeros_like(instr_ids))
                 wte = torch.where(instr_valid.unsqueeze(-1), F.embedding(ids_safe, wte_gpu), torch.zeros((B, instr_ids.shape[1], wte_gpu.shape[1]), device=device))
 
-                ell0 = compute_ell_g_prior_from_p_open_fp64(batch["p_open_0"].to(device, non_blocking=True), prior_eps=g_cfg.prior_eps, prior_clip=g_cfg.prior_clip)
-                ell5 = compute_ell_g_prior_from_p_open_fp64(batch["p_open_5"].to(device, non_blocking=True), prior_eps=g_cfg.prior_eps, prior_clip=g_cfg.prior_clip)
+                ad0_64 = (batch["A_D_10"] if g_dual_h else batch["A_D_0"]).to(device=device, dtype=torch.float64, non_blocking=True)
+                ad5_64 = batch["A_D_5"].to(device=device, dtype=torch.float64, non_blocking=True)
+                if use_u3_online:
+                    ns_a_0_t64 = torch.where(
+                        torch.rand((B,), device=device, generator=rng_nsa) < 0.5,
+                        torch.full((B,), 0.75, device=device, dtype=torch.float64),
+                        torch.full((B,), 1.0, device=device, dtype=torch.float64),
+                    )
+                    ns_a_5_t64 = torch.where(
+                        torch.rand((B,), device=device, generator=rng_nsa) < 0.5,
+                        torch.full((B,), 0.75, device=device, dtype=torch.float64),
+                        torch.full((B,), 1.0, device=device, dtype=torch.float64),
+                    )
+                    ae0_64, ae5_64 = online_frozen_af_dual_phase_step(
+                        af_model, ttok, z0_a=z0_a, z5_a=z5_a,
+                        dy_s0=dy_s0, dx_s0=dx_s0, dy_w0=dy_w0, dx_w0=dx_w0,
+                        dy_s5=dy_s5, dx_s5=dx_s5, dy_w5=dy_w5, dx_w5=dx_w5,
+                        batch=batch, wte=wte, instr_valid=instr_valid,
+                        ode_grid=ODE_GRIDS_V8[args.ode_grid], ode_solver=args.ode_solver,
+                        noise_scale_f=args.noise_scale_f,
+                        ns_a_0_t64=ns_a_0_t64, ns_a_5_t64=ns_a_5_t64,
+                        refine_p0=c1_refine_p0, refine_p5=c1_refine_p5,
+                        antithetic_samples=int(args.antithetic_samples),
+                        rng_ode0=rng_ode0, rng_ode5=rng_ode5, device=device,
+                    )
+                    with torch.no_grad():
+                        _t0 = (batch["A_exec_phys_10" if g_dual_h else "A_exec_phys_0"] if af_is_unc else batch["A_star_clip_10" if g_dual_h else "A_star_clip_0"]).to(device=device, dtype=torch.float64)
+                        _t5 = (batch["A_exec_phys_5"] if af_is_unc else batch["A_star_clip_5"]).to(device=device, dtype=torch.float64)
+                        _c0 = torch.clamp(ae0_64, min=u_lo6_t, max=u_hi6_t) if af_is_unc else ae0_64.clamp(-1.0, 1.0)
+                        _c5 = torch.clamp(ae5_64, min=u_lo6_t, max=u_hi6_t) if af_is_unc else ae5_64.clamp(-1.0, 1.0)
+                        tr_af_mae_acc[0] += (_c0 - _t0).abs().sum()
+                        tr_af_mae_acc[1] += float(ae0_64.numel())
+                        tr_af_mae_acc[2] += (_c5 - _t5).abs().sum()
+                        tr_af_mae_acc[3] += float(ae5_64.numel())
+                else:
+                    assert tr_pos_lut is not None and tr_a_end64_mm is not None
+                    wids_np = batch["window_idx"].numpy()
+                    if (wids_np < 0).any() or (wids_np >= len(tr_pos_lut)).any():
+                        raise ValueError(f"Training window_idx out of valid [0, {len(tr_pos_lut)}) range!")
+                    pos = tr_pos_lut[wids_np]
+                    if (pos < 0).any():
+                        raise ValueError("Training window_idx missing from C1 cache!")
+                    a_end_pair = torch.from_numpy(np.array(tr_a_end64_mm[ep, pos], dtype=np.float64, copy=True)).to(device, non_blocking=True)
+                    ae0_64 = a_end_pair[:, 0]
+                    ae5_64 = a_end_pair[:, 1]
+
+                if online_alpha:
+                    u_m0 = torch.rand((B,), device=device, generator=rng_alpha)
+                    u_v0 = torch.rand((B,), device=device, generator=rng_alpha)
+                    a0_w = torch.where(
+                        u_m0 < 0.35,
+                        torch.zeros((B,), device=device, dtype=torch.float32),
+                        torch.where(u_m0 < 0.50, torch.ones((B,), device=device, dtype=torch.float32), u_v0),
+                    ).to(torch.float64)
+                    u_m5 = torch.rand((B,), device=device, generator=rng_alpha)
+                    u_v5 = 0.5 + 0.7 * torch.rand((B,), device=device, generator=rng_alpha)
+                    a5_w = torch.where(u_m5 < 0.50, torch.ones((B,), device=device, dtype=torch.float32), u_v5).to(torch.float64)
+                    ae0_64 = ad0_64 + a0_w.view(B, 1, 1) * (ae0_64 - ad0_64)
+                    ae5_64 = ad5_64 + a5_w.view(B, 1, 1) * (ae5_64 - ad5_64)
+
+                ell0 = compute_ell_g_prior_from_p_open_fp64(
+                    batch["p_open_10" if g_dual_h else "p_open_0"].to(device, non_blocking=True),
+                    prior_eps=g_cfg.prior_eps, prior_clip=g_cfg.prior_clip,
+                )
+                ell5 = compute_ell_g_prior_from_p_open_fp64(
+                    batch["p_open_5"].to(device, non_blocking=True),
+                    prior_eps=g_cfg.prior_eps, prior_clip=g_cfg.prior_clip,
+                )
 
                 vv0 = torch.ones((B, DINO_TOTAL_TOKENS), device=device, dtype=torch.bool)
                 vv5 = torch.ones((B, DINO_TOTAL_TOKENS), device=device, dtype=torch.bool)
@@ -1503,8 +2091,10 @@ def main() -> None:
                     Z_0_aug=z0_a, vis_valid_0=vv0, dy_s0=dy_s0, dx_s0=dx_s0, dy_w0=dy_w0, dx_w0=dx_w0,
                     Z_5_aug=z5_a, vis_valid_5=vv5, dy_s5=dy_s5, dx_s5=dx_s5, dy_w5=dy_w5, dx_w5=dx_w5,
                     instr_wte=wte, instr_valid=instr_valid,
-                    A_D0_64=ad0_64, A_end0_64=ae0_64, ell_D0_64=ell0, g_star_0=batch["g_star_0"].to(device, non_blocking=True),
-                    A_D5_64=ad5_64, A_end5_64=ae5_64, ell_D5_64=ell5, g_star_5=batch["g_star_5"].to(device, non_blocking=True),
+                    A_D0_64=ad0_64, A_end0_64=ae0_64, ell_D0_64=ell0,
+                    g_star_0=batch["g_star_10" if g_dual_h else "g_star_0"].to(device, non_blocking=True),
+                    A_D5_64=ad5_64, A_end5_64=ae5_64, ell_D5_64=ell5,
+                    g_star_5=batch["g_star_5"].to(device, non_blocking=True),
                     open_frac_0=of0, width_valid_0=wv0, open_frac_5=of5, width_valid_5=wv5,
                 )
                 loss = out["loss"]
@@ -1561,13 +2151,14 @@ def main() -> None:
                         tmp_cp = cp.with_suffix(".pt.tmp")
                         torch.save(
                             {
-                                "gripper_schema_version": GRIPPER_SCHEMA_VERSION_V2,
+                                "gripper_schema_version": (GRIPPER_SCHEMA_VERSION_V3 if use_u3_online else GRIPPER_SCHEMA_VERSION_V2),
                                 "schema_sha256": SCHEMA_SHA256_V8,
                                 "frontend_manifest": actual_frontend_manifest,
                                 "af_checkpoint": str(af_path),
                                 "af_weights_sha256": af_weights_sha256,
                                 "af_ode_contract": af_ode_contract,
                                 "af_cfg": af_ck.get("cfg"),
+                                "u3_online": bool(use_u3_online),
                                 "cfg": asdict(g_cfg),
                                 "args": vars(args),
                                 "step": int(g_step),
@@ -1580,12 +2171,13 @@ def main() -> None:
                         saved_ckpts.append((g_step, cp))
                     dist.barrier()
 
+        if use_u3_online:
+            dist.all_reduce(tr_af_mae_acc, op=dist.ReduceOp.SUM)
         dist.barrier()
         dist.destroy_process_group()
         dist_active = False
 
         if rank == 0 and saved_ckpts:
-            ho_a_end64 = np.load(str(c1_dir / str(c1_man["holdout_file"])))
             g_models = {}
             steps_map = {}
             for st_n, cp in saved_ckpts:
@@ -1595,28 +2187,80 @@ def main() -> None:
                 g_sh = ck_g["ema"]["shadow"]
                 g_params = dict(gm.named_parameters())
                 if set(g_sh.keys()) != set(g_params.keys()):
-                    raise KeyError(f"Saved v2 EMA key mismatch at step={st_n}!")
+                    raise KeyError(f"Saved gripper EMA key mismatch at step={st_n}!")
                 with torch.no_grad():
                     for k, p in g_params.items():
                         gv = g_sh[k]
                         if tuple(gv.shape) != tuple(p.shape) or gv.dtype != torch.float32 or (not torch.isfinite(gv).all()):
-                            raise ValueError(f"Invalid saved v2 EMA tensor {k} at step={st_n}!")
+                            raise ValueError(f"Invalid saved gripper EMA tensor {k} at step={st_n}!")
                         p.copy_(gv.to(device=device, dtype=torch.float32))
                 gm.eval().requires_grad_(False)
                 tag = f"step_{st_n:06d}"
                 g_models[tag] = gm
                 steps_map[tag] = st_n
-            ho_res = evaluate_dual_phase_holdout_v2(
-                g_models,
-                dino,
-                store,
-                wte_gpu,
-                device,
-                ho_a_end64=ho_a_end64,
-                ho_win_indices=ho_win_idx,
-                eval_alpha_p0=((float(args.res_alpha_p0) if bool(args.refine_p0) else 0.0) if online_alpha else None),
-                eval_alpha_p5=((float(args.res_alpha_p5) if bool(args.refine_p5) else 0.0) if online_alpha else None),
-            )
+            if use_u3_online:
+                ho_res, ho_mae_p0, ho_mae_p5 = evaluate_dual_phase_holdout_u3_online(
+                    g_models,
+                    af_model,
+                    dino,
+                    ttok,
+                    store,
+                    wte_gpu,
+                    device,
+                    ho_win_indices=ho_win_idx,
+                    ode_grid=ODE_GRIDS_V8[args.ode_grid],
+                    ode_solver=args.ode_solver,
+                    noise_scale_f=args.noise_scale_f,
+                    noise_scale_a_p0=args.noise_scale_a_p0,
+                    noise_scale_a_p5=args.noise_scale_a_p5,
+                    refine_p0=c1_refine_p0,
+                    refine_p5=c1_refine_p5,
+                    antithetic_samples=int(args.antithetic_samples),
+                    eval_alpha_p0=(float(args.res_alpha_p0) if bool(args.refine_p0) else 0.0),
+                    eval_alpha_p5=(float(args.res_alpha_p5) if bool(args.refine_p5) else 0.0),
+                )
+                tr_mae_online_p0 = float(tr_af_mae_acc[0].item()) / max(1.0, float(tr_af_mae_acc[1].item()))
+                tr_mae_online_p5 = float(tr_af_mae_acc[2].item()) / max(1.0, float(tr_af_mae_acc[3].item()))
+                n_tr_diag = min(len(ho_win_idx), len(tr_win_idx))
+                tr_diag_pos = np.unique(np.linspace(0, len(tr_win_idx) - 1, num=n_tr_diag, dtype=np.int64))
+                tr_diag_idx = tr_win_idx[tr_diag_pos]
+                tr_mae_clean_p0, tr_mae_clean_p5 = measure_clean_af_mae_u3_online(
+                    af_model,
+                    dino,
+                    ttok,
+                    store,
+                    wte_gpu,
+                    device,
+                    win_indices=tr_diag_idx,
+                    ode_grid=ODE_GRIDS_V8[args.ode_grid],
+                    ode_solver=args.ode_solver,
+                    noise_scale_f=args.noise_scale_f,
+                    noise_scale_a_p0=args.noise_scale_a_p0,
+                    noise_scale_a_p5=args.noise_scale_a_p5,
+                    refine_p0=c1_refine_p0,
+                    refine_p5=c1_refine_p5,
+                    antithetic_samples=int(args.antithetic_samples),
+                )
+                stacking_ratio_p0 = ho_mae_p0 / max(1e-12, tr_mae_clean_p0)
+                stacking_ratio_p5 = ho_mae_p5 / max(1e-12, tr_mae_clean_p5)
+                ho_res["tr_af_mae_p0_clean"] = float(tr_mae_clean_p0)
+                ho_res["tr_af_mae_p5_clean"] = float(tr_mae_clean_p5)
+                ho_res["tr_af_mae_p0_online_aug"] = float(tr_mae_online_p0)
+                ho_res["tr_af_mae_p5_online_aug"] = float(tr_mae_online_p5)
+            else:
+                assert c1_man is not None
+                ho_a_end64 = np.load(str(c1_dir / str(c1_man["holdout_file"])))
+                ho_res = evaluate_dual_phase_holdout_v2(
+                    g_models,
+                    dino,
+                    store,
+                    wte_gpu,
+                    device,
+                    ho_a_end64=ho_a_end64,
+                    ho_win_indices=ho_win_idx,
+                    eval_alpha_p0=((float(args.res_alpha_p0) if bool(args.refine_p0) else 0.0) if online_alpha else None),
+                    eval_alpha_p5=((float(args.res_alpha_p5) if bool(args.refine_p5) else 0.0) if online_alpha else None),
+                )
             for tag, st_n in steps_map.items():
                 ho_res["checkpoints"][tag]["step"] = st_n
             gate = select_gripper_v2_fixed_dp_gate(
@@ -1632,9 +2276,12 @@ def main() -> None:
             ho_res["stacking_ratio_p5_requested_epochs"] = float(stacking_ratio_p5)
             ho_res["schema_sha256"] = SCHEMA_SHA256_V8
             ho_res["af_weights_sha256"] = af_weights_sha256
+            ho_res["af_checkpoint_file_sha256"] = af_checkpoint_file_sha256
+            ho_res["trained_file_sha256"] = {cp.name: _sha256_file_stream(cp) for _, cp in saved_ckpts}
             ho_res["af_ode_contract"] = af_ode_contract
             ho_res["use_proprio_width"] = bool(args.use_proprio_width)
             ho_res["alpha_aug_mode"] = str(args.alpha_aug_mode)
+            ho_res["u3_online"] = bool(use_u3_online)
             ho_res["world_size"] = int(world_size)
             ho_res["selection_gate"] = gate
             sum_name = "gripper_v2_diag_summary.json" if full_split_diag else "gripper_v2_holdout_summary.json"

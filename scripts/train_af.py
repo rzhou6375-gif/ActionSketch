@@ -62,7 +62,11 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from actionsketch.calvin_dataset import CalvinV8TripleStore, PrefetchedCalvinV8Loader
-from actionsketch.losses import augment_triple_synced_images_v8, compute_v8_paired_bridge_loss
+from actionsketch.losses import (
+    augment_pair_synced_images_v8,
+    augment_triple_synced_images_v8,
+    compute_v8_paired_bridge_loss,
+)
 from actionsketch.model import (
     AFv8Config,
     AFv8PairedBridgeFlowModel,
@@ -75,15 +79,17 @@ from actionsketch.schema import (
     GLOBAL_S_A,
     GLOBAL_S_A_UNCLIPPED,
     GLOBAL_S_A_UNCLIPPED_FULL,
+    HORIZON,
     MOTION_DIM,
     ODE_GRIDS_V8,
     OptionalWandbLogger,
     SCHEMA_SHA256_V8,
     SCHEMA_VERSION,
+    SUFFIX_LEN,
     compute_sigma_a_from_s_a,
     compute_soft_grip_from_p_open,
     compute_source_files_sha256_v8,
-    encode_state22_fp64_to_fp32,
+    encode_state19_fp64_to_fp32,
     enforce_no_tf32_strict,
 )
 from actionsketch.ttok import load_frozen_ttok
@@ -197,6 +203,35 @@ class _CompiledDinoTrainHelper:
         z10 = torch.cat([h[4 * B : 5 * B], h[5 * B : 6 * B]], dim=1).contiguous()
         return z0, z5, z10
 
+    @torch.no_grad()
+    def encode_pair(
+        self,
+        st_cur: torch.Tensor,
+        wr_cur: torch.Tensor,
+        st10: torch.Tensor,
+        wr10: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        B = int(st_cur.shape[0])
+        all_imgs = torch.cat([st_cur, wr_cur, st10, wr10], dim=0)
+        if self.precision == "fp32" or self.device.type != "cuda":
+            h = self.dino.encode_l12_batch(all_imgs)
+        else:
+            with torch.autocast("cuda", enabled=False):
+                x_f32 = all_imgs.to(device=self.device, dtype=torch.float32, non_blocking=True).contiguous()
+                imgs_norm = ((x_f32 - self.dino.im_mean) / self.dino.im_std).contiguous()
+            assert self._compiled_fn is not None
+            if self.precision == "tf32":
+                with _scoped_tf32(True):
+                    with torch.autocast("cuda", enabled=False):
+                        h = self._compiled_fn(imgs_norm).detach().to(torch.float32).contiguous()
+            else:
+                with torch.autocast("cuda", dtype=torch.bfloat16):
+                    h = self._compiled_fn(imgs_norm)
+                h = h.detach().to(torch.float32).contiguous()
+        z_cur = torch.cat([h[0 * B : 1 * B], h[1 * B : 2 * B]], dim=1).contiguous()
+        z10 = torch.cat([h[2 * B : 3 * B], h[3 * B : 4 * B]], dim=1).contiguous()
+        return z_cur, z10
+
 
 @torch.no_grad()
 def _encode_triple_dino_fp32(
@@ -241,8 +276,8 @@ def run_offline_holdout_diagnostics_v8(
 
     pr_mse_true_s = pr_mse_swap_s = pr_mse_true_w = pr_mse_swap_w = 0.0
     copy_z5_s = copy_z5_w = f0_pers_s = f0_pers_w = 0.0
-    act_l1_b1 = act_l1_stoch = act_l1_det = act_l1_stale = act_l1_frozF = act_l1_liveOff = act_l1_fReadOff = 0.0
-    o_b1 = o_st = o_dt = n_b1 = n_st = n_dt = f_b1 = f_st = f_dt = 0.0
+    act_l1_b1 = act_l1_stoch = act_l1_a2 = act_l1_det = act_l1_stale = act_l1_frozF = act_l1_liveOff = act_l1_fReadOff = 0.0
+    o_b1 = o_st = o_a2 = n_b1 = n_st = n_a2 = f_b1 = f_st = f_a2 = 0.0
     cnt_o = cnt_n = cnt_f = cnt_tot = cnt_win = 0
     from actionsketch.schema import compute_aff6_phys_bounds_fp64
     aff_lo6_np, aff_hi6_np = compute_aff6_phys_bounds_fp64(store.q01_6, store.q99_6)
@@ -255,12 +290,16 @@ def run_offline_holdout_diagnostics_v8(
     out_b_gt_u = out_b_st_u = out_b_a2_u = 0.0
     out_b_cnt = 0
     is_unclipped_target = (str(getattr(model.cfg, "action_target_mode", "aff6_unclipped")) == "aff6_unclipped")
-    p0_l1_b1 = p0_l1_stoch = p0_l1_det = 0.0
-    p0_o_b1 = p0_o_st = p0_o_dt = p0_n_b1 = p0_n_st = p0_n_dt = 0.0
-    p0_on_b1 = p0_on_st = p0_on_dt = p0_f_b1 = p0_f_st = p0_f_dt = 0.0
-    p0_cnt_o = p0_cnt_n = p0_cnt_on = p0_cnt_f = p0_cnt_tot = 0
+    dual_h = bool(getattr(model.cfg, "dual_horizon_10_5", False))
+    p0_l1_b1 = p0_l1_stoch = p0_l1_a2 = 0.0
+    p0_tail_l1_b1 = p0_tail_l1_stoch = p0_tail_l1_a2 = 0.0
+    p0_o_b1 = p0_o_st = p0_o_a2 = p0_n_b1 = p0_n_st = p0_n_a2 = 0.0
+    p0_on_b1 = p0_on_st = p0_on_a2 = p0_f_b1 = p0_f_st = p0_f_a2 = 0.0
+    p0_cnt_o = p0_cnt_n = p0_cnt_on = p0_cnt_f = p0_cnt_tot = p0_tail_cnt = 0
     t0_lam_inv_va: Optional[float] = None
     t0_lam_inv_vf: Optional[float] = None
+    t1_lam_inv_va: Optional[float] = None
+    t1_lam_inv_vf: Optional[float] = None
 
     def _dyn20_mse(pred: torch.Tensor, tgt: torch.Tensor, z5_v: torch.Tensor) -> float:
         diff_true = (tgt - z5_v).double()
@@ -298,7 +337,7 @@ def run_offline_holdout_diagnostics_v8(
         A_star = batch["A_star_clip_5"].to(device)
         A_phys5 = batch["A_exec_phys_5"].to(device)
 
-        st22_5 = encode_state22_fp64_to_fp32(
+        st19_5 = encode_state19_fp64_to_fp32(
             state7_cur=batch["state7_t5_f64"].to(device),
             state7_cur_valid=batch["state7_t5_valid"].to(device),
             state7_prev5=batch["state7_t0_f64"].to(device),
@@ -317,87 +356,98 @@ def run_offline_holdout_diagnostics_v8(
 
         lam_diag = torch.ones((B,), device=device, dtype=torch.float32) if bool(getattr(model.cfg, "action_lambda_cond", False)) else None
         if b_idx == 0 and bool(getattr(model.cfg, "action_lambda_cond", False)):
-            _t0 = torch.zeros((B,), device=device, dtype=torch.float32)
             _vis_v = torch.ones((B, 392), device=device, dtype=torch.bool)
             _ph5 = torch.ones((B,), device=device, dtype=torch.float32)
             _f_in = F0 + float(model.cfg.sigma_f) * eps_F
             _a_in = A_D + model.sigma_a_vec.to(device=device, dtype=torch.float32).view(1, 1, 6) * eps_A
-            _vf_lo, _va_lo = model.forward_velocity(
-                F_s=_f_in, A_t=_a_in, s_tau=_t0, t_tau=_t0, Z_cur=z5, F_0=F0,
-                A_D_10=A_D_10, g_soft_10=g_soft_10, state_22=st22_5, phase_bit=_ph5,
-                vis_valid=_vis_v, lang_kv_f=lkv_f, lang_kv_a=lkv_a,
-                lang_valid_f=instr_valid, lang_valid_a=instr_valid,
-                action_lambda=torch.full((B,), 0.5, device=device, dtype=torch.float32),
+            for _tau_chk in (0.0, 1.0):
+                _tt = torch.full((B,), _tau_chk, device=device, dtype=torch.float32)
+                _vf_lo, _va_lo = model.forward_velocity(
+                    F_s=_f_in, A_t=_a_in, s_tau=_tt, t_tau=_tt, Z_cur=z5, F_0=F0,
+                    A_D_10=A_D_10, g_soft_10=g_soft_10, state_cond=st19_5, phase_bit=_ph5,
+                    vis_valid=_vis_v, lang_kv_f=lkv_f, lang_kv_a=lkv_a,
+                    lang_valid_f=instr_valid, lang_valid_a=instr_valid,
+                    action_lambda=torch.full((B,), 0.5, device=device, dtype=torch.float32),
+                )
+                _vf_hi, _va_hi = model.forward_velocity(
+                    F_s=_f_in, A_t=_a_in, s_tau=_tt, t_tau=_tt, Z_cur=z5, F_0=F0,
+                    A_D_10=A_D_10, g_soft_10=g_soft_10, state_cond=st19_5, phase_bit=_ph5,
+                    vis_valid=_vis_v, lang_kv_f=lkv_f, lang_kv_a=lkv_a,
+                    lang_valid_f=instr_valid, lang_valid_a=instr_valid,
+                    action_lambda=torch.full((B,), 1.0, device=device, dtype=torch.float32),
+                )
+                if _tau_chk == 0.0:
+                    t0_lam_inv_vf = float((_vf_lo - _vf_hi).abs().max().item())
+                    t0_lam_inv_va = float((_va_lo - _va_hi).abs().max().item())
+                else:
+                    t1_lam_inv_vf = float((_vf_lo - _vf_hi).abs().max().item())
+                    t1_lam_inv_va = float((_va_lo - _va_hi).abs().max().item())
+
+        def _anti2_sample(
+            *,
+            f0_in: torch.Tensor,
+            ad10_in: torch.Tensor,
+            po10_in: torch.Tensor,
+            zc_in: torch.Tensor,
+            st_in: torch.Tensor,
+            ph_in: float,
+            ef_in: torch.Tensor,
+            ea_in: torch.Tensor,
+            froz_f: bool = False,
+            live_off: bool = False,
+            fread_off: bool = False,
+        ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+            fp, ap = model.sample_coupled_ode(
+                F_0=f0_in, A_D_10=ad10_in, p_open_10=po10_in, Z_cur=zc_in, state_cond=st_in, phase_bit=ph_in,
+                lang_kv_f=lkv_f, lang_kv_a=lkv_a, lang_valid=instr_valid,
+                eps_F=ef_in, eps_A=ea_in, ode_grid=grid, noise_scale_F=1.0, noise_scale_A=1.0,
+                freeze_future_ode=froz_f, disable_action_live_kv=live_off, disable_action_future_read=fread_off,
+                action_lambda=lam_diag,
             )
-            _vf_hi, _va_hi = model.forward_velocity(
-                F_s=_f_in, A_t=_a_in, s_tau=_t0, t_tau=_t0, Z_cur=z5, F_0=F0,
-                A_D_10=A_D_10, g_soft_10=g_soft_10, state_22=st22_5, phase_bit=_ph5,
-                vis_valid=_vis_v, lang_kv_f=lkv_f, lang_kv_a=lkv_a,
-                lang_valid_f=instr_valid, lang_valid_a=instr_valid,
-                action_lambda=torch.full((B,), 1.0, device=device, dtype=torch.float32),
+            fm, am = model.sample_coupled_ode(
+                F_0=f0_in, A_D_10=ad10_in, p_open_10=po10_in, Z_cur=zc_in, state_cond=st_in, phase_bit=ph_in,
+                lang_kv_f=lkv_f, lang_kv_a=lkv_a, lang_valid=instr_valid,
+                eps_F=-ef_in, eps_A=-ea_in, ode_grid=grid, noise_scale_F=1.0, noise_scale_A=1.0,
+                freeze_future_ode=froz_f, disable_action_live_kv=live_off, disable_action_future_read=fread_off,
+                action_lambda=lam_diag,
             )
-            t0_lam_inv_vf = float((_vf_lo - _vf_hi).abs().max().item())
-            t0_lam_inv_va = float((_va_lo - _va_hi).abs().max().item())
-        F_st, A_st = model.sample_coupled_ode(
-            F_0=F0, A_D_10=A_D_10, p_open_10=p_open_10, Z_cur=z5, state_22=st22_5, phase_bit=1.0,
-            lang_kv_f=lkv_f, lang_kv_a=lkv_a, lang_valid=instr_valid,
-            eps_F=eps_F, eps_A=eps_A, ode_grid=grid, noise_scale_F=1.0, noise_scale_A=1.0,
-            action_lambda=lam_diag,
+            return fp, ap, 0.5 * (fp + fm), 0.5 * (ap + am)
+
+        F_st, A_st, F_a2, A_a2 = _anti2_sample(
+            f0_in=F0, ad10_in=A_D_10, po10_in=p_open_10, zc_in=z5, st_in=st19_5, ph_in=1.0, ef_in=eps_F, ea_in=eps_A
         )
-        _, A_st_neg = model.sample_coupled_ode(
-            F_0=F0, A_D_10=A_D_10, p_open_10=p_open_10, Z_cur=z5, state_22=st22_5, phase_bit=1.0,
-            lang_kv_f=lkv_f, lang_kv_a=lkv_a, lang_valid=instr_valid,
-            eps_F=-eps_F, eps_A=-eps_A, ode_grid=grid, noise_scale_F=1.0, noise_scale_A=1.0,
-            action_lambda=lam_diag,
-        )
-        A_a2 = 0.5 * (A_st + A_st_neg)
-        F_dt, A_dt = model.sample_coupled_ode(
-            F_0=F0, A_D_10=A_D_10, p_open_10=p_open_10, Z_cur=z5, state_22=st22_5, phase_bit=1.0,
+        _, A_dt = model.sample_coupled_ode(
+            F_0=F0, A_D_10=A_D_10, p_open_10=p_open_10, Z_cur=z5, state_cond=st19_5, phase_bit=1.0,
             lang_kv_f=lkv_f, lang_kv_a=lkv_a, lang_valid=instr_valid,
             eps_F=None, eps_A=None, ode_grid=grid, noise_scale_F=0.0, noise_scale_A=0.0,
             action_lambda=lam_diag,
         )
         F0_stale = z0 if model.cfg.route_mode == "route2_z5" else F0
-        _, A_stale = model.sample_coupled_ode(
-            F_0=F0_stale, A_D_10=A_D_10, p_open_10=p_open_10, Z_cur=z0, state_22=st22_5, phase_bit=1.0,
-            lang_kv_f=lkv_f, lang_kv_a=lkv_a, lang_valid=instr_valid,
-            eps_F=None, eps_A=None, ode_grid=grid, noise_scale_F=0.0, noise_scale_A=0.0,
-            action_lambda=lam_diag,
+        _, _, _, A_stale = _anti2_sample(
+            f0_in=F0_stale, ad10_in=A_D_10, po10_in=p_open_10, zc_in=z0, st_in=st19_5, ph_in=1.0, ef_in=eps_F, ea_in=eps_A
         )
-        _, A_frozF = model.sample_coupled_ode(
-            F_0=F0, A_D_10=A_D_10, p_open_10=p_open_10, Z_cur=z5, state_22=st22_5, phase_bit=1.0,
-            lang_kv_f=lkv_f, lang_kv_a=lkv_a, lang_valid=instr_valid,
-            eps_F=None, eps_A=None, ode_grid=grid, noise_scale_F=0.0, noise_scale_A=0.0,
-            freeze_future_ode=True, action_lambda=lam_diag,
+        _, _, _, A_frozF = _anti2_sample(
+            f0_in=F0, ad10_in=A_D_10, po10_in=p_open_10, zc_in=z5, st_in=st19_5, ph_in=1.0, ef_in=eps_F, ea_in=eps_A, froz_f=True
         )
-        _, A_liveOff = model.sample_coupled_ode(
-            F_0=F0, A_D_10=A_D_10, p_open_10=p_open_10, Z_cur=z5, state_22=st22_5, phase_bit=1.0,
-            lang_kv_f=lkv_f, lang_kv_a=lkv_a, lang_valid=instr_valid,
-            eps_F=None, eps_A=None, ode_grid=grid, noise_scale_F=0.0, noise_scale_A=0.0,
-            disable_action_live_kv=True, action_lambda=lam_diag,
+        _, _, _, A_liveOff = _anti2_sample(
+            f0_in=F0, ad10_in=A_D_10, po10_in=p_open_10, zc_in=z5, st_in=st19_5, ph_in=1.0, ef_in=eps_F, ea_in=eps_A, live_off=True
         )
-        _, A_fReadOff = model.sample_coupled_ode(
-            F_0=F0, A_D_10=A_D_10, p_open_10=p_open_10, Z_cur=z5, state_22=st22_5, phase_bit=1.0,
-            lang_kv_f=lkv_f, lang_kv_a=lkv_a, lang_valid=instr_valid,
-            eps_F=None, eps_A=None, ode_grid=grid, noise_scale_F=0.0, noise_scale_A=0.0,
-            disable_action_future_read=True, action_lambda=lam_diag,
+        _, _, _, A_fReadOff = _anti2_sample(
+            f0_in=F0, ad10_in=A_D_10, po10_in=p_open_10, zc_in=z5, st_in=st19_5, ph_in=1.0, ef_in=eps_F, ea_in=eps_A, fread_off=True
         )
 
         perm_swap = torch.roll(torch.arange(B, device=device), shifts=1)
-        F_pr_swap, _ = model.sample_coupled_ode(
-            F_0=F0, A_D_10=A_D_10[perm_swap], p_open_10=p_open_10[perm_swap], Z_cur=z5, state_22=st22_5, phase_bit=1.0,
-            lang_kv_f=lkv_f, lang_kv_a=lkv_a, lang_valid=instr_valid,
-            eps_F=None, eps_A=None, ode_grid=grid, noise_scale_F=0.0, noise_scale_A=0.0,
-            action_lambda=lam_diag,
+        _, _, F_pr_swap, _ = _anti2_sample(
+            f0_in=F0, ad10_in=A_D_10[perm_swap], po10_in=p_open_10[perm_swap], zc_in=z5, st_in=st19_5, ph_in=1.0, ef_in=eps_F, ea_in=eps_A
         )
 
         copy_z5_s += _dyn20_mse(z5[:, :196], z10[:, :196], z5[:, :196])
         copy_z5_w += _dyn20_mse(z5[:, 196:], z10[:, 196:], z5[:, 196:])
         f0_pers_s += _dyn20_mse(F0[:, :196], z10[:, :196], z5[:, :196])
         f0_pers_w += _dyn20_mse(F0[:, 196:], z10[:, 196:], z5[:, 196:])
-        pr_mse_true_s += _dyn20_mse(F_dt[:, :196], z10[:, :196], z5[:, :196])
+        pr_mse_true_s += _dyn20_mse(F_a2[:, :196], z10[:, :196], z5[:, :196])
         pr_mse_swap_s += _dyn20_mse(F_pr_swap[:, :196], z10[:, :196], z5[:, :196])
-        pr_mse_true_w += _dyn20_mse(F_dt[:, 196:], z10[:, 196:], z5[:, 196:])
+        pr_mse_true_w += _dyn20_mse(F_a2[:, 196:], z10[:, 196:], z5[:, 196:])
         pr_mse_swap_w += _dyn20_mse(F_pr_swap[:, 196:], z10[:, 196:], z5[:, 196:])
 
         a_tgt_eval = A_phys5.double() if is_unclipped_target else A_star.double()
@@ -405,6 +455,7 @@ def run_offline_holdout_diagnostics_v8(
             return torch.clamp(x, min=aff_lo6_t, max=aff_hi6_t) if is_unclipped_target else x.clamp(-1.0, 1.0)
         e_b1 = (A_D.double() - a_tgt_eval).abs()
         e_st = (_clamp_eval(A_st) - a_tgt_eval).abs()
+        e_a2 = (_clamp_eval(A_a2) - a_tgt_eval).abs()
         e_dt = (_clamp_eval(A_dt) - a_tgt_eval).abs()
         e_sl = (_clamp_eval(A_stale) - a_tgt_eval).abs()
         e_ff = (_clamp_eval(A_frozF) - a_tgt_eval).abs()
@@ -436,14 +487,15 @@ def run_offline_holdout_diagnostics_v8(
 
         act_l1_b1 += float(e_b1.sum().item())
         act_l1_stoch += float(e_st.sum().item())
+        act_l1_a2 += float(e_a2.sum().item())
         act_l1_det += float(e_dt.sum().item())
         act_l1_stale += float(e_sl.sum().item())
         act_l1_frozF += float(e_ff.sum().item())
         act_l1_liveOff += float(e_lo.sum().item())
         act_l1_fReadOff += float(e_fo.sum().item())
-        o_b1 += float(e_b1[m_o].sum().item()); o_st += float(e_st[m_o].sum().item()); o_dt += float(e_dt[m_o].sum().item())
-        n_b1 += float(e_b1[m_n].sum().item()); n_st += float(e_st[m_n].sum().item()); n_dt += float(e_dt[m_n].sum().item())
-        f_b1 += float(e_b1[m_f].sum().item()); f_st += float(e_st[m_f].sum().item()); f_dt += float(e_dt[m_f].sum().item())
+        o_b1 += float(e_b1[m_o].sum().item()); o_st += float(e_st[m_o].sum().item()); o_a2 += float(e_a2[m_o].sum().item())
+        n_b1 += float(e_b1[m_n].sum().item()); n_st += float(e_st[m_n].sum().item()); n_a2 += float(e_a2[m_n].sum().item())
+        f_b1 += float(e_b1[m_f].sum().item()); f_st += float(e_st[m_f].sum().item()); f_a2 += float(e_a2[m_f].sum().item())
         cnt_o += int(m_o.sum().item()); cnt_n += int(m_n.sum().item()); cnt_f += int(m_f.sum().item())
         cnt_tot += int(e_b1.numel())
         cnt_win += B
@@ -452,7 +504,7 @@ def run_offline_holdout_diagnostics_v8(
             A_D_0 = batch["A_D_0"].to(device)
             A_star_0 = batch["A_star_clip_0"].to(device)
             A_phys0 = batch["A_exec_phys_0"].to(device)
-            st22_p0 = encode_state22_fp64_to_fp32(
+            st19_p0 = encode_state19_fp64_to_fp32(
                 state7_cur=batch["state7_t0_f64"].to(device),
                 state7_cur_valid=batch["state7_t0_valid"].to(device),
                 state7_prev5=batch["state7_t0_prev5_f64"].to(device),
@@ -461,49 +513,52 @@ def run_offline_holdout_diagnostics_v8(
             )
             F0_p0 = z0 if model.cfg.route_mode == "route2_z5" else F0
             eps_F_0 = torch.randn(F0_p0.shape, device=device, generator=rng_p0)
-            eps_A_0 = torch.randn(A_D_0.shape, device=device, generator=rng_p0)
-            _, A_p0_st = model.sample_coupled_ode(
-                F_0=F0_p0, A_D_10=A_D_10, p_open_10=p_open_10, Z_cur=z0, state_22=st22_p0, phase_bit=0.0,
-                lang_kv_f=lkv_f, lang_kv_a=lkv_a, lang_valid=instr_valid,
-                eps_F=eps_F_0, eps_A=eps_A_0, ode_grid=grid, noise_scale_F=1.0, noise_scale_A=1.0,
-                action_lambda=lam_diag,
+            eps_A_0_shape = (B, HORIZON, MOTION_DIM) if dual_h else A_D_0.shape
+            eps_A_0 = torch.randn(eps_A_0_shape, device=device, generator=rng_p0)
+            _, A_p0_st_full, _, A_p0_a2_full = _anti2_sample(
+                f0_in=F0_p0, ad10_in=A_D_10, po10_in=p_open_10, zc_in=z0, st_in=st19_p0, ph_in=0.0, ef_in=eps_F_0, ea_in=eps_A_0
             )
-            _, A_p0_dt = model.sample_coupled_ode(
-                F_0=F0_p0, A_D_10=A_D_10, p_open_10=p_open_10, Z_cur=z0, state_22=st22_p0, phase_bit=0.0,
-                lang_kv_f=lkv_f, lang_kv_a=lkv_a, lang_valid=instr_valid,
-                eps_F=None, eps_A=None, ode_grid=grid, noise_scale_F=0.0, noise_scale_A=0.0,
-                action_lambda=lam_diag,
-            )
+            A_p0_st = A_p0_st_full[:, :SUFFIX_LEN, :]
+            A_p0_a2 = A_p0_a2_full[:, :SUFFIX_LEN, :]
             a0_tgt_eval = A_phys0.double() if is_unclipped_target else A_star_0.double()
             e0_b1 = (A_D_0.double() - a0_tgt_eval).abs()
             e0_st = (_clamp_eval(A_p0_st) - a0_tgt_eval).abs()
-            e0_dt = (_clamp_eval(A_p0_dt) - a0_tgt_eval).abs()
+            e0_a2 = (_clamp_eval(A_p0_a2) - a0_tgt_eval).abs()
             m0_o = e0_b1 <= 0.0625
             m0_n = (e0_b1 > 0.0625) & (e0_b1 <= 0.1875)
             m0_on = e0_b1 <= 0.1875
             m0_f = e0_b1 > 0.1875
             p0_l1_b1 += float(e0_b1.sum().item())
             p0_l1_stoch += float(e0_st.sum().item())
-            p0_l1_det += float(e0_dt.sum().item())
-            p0_o_b1 += float(e0_b1[m0_o].sum().item()); p0_o_st += float(e0_st[m0_o].sum().item()); p0_o_dt += float(e0_dt[m0_o].sum().item())
-            p0_n_b1 += float(e0_b1[m0_n].sum().item()); p0_n_st += float(e0_st[m0_n].sum().item()); p0_n_dt += float(e0_dt[m0_n].sum().item())
-            p0_on_b1 += float(e0_b1[m0_on].sum().item()); p0_on_st += float(e0_st[m0_on].sum().item()); p0_on_dt += float(e0_dt[m0_on].sum().item())
-            p0_f_b1 += float(e0_b1[m0_f].sum().item()); p0_f_st += float(e0_st[m0_f].sum().item()); p0_f_dt += float(e0_dt[m0_f].sum().item())
+            p0_l1_a2 += float(e0_a2.sum().item())
+            p0_o_b1 += float(e0_b1[m0_o].sum().item()); p0_o_st += float(e0_st[m0_o].sum().item()); p0_o_a2 += float(e0_a2[m0_o].sum().item())
+            p0_n_b1 += float(e0_b1[m0_n].sum().item()); p0_n_st += float(e0_st[m0_n].sum().item()); p0_n_a2 += float(e0_a2[m0_n].sum().item())
+            p0_on_b1 += float(e0_b1[m0_on].sum().item()); p0_on_st += float(e0_st[m0_on].sum().item()); p0_on_a2 += float(e0_a2[m0_on].sum().item())
+            p0_f_b1 += float(e0_b1[m0_f].sum().item()); p0_f_st += float(e0_st[m0_f].sum().item()); p0_f_a2 += float(e0_a2[m0_f].sum().item())
             p0_cnt_o += int(m0_o.sum().item()); p0_cnt_n += int(m0_n.sum().item())
             p0_cnt_on += int(m0_on.sum().item()); p0_cnt_f += int(m0_f.sum().item()); p0_cnt_tot += int(e0_b1.numel())
+            if dual_h:
+                e0t_b1 = (A_D.double() - a_tgt_eval).abs()
+                e0t_st = (_clamp_eval(A_p0_st_full[:, SUFFIX_LEN:, :]) - a_tgt_eval).abs()
+                e0t_a2 = (_clamp_eval(A_p0_a2_full[:, SUFFIX_LEN:, :]) - a_tgt_eval).abs()
+                p0_tail_l1_b1 += float(e0t_b1.sum().item())
+                p0_tail_l1_stoch += float(e0t_st.sum().item())
+                p0_tail_l1_a2 += float(e0t_a2.sum().item())
+                p0_tail_cnt += int(e0t_b1.numel())
 
     nb = max(1, min(n_batches, cnt_win // max(1, batch_size)))
     cnt_on = cnt_o + cnt_n
     res_d: Dict[str, Any] = {
         "action_target_mode": str(getattr(model.cfg, "action_target_mode", "aff6_unclipped")),
+        "diag_ablation_regime": "in_dist_anti2_ns1p0",
         "unclipped_phys_diag": {
             "mae_unc_b1": round(unc_l1_b1 / max(1, cnt_tot), 6),
             "mae_unc_stoch": round(unc_l1_st / max(1, cnt_tot), 6),
-            "mae_unc_det": round(unc_l1_dt / max(1, cnt_tot), 6),
+            "mae_unc_det_ood": round(unc_l1_dt / max(1, cnt_tot), 6),
             "mae_unc_anti2": round(unc_l1_a2 / max(1, cnt_tot), 6),
             "mae_phys_b1": round(phys_l1_b1 / max(1, cnt_tot), 6),
             "mae_phys_stoch": round(phys_l1_st / max(1, cnt_tot), 6),
-            "mae_phys_det": round(phys_l1_dt / max(1, cnt_tot), 6),
+            "mae_phys_det_ood": round(phys_l1_dt / max(1, cnt_tot), 6),
             "mae_phys_anti2": round(phys_l1_a2 / max(1, cnt_tot), 6),
             "outer_B_gt_unclipped": round(out_b_gt_u / max(1, out_b_cnt), 6),
             "outer_B_stoch_eval": round(out_b_st_u / max(1, out_b_cnt), 6),
@@ -525,39 +580,47 @@ def run_offline_holdout_diagnostics_v8(
         "paired_dyn20_wrist_perm_gain_pct": round(100.0 * (pr_mse_swap_w - pr_mse_true_w) / max(pr_mse_swap_w, 1e-9), 2),
         "mae_all_b1": round(act_l1_b1 / max(cnt_tot, 1), 6),
         "mae_all_stoch": round(act_l1_stoch / max(cnt_tot, 1), 6),
-        "mae_all_det": round(act_l1_det / max(cnt_tot, 1), 6),
-        "mae_all_stale_det": round(act_l1_stale / max(cnt_tot, 1), 6),
-        "mae_all_frozenF_det": round(act_l1_frozF / max(cnt_tot, 1), 6),
-        "mae_all_liveOff_det": round(act_l1_liveOff / max(cnt_tot, 1), 6),
-        "mae_all_futureReadOff_det": round(act_l1_fReadOff / max(cnt_tot, 1), 6),
+        "mae_all_anti2": round(act_l1_a2 / max(cnt_tot, 1), 6),
+        "mae_all_det_ood": round(act_l1_det / max(cnt_tot, 1), 6),
+        "mae_all_stale_anti2": round(act_l1_stale / max(cnt_tot, 1), 6),
+        "mae_all_frozenF_anti2": round(act_l1_frozF / max(cnt_tot, 1), 6),
+        "mae_all_liveOff_anti2": round(act_l1_liveOff / max(cnt_tot, 1), 6),
+        "mae_all_futureReadOff_anti2": round(act_l1_fReadOff / max(cnt_tot, 1), 6),
         "delta_O_stoch_bins": round((o_st - o_b1) / max(cnt_o, 1) / 0.125, 4),
-        "delta_O_det_bins": round((o_dt - o_b1) / max(cnt_o, 1) / 0.125, 4),
+        "delta_O_anti2_bins": round((o_a2 - o_b1) / max(cnt_o, 1) / 0.125, 4),
         "delta_N_stoch_bins": round((n_st - n_b1) / max(cnt_n, 1) / 0.125, 4),
-        "delta_N_det_bins": round((n_dt - n_b1) / max(cnt_n, 1) / 0.125, 4),
+        "delta_N_anti2_bins": round((n_a2 - n_b1) / max(cnt_n, 1) / 0.125, 4),
         "delta_ON_stoch_bins": round(((o_st + n_st) - (o_b1 + n_b1)) / max(cnt_on, 1) / 0.125, 4),
-        "delta_ON_det_bins": round(((o_dt + n_dt) - (o_b1 + n_b1)) / max(cnt_on, 1) / 0.125, 4),
+        "delta_ON_anti2_bins": round(((o_a2 + n_a2) - (o_b1 + n_b1)) / max(cnt_on, 1) / 0.125, 4),
         "rescue_F_stoch_bins": round((f_b1 - f_st) / max(cnt_f, 1) / 0.125, 4),
-        "rescue_F_det_bins": round((f_b1 - f_dt) / max(cnt_f, 1) / 0.125, 4),
+        "rescue_F_anti2_bins": round((f_b1 - f_a2) / max(cnt_f, 1) / 0.125, 4),
     }
     if t0_lam_inv_va is not None and t0_lam_inv_vf is not None:
-        res_d["t0_lambda_invariance"] = {
-            "max_abs_diff_vA_lam0p5_vs_1p0": round(t0_lam_inv_va, 8),
-            "max_abs_diff_vF_lam0p5_vs_1p0": round(t0_lam_inv_vf, 8),
+        res_d["lambda_endpoint_invariance"] = {
+            "t0_max_abs_diff_vA_lam0p5_vs_1p0": round(t0_lam_inv_va, 8),
+            "t0_max_abs_diff_vF_lam0p5_vs_1p0": round(t0_lam_inv_vf, 8),
+            "t1_max_abs_diff_vA_lam0p5_vs_1p0": (round(t1_lam_inv_va, 8) if t1_lam_inv_va is not None else None),
+            "t1_max_abs_diff_vF_lam0p5_vs_1p0": (round(t1_lam_inv_vf, 8) if t1_lam_inv_vf is not None else None),
         }
     if float(p_pair0) > 0.0 and p0_cnt_tot > 0:
-        res_d["p0_diag"] = {
-            "mae_p0_b1": round(p0_l1_b1 / max(p0_cnt_tot, 1), 6),
-            "mae_p0_stoch": round(p0_l1_stoch / max(p0_cnt_tot, 1), 6),
-            "mae_p0_det": round(p0_l1_det / max(p0_cnt_tot, 1), 6),
+        p0_d: Dict[str, Any] = {
+            "mae_p0_head5_b1": round(p0_l1_b1 / max(p0_cnt_tot, 1), 6),
+            "mae_p0_head5_stoch": round(p0_l1_stoch / max(p0_cnt_tot, 1), 6),
+            "mae_p0_head5_anti2": round(p0_l1_a2 / max(p0_cnt_tot, 1), 6),
             "delta_O_p0_stoch_bins": round((p0_o_st - p0_o_b1) / max(p0_cnt_o, 1) / 0.125, 4),
-            "delta_O_p0_det_bins": round((p0_o_dt - p0_o_b1) / max(p0_cnt_o, 1) / 0.125, 4),
+            "delta_O_p0_anti2_bins": round((p0_o_a2 - p0_o_b1) / max(p0_cnt_o, 1) / 0.125, 4),
             "delta_N_p0_stoch_bins": round((p0_n_st - p0_n_b1) / max(p0_cnt_n, 1) / 0.125, 4),
-            "delta_N_p0_det_bins": round((p0_n_dt - p0_n_b1) / max(p0_cnt_n, 1) / 0.125, 4),
+            "delta_N_p0_anti2_bins": round((p0_n_a2 - p0_n_b1) / max(p0_cnt_n, 1) / 0.125, 4),
             "delta_ON_p0_stoch_bins": round((p0_on_st - p0_on_b1) / max(p0_cnt_on, 1) / 0.125, 4),
-            "delta_ON_p0_det_bins": round((p0_on_dt - p0_on_b1) / max(p0_cnt_on, 1) / 0.125, 4),
+            "delta_ON_p0_anti2_bins": round((p0_on_a2 - p0_on_b1) / max(p0_cnt_on, 1) / 0.125, 4),
             "rescue_F_p0_stoch_bins": round((p0_f_b1 - p0_f_st) / max(p0_cnt_f, 1) / 0.125, 4),
-            "rescue_F_p0_det_bins": round((p0_f_b1 - p0_f_dt) / max(p0_cnt_f, 1) / 0.125, 4),
+            "rescue_F_p0_anti2_bins": round((p0_f_b1 - p0_f_a2) / max(p0_cnt_f, 1) / 0.125, 4),
         }
+        if dual_h and p0_tail_cnt > 0:
+            p0_d["mae_p0_tail5_b1"] = round(p0_tail_l1_b1 / max(p0_tail_cnt, 1), 6)
+            p0_d["mae_p0_tail5_stoch"] = round(p0_tail_l1_stoch / max(p0_tail_cnt, 1), 6)
+            p0_d["mae_p0_tail5_anti2"] = round(p0_tail_l1_a2 / max(p0_tail_cnt, 1), 6)
+        res_d["p0_diag"] = p0_d
     return res_d
 
 
@@ -593,8 +656,13 @@ def main() -> None:
     ap.add_argument("--action-lambda-min", type=float, default=0.50)
     ap.add_argument("--action-lambda-max", type=float, default=1.00)
     ap.add_argument("--action-lambda-full-prob", type=float, default=0.40)
-    ap.add_argument("--action-lambda-emb-mode", type=str, default="t_log2", choices=("legacy_linear", "gated_log2", "t_log2"))
+    ap.add_argument("--action-lambda-emb-mode", type=str, default="bell_log2", choices=("legacy_linear", "gated_log2", "t_log2", "bell_log2"))
     ap.add_argument("--future-lambda-cond", type=int, default=1, choices=(0, 1))
+    ap.add_argument("--single-tau-cond", type=int, default=1, choices=(0, 1))
+    ap.add_argument("--dual-horizon-10-5", type=int, default=1, choices=(0, 1))
+    ap.add_argument("--use-grip-uncertainty-2d", type=int, default=1, choices=(0, 1))
+    ap.add_argument("--hist-drop-prob", type=float, default=0.15)
+    ap.add_argument("--m-d-drop-prob", type=float, default=0.10)
     ap.add_argument("--snr-diag-prob", type=float, default=0.0)
     ap.add_argument("--uniform-diag-prob", type=float, default=0.70)
     ap.add_argument("--causal-offdiag-st", type=int, default=0, choices=(0, 1))
@@ -727,6 +795,8 @@ def main() -> None:
         ("prob_action_corrupt", args.prob_action_corrupt),
         ("photometric_prob", args.photometric_prob),
         ("eef_cur_drop_prob", args.eef_cur_drop_prob),
+        ("hist_drop_prob", args.hist_drop_prob),
+        ("m_d_drop_prob", args.m_d_drop_prob),
     ):
         if (not math.isfinite(_pv)) or _pv < 0.0 or _pv > 1.0:
             raise ValueError(f"--{_name} must be finite in [0, 1], got {_pv}")
@@ -736,6 +806,10 @@ def main() -> None:
         raise ValueError(
             f"--p-diag ({args.p_diag}) + --snr-diag-prob ({args.snr_diag_prob}) + --uniform-diag-prob ({args.uniform_diag_prob}) must be <= 1.0!"
         )
+    if bool(args.single_tau_cond) and (not bool(args.shared_continuous_tau)) and (
+        float(args.p_diag) + float(args.snr_diag_prob) + float(args.uniform_diag_prob) < 1.0 - 1e-9
+    ):
+        raise ValueError("--single-tau-cond 1 requires 100% diagonal tau sampling (p_diag + snr_diag_prob + uniform_diag_prob == 1.0)!")
     if (float(args.snr_diag_prob) > 0.0 or float(args.uniform_diag_prob) > 0.0) and bool(args.shared_continuous_tau):
         raise ValueError("Cannot combine --snr-diag-prob > 0 or --uniform-diag-prob > 0 with --shared-continuous-tau 1!")
 
@@ -941,6 +1015,9 @@ def main() -> None:
             action_lambda_emb_mode=str(args.action_lambda_emb_mode),
             future_lambda_cond=bool(args.future_lambda_cond),
             use_future_intent_kv=bool(args.use_future_intent_kv),
+            single_tau_cond=bool(args.single_tau_cond),
+            dual_horizon_10_5=bool(args.dual_horizon_10_5),
+            use_grip_uncertainty_2d=bool(args.use_grip_uncertainty_2d),
         )
 
         torch.manual_seed(args.seed)
@@ -1012,7 +1089,14 @@ def main() -> None:
                 raise ValueError(
                     f"--init-from action_target_mode mismatch: ckpt={src_cfg.get('action_target_mode', 'aff6_clipped')!r} vs target={cur_cfg_d.get('action_target_mode')!r}!"
                 )
-            for _lk, _ld in (("action_lambda_cond", False), ("action_lambda_emb_mode", "legacy_linear"), ("future_lambda_cond", False)):
+            for _lk, _ld in (
+                ("action_lambda_cond", False),
+                ("action_lambda_emb_mode", "legacy_linear"),
+                ("future_lambda_cond", False),
+                ("single_tau_cond", False),
+                ("dual_horizon_10_5", False),
+                ("use_grip_uncertainty_2d", False),
+            ):
                 if src_cfg.get(_lk, _ld) != cur_cfg_d.get(_lk, _ld):
                     raise ValueError(
                         f"--init-from {_lk} mismatch: ckpt={src_cfg.get(_lk, _ld)!r} vs target={cur_cfg_d.get(_lk, _ld)!r}!"
@@ -1158,12 +1242,12 @@ def main() -> None:
             try:
                 ckpt_dir.mkdir(parents=True, exist_ok=True)
                 print(
-                    f"[AF-v9 START] params={p_info} split={args.split} (N={len(loader.indices)}, usable={loader.usable_windows_per_epoch}, drop_tail={loader.dropped_tail_windows_per_epoch}, in_sample_ho={holdout_diag_in_sample}) "
+                    f"[AF-v31 START] params={p_info} split={args.split} (N={len(loader.indices)}, usable={loader.usable_windows_per_epoch}, drop_tail={loader.dropped_tail_windows_per_epoch}, in_sample_ho={holdout_diag_in_sample}) "
                     f"sigma_F={sigma_f_val:.5f} ({sigma_f_source}) stats={action_stats_source} L={cfg.num_layers} dA={cfg.d_action} fF={cfg.ffn_future} fA={cfg.ffn_action} "
-                    f"route={cfg.route_mode} p_pair0={args.p_pair0} intent_kv={cfg.use_future_intent_kv} lang_pe={cfg.use_lang_1d_pe}({cfg.lang_pe_mode}) "
+                    f"route={cfg.route_mode} p_pair0={args.p_pair0} dual10_5={cfg.dual_horizon_10_5} sTau={cfg.single_tau_cond} g2d={cfg.use_grip_uncertainty_2d} intent_kv={cfg.use_future_intent_kv} lang_pe={cfg.use_lang_1d_pe}({cfg.lang_pe_mode}) "
                     f"lam={args.action_lambda_mode}({args.action_lambda_emb_mode},[{args.action_lambda_min},{args.action_lambda_max}],f_lam={args.future_lambda_cond},p_diag={args.p_diag},snr_p={args.snr_diag_prob},u_diag={args.uniform_diag_prob},snr_ref={args.snr_ref:.8f}) "
                     f"s_a={[round(x, 6) for x in action_s_a_eff]} sigma_a={[round(x, 6) for x in sigma_a_eff]} "
-                    f"lr={args.lr:.2e} min_lr={min_lr_eff:.2e} beta2={args.beta2} pad=({args.pad_static},{args.pad_wrist}) photo={args.photometric_prob} eef_drop={args.eef_cur_drop_prob} "
+                    f"lr={args.lr:.2e} min_lr={min_lr_eff:.2e} beta2={args.beta2} pad=({args.pad_static},{args.pad_wrist}) photo={args.photometric_prob} eef_drop={args.eef_cur_drop_prob} hist_drop={args.hist_drop_prob} md_drop={args.m_d_drop_prob} "
                     f"steps/ep={loader.steps_per_epoch} total_steps={total_steps} stop_at={stop_at_step} raw_dtypes={store.source_raw_dtypes}",
                     flush=True,
                 )
@@ -1176,6 +1260,8 @@ def main() -> None:
         rng_aug = torch.Generator(device=device).manual_seed(args.seed + 1009 * rank + 17)
         rng_loss = torch.Generator(device=device).manual_seed(args.seed + 2017 * rank + 31)
         rng_eef = torch.Generator(device=device).manual_seed(args.seed + 3037 * rank + 53)
+        rng_hist = torch.Generator(device=device).manual_seed(args.seed + 4049 * rank + 71)
+        rng_phase = torch.Generator(device=device).manual_seed(args.seed + 5051 * rank + 89)
 
         g_step = 0
         start_epoch = 0
@@ -1250,8 +1336,13 @@ def main() -> None:
                 )
             for _rk, _rd in (
                 ("action_lambda_max", 1.0),
-                ("action_lambda_emb_mode", "t_log2"),
+                ("action_lambda_emb_mode", "bell_log2"),
                 ("future_lambda_cond", 1),
+                ("single_tau_cond", 1),
+                ("dual_horizon_10_5", 1),
+                ("use_grip_uncertainty_2d", 1),
+                ("hist_drop_prob", 0.15),
+                ("m_d_drop_prob", 0.10),
                 ("snr_diag_prob", 0.0),
                 ("causal_offdiag_st", 0),
                 ("uniform_diag_prob", 0.70),
@@ -1339,6 +1430,10 @@ def main() -> None:
             rng_aug.set_state(my_rng["rng_aug"].cpu())
             rng_loss.set_state(my_rng["rng_loss"].cpu())
             rng_eef.set_state(my_rng["rng_eef"].cpu())
+            if "rng_hist" in my_rng:
+                rng_hist.set_state(my_rng["rng_hist"].cpu())
+            if "rng_phase" in my_rng:
+                rng_phase.set_state(my_rng["rng_phase"].cpu())
             if "torch_cpu" in my_rng:
                 torch.set_rng_state(my_rng["torch_cpu"].cpu())
             if "torch_cuda" in my_rng and my_rng["torch_cuda"] is not None and device.type == "cuda":
@@ -1353,19 +1448,21 @@ def main() -> None:
             init_from_meta = ck_res.get("init_from_meta")
             holdout_diag_in_sample = bool(holdout_diag_in_sample or ck_res.get("holdout_diag_in_sample", False))
             if rank == 0:
-                print(f"[AF-v8 RESUME] Exact full-rank restore step={g_step} (ep={start_epoch}, step_in_ep={start_step_in_epoch}, in_sample_ho={holdout_diag_in_sample}) from {args.resume}", flush=True)
+                print(f"[AF-v31 RESUME] Exact full-rank restore step={g_step} (ep={start_epoch}, step_in_ep={start_step_in_epoch}, in_sample_ho={holdout_diag_in_sample}) from {args.resume}", flush=True)
         t_start = time.time()
-        acc = torch.zeros(15, device=device, dtype=torch.float64)
-        dp_cum = torch.zeros(2, device=device, dtype=torch.float64)
+        acc = torch.zeros(20, device=device, dtype=torch.float64)
+        dp_cum = torch.zeros(4, device=device, dtype=torch.float64)
         if args.resume:
             _dps = ck_res.get("dual_phase_stats")
             if float(args.p_pair0) > 0.0:
-                _req_dp = ("n_pair0_total", "n_act_p0_total")
+                _req_dp = ("n_pair0_total", "n_act_p0_total", "n_pair5_total", "n_act_p5_total")
                 if (not isinstance(_dps, dict)) or any((k not in _dps) or (type(_dps[k]) is not int) or _dps[k] < 0 for k in _req_dp):
                     raise ValueError(f"--resume invalid/missing dual_phase_stats with --p-pair0 > 0: {_dps!r}")
             if isinstance(_dps, dict) and rank == 0:
                 dp_cum[0] = float(_dps.get("n_pair0_total", 0.0))
                 dp_cum[1] = float(_dps.get("n_act_p0_total", 0.0))
+                dp_cum[2] = float(_dps.get("n_pair5_total", 0.0))
+                dp_cum[3] = float(_dps.get("n_act_p5_total", 0.0))
         gnorm_f_acc = torch.zeros((), device=device, dtype=torch.float64)
         gnorm_a_acc = torch.zeros((), device=device, dtype=torch.float64)
         gnorm_n = 0
@@ -1374,8 +1471,8 @@ def main() -> None:
         wb_logger = OptionalWandbLogger(
             enabled=(rank == 0),
             project="ActionSketch",
-            run_name=f"af_v2_{out_dir.name}",
-            group="af_v2",
+            run_name=f"af_v31_{out_dir.name}",
+            group="af_v31",
             config={"cfg": asdict(cfg), "args": vars(args), "total_steps": int(total_steps), "world_size": int(world_size)},
             save_dir=Path(wb_dir_env) if wb_dir_env else (out_dir / "swanlog"),
         )
@@ -1386,6 +1483,8 @@ def main() -> None:
                 "rng_aug": rng_aug.get_state().cpu(),
                 "rng_loss": rng_loss.get_state().cpu(),
                 "rng_eef": rng_eef.get_state().cpu(),
+                "rng_hist": rng_hist.get_state().cpu(),
+                "rng_phase": rng_phase.get_state().cpu(),
                 "torch_cpu": torch.get_rng_state().cpu(),
                 "torch_cuda": (torch.cuda.get_rng_state(device).cpu() if device.type == "cuda" else None),
                 "python": random.getstate(),
@@ -1443,6 +1542,8 @@ def main() -> None:
                 "dual_phase_stats": {
                     "n_pair0_total": int(round(float(dp_sync[0].item()))),
                     "n_act_p0_total": int(round(float(dp_sync[1].item()))),
+                    "n_pair5_total": int(round(float(dp_sync[2].item()))),
+                    "n_act_p5_total": int(round(float(dp_sync[3].item()))),
                 },
                 "repro_manifest": repro_manifest,
                 "cfg": asdict(cfg),
@@ -1493,19 +1594,52 @@ def main() -> None:
                     pg["lr"] = lr_now * float(pg.get("lr_scale", 1.0))
 
                 B = int(batch["A_D_5"].shape[0])
-                st0 = resize_224_bilinear_u8_to_f32(batch["t0_static_u8"].to(device, non_blocking=True))
-                wr0 = resize_224_bilinear_u8_to_f32(batch["t0_wrist_u8"].to(device, non_blocking=True))
-                st5 = resize_224_bilinear_u8_to_f32(batch["t5_static_u8"].to(device, non_blocking=True))
-                wr5 = resize_224_bilinear_u8_to_f32(batch["t5_wrist_u8"].to(device, non_blocking=True))
-                st10 = resize_224_bilinear_u8_to_f32(batch["t10_static_u8"].to(device, non_blocking=True))
-                wr10 = resize_224_bilinear_u8_to_f32(batch["t10_wrist_u8"].to(device, non_blocking=True))
-
-                st0, wr0, st5, wr5, st10, wr10, dy_s, dx_s, dy_w, dx_w = augment_triple_synced_images_v8(
-                    st0, wr0, st5, wr5, st10, wr10,
-                    pad_static=args.pad_static, pad_wrist=args.pad_wrist,
-                    photometric_prob=args.photometric_prob, generator=rng_aug,
+                is_pair0_row = (
+                    (torch.rand((B,), device=device, generator=rng_phase) < float(args.p_pair0))
+                    if float(args.p_pair0) > 0.0
+                    else torch.zeros((B,), device=device, dtype=torch.bool)
                 )
-                z0, z5, z10 = dino_train.encode_triple(st0, wr0, st5, wr5, st10, wr10)
+                if cfg.route_mode != "route1_delta":
+                    m4_p0 = is_pair0_row.view(B, 1, 1, 1)
+                    st_cur_u8 = torch.where(
+                        m4_p0,
+                        batch["t0_static_u8"].to(device, non_blocking=True),
+                        batch["t5_static_u8"].to(device, non_blocking=True),
+                    )
+                    wr_cur_u8 = torch.where(
+                        m4_p0,
+                        batch["t0_wrist_u8"].to(device, non_blocking=True),
+                        batch["t5_wrist_u8"].to(device, non_blocking=True),
+                    )
+                    st_cur = resize_224_bilinear_u8_to_f32(st_cur_u8)
+                    wr_cur = resize_224_bilinear_u8_to_f32(wr_cur_u8)
+                    st10 = resize_224_bilinear_u8_to_f32(batch["t10_static_u8"].to(device, non_blocking=True))
+                    wr10 = resize_224_bilinear_u8_to_f32(batch["t10_wrist_u8"].to(device, non_blocking=True))
+                    st_cur, wr_cur, st10, wr10, dy_s, dx_s, dy_w, dx_w = augment_pair_synced_images_v8(
+                        st_cur, wr_cur, st10, wr10,
+                        pad_static=args.pad_static, pad_wrist=args.pad_wrist,
+                        photometric_prob=args.photometric_prob, generator=rng_aug,
+                    )
+                    z_cur_arg: Optional[torch.Tensor]
+                    z0_arg: Optional[torch.Tensor]
+                    z5_arg: Optional[torch.Tensor]
+                    z_cur_arg, z10 = dino_train.encode_pair(st_cur, wr_cur, st10, wr10)
+                    z0_arg, z5_arg = None, None
+                else:
+                    st0 = resize_224_bilinear_u8_to_f32(batch["t0_static_u8"].to(device, non_blocking=True))
+                    wr0 = resize_224_bilinear_u8_to_f32(batch["t0_wrist_u8"].to(device, non_blocking=True))
+                    st5 = resize_224_bilinear_u8_to_f32(batch["t5_static_u8"].to(device, non_blocking=True))
+                    wr5 = resize_224_bilinear_u8_to_f32(batch["t5_wrist_u8"].to(device, non_blocking=True))
+                    st10 = resize_224_bilinear_u8_to_f32(batch["t10_static_u8"].to(device, non_blocking=True))
+                    wr10 = resize_224_bilinear_u8_to_f32(batch["t10_wrist_u8"].to(device, non_blocking=True))
+                    st0, wr0, st5, wr5, st10, wr10, dy_s, dx_s, dy_w, dx_w = augment_triple_synced_images_v8(
+                        st0, wr0, st5, wr5, st10, wr10,
+                        pad_static=args.pad_static, pad_wrist=args.pad_wrist,
+                        photometric_prob=args.photometric_prob, generator=rng_aug,
+                    )
+                    z0_arg, z5_arg, z10 = dino_train.encode_triple(st0, wr0, st5, wr5, st10, wr10)
+                    z_cur_arg = None
+
                 with torch.no_grad():
                     F0_u = ttok.lift_from_u(batch["u_D"].to(device, non_blocking=True))
                     if cfg.route_mode == "route1_delta":
@@ -1518,22 +1652,29 @@ def main() -> None:
                     if args.eef_cur_drop_prob > 0.0
                     else None
                 )
+                hist_keep = (
+                    (torch.rand((B,), device=device, generator=rng_hist) >= float(args.hist_drop_prob))
+                    if args.hist_drop_prob > 0.0
+                    else None
+                )
 
-                st22_5 = encode_state22_fp64_to_fp32(
+                st19_5 = encode_state19_fp64_to_fp32(
                     state7_cur=batch["state7_t5_f64"].to(device, non_blocking=True),
                     state7_cur_valid=batch["state7_t5_valid"].to(device, non_blocking=True),
                     state7_prev5=batch["state7_t0_f64"].to(device, non_blocking=True),
                     state7_prev5_valid=batch["state7_t0_valid"].to(device, non_blocking=True),
                     has_prev5=None,
                     eef_cur_keep=eef_keep,
+                    hist_keep=hist_keep,
                 )
-                st22_0 = encode_state22_fp64_to_fp32(
+                st19_0 = encode_state19_fp64_to_fp32(
                     state7_cur=batch["state7_t0_f64"].to(device, non_blocking=True),
                     state7_cur_valid=batch["state7_t0_valid"].to(device, non_blocking=True),
                     state7_prev5=batch["state7_t0_prev5_f64"].to(device, non_blocking=True),
                     state7_prev5_valid=batch["state7_t0_prev5_valid"].to(device, non_blocking=True),
                     has_prev5=batch["has_t0_prev5"].to(device, non_blocking=True),
                     eef_cur_keep=eef_keep,
+                    hist_keep=hist_keep,
                 )
 
                 instr_ids = batch["instr_ids"].to(device, non_blocking=True)
@@ -1548,19 +1689,21 @@ def main() -> None:
                 opt.zero_grad(set_to_none=True)
                 with _scoped_tf32(bool(args.af_train_tf32) and (device.type == "cuda")):
                     out = ddp_runner(
-                        Z_0=z0, Z_5=z5, Z_10=z10, F_0_canon=F0_canon,
+                        Z_cur=z_cur_arg, Z_0=z0_arg, Z_5=z5_arg, Z_10=z10, F_0_canon=F0_canon,
+                        is_pair0_override=is_pair0_row,
                         dy_s=dy_s, dx_s=dx_s, dy_w=dy_w, dx_w=dx_w,
                         A_D_10=batch["A_D_10"].to(device, non_blocking=True),
                         p_open_10=batch["p_open_10"].to(device, non_blocking=True),
                         A_target_0=_a_tgt_0.to(device, non_blocking=True),
                         A_target_5=_a_tgt_5.to(device, non_blocking=True),
-                        state22_p0=st22_0,
-                        state22_p5=st22_5,
+                        state_p0=st19_0,
+                        state_p5=st19_5,
                         instr_wte=wte, instr_valid=instr_valid,
                         action_s_a=_action_s_a_eff,
                         p_pair0=args.p_pair0, p_diag=args.p_diag,
                         shared_continuous_tau=bool(args.shared_continuous_tau),
                         prob_action_corrupt=args.prob_action_corrupt,
+                        m_d_drop_prob=args.m_d_drop_prob,
                         lambda_a=args.lambda_a,
                         action_loss_scale_mode=args.action_loss_scale_mode,
                         action_lambda_mode=args.action_lambda_mode,
@@ -1592,7 +1735,7 @@ def main() -> None:
                 acc[0] += out["loss_F"].to(torch.float64)
                 acc[1] += out["loss_F_pair_sum"].to(torch.float64)
                 acc[2] += out["loss_F_wm_sum"].to(torch.float64)
-                acc[3] += out["loss_A_scalar_sum"].to(torch.float64)
+                acc[3] += out["loss_A_sum"].to(torch.float64)
                 acc[4] += out["loss_g_sum"].to(torch.float64)
                 acc[5] += out["n_paired"].to(torch.float64)
                 acc[6] += out["n_wm"].to(torch.float64)
@@ -1604,8 +1747,14 @@ def main() -> None:
                 acc[12] += out["n_act_p5"].to(torch.float64)
                 acc[13] += out["n_pair0"].to(torch.float64)
                 acc[14] += out["n_pair5"].to(torch.float64)
+                acc[15] += out["loss_A_p0_head5_sum"].to(torch.float64)
+                acc[16] += out["loss_A_p0_tail5_sum"].to(torch.float64)
+                acc[17] += out["n_act_p0_head5"].to(torch.float64)
+                acc[18] += out["n_act_p0_tail5"].to(torch.float64)
                 dp_cum[0] += out["n_pair0"].to(torch.float64)
                 dp_cum[1] += out["n_act_p0"].to(torch.float64)
+                dp_cum[2] += out["n_pair5"].to(torch.float64)
+                dp_cum[3] += out["n_act_p5"].to(torch.float64)
                 gnorm_f_acc += gnorm_f.detach().to(torch.float64)
                 gnorm_a_acc += gnorm_a.detach().to(torch.float64)
                 gnorm_n += 1
@@ -1616,18 +1765,22 @@ def main() -> None:
                     if rank == 0:
                         lF_m = float(g_acc[0].item()) / max(1.0, float(g_acc[7].item()))
                         lFp_m = float(g_acc[1].item()) / max(1.0, float(g_acc[5].item()))
-                        lA_m = float(g_acc[3].item()) / max(1.0, float(g_acc[8].item()))
+                        lA_m = float(g_acc[3].item()) / max(1.0, float(g_acc[5].item()))
                         gf_m = float(gnorm_f_acc.item()) / max(1, gnorm_n)
                         ga_m = float(gnorm_a_acc.item()) / max(1, gnorm_n)
                         el = time.time() - t_start
                         eta = (stop_at_step - g_step) * (el / max(1, g_step - start_epoch * loader.steps_per_epoch - start_step_in_epoch))
                         p0_str = ""
                         lA0_m = 0.0
+                        lA0_h5 = 0.0
+                        lA0_t5 = 0.0
                         lA5_m = 0.0
                         if float(args.p_pair0) > 0.0:
                             lA0_m = float(g_acc[9].item()) / max(1.0, float(g_acc[11].item()))
+                            lA0_h5 = float(g_acc[15].item()) / max(1.0, float(g_acc[17].item()))
+                            lA0_t5 = float(g_acc[16].item()) / max(1.0, float(g_acc[18].item()))
                             lA5_m = float(g_acc[10].item()) / max(1.0, float(g_acc[12].item()))
-                            p0_str = f" (p0={lA0_m:.4f}/{int(g_acc[13].item())} p5={lA5_m:.4f}/{int(g_acc[14].item())})"
+                            p0_str = f" (p0={lA0_m:.4f}[h5={lA0_h5:.4f}/t5={lA0_t5:.4f}]/{int(g_acc[13].item())} p5={lA5_m:.4f}/{int(g_acc[14].item())})"
                         tot_m = lF_m + args.lambda_a * lA_m
                         print(
                             f"[step {g_step:05d}/{total_steps:05d}] loss={tot_m:.4f} "
@@ -1642,6 +1795,8 @@ def main() -> None:
                             "loss_F": round(lF_m, 6),
                             "loss_A": round(lA_m, 6),
                             "loss_A_p0": round(lA0_m, 6),
+                            "loss_A_p0_head5": round(lA0_h5, 6),
+                            "loss_A_p0_tail5": round(lA0_t5, 6),
                             "loss_A_p5": round(lA5_m, 6),
                             "gnorm_F": round(gf_m, 4),
                             "gnorm_A": round(ga_m, 4),
@@ -1657,6 +1812,8 @@ def main() -> None:
                                 "train/loss_F": lF_m,
                                 "train/loss_A": lA_m,
                                 "train/loss_A_p0": lA0_m,
+                                "train/loss_A_p0_head5": lA0_h5,
+                                "train/loss_A_p0_tail5": lA0_t5,
                                 "train/loss_A_p5": lA5_m,
                                 "train/gnorm_F": gf_m,
                                 "train/gnorm_A": ga_m,
