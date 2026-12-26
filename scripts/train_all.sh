@@ -2,7 +2,6 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-export WORK_ROOT="${WORK_ROOT:-/mnt/bn/pistis/moranli/DATASET/ZHOURU1/work}"
 export RUN_TAG="${RUN_TAG:-h100_v31_main}"
 export OFFLINE_CLUSTER="${OFFLINE_CLUSTER:-1}"
 export PIPELINE_ORDER="${PIPELINE_ORDER:-baselines_first}"
