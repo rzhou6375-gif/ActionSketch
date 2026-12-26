@@ -124,8 +124,21 @@ unset PYTHONPATH
 if [[ "${TRAIN_ONLY}" != "1" && "${LIBGL_ALWAYS_SOFTWARE:-0}" == "1" && -d "$REPO_DIR/scripts/_mesa_compat" ]]; then
     export PYTHONPATH="$REPO_DIR/scripts/_mesa_compat"
 fi
-if [[ -L DATA/ActionSketch && ! -e DATA/ActionSketch ]]; then
-    echo "Broken DATA/ActionSketch symlink. Repair the mount before launch." >&2
+_as_assets_dir="$REPO_DIR/DATA"
+_as_next_dir=0
+for _as_arg in "$@"; do
+    if [[ "$_as_next_dir" == 1 ]]; then
+        _as_assets_dir="$_as_arg"
+        _as_next_dir=0
+        continue
+    fi
+    case "$_as_arg" in
+        --data-dir) _as_next_dir=1 ;;
+        --data-dir=*) _as_assets_dir="${_as_arg#*=}" ;;
+    esac
+done
+if [[ -L "$_as_assets_dir/ActionSketch" && ! -e "$_as_assets_dir/ActionSketch" ]]; then
+    echo "Broken ${_as_assets_dir}/ActionSketch symlink. Repair the mount before launch." >&2
     exit 1
 fi
 for env in "${required[@]}"; do
