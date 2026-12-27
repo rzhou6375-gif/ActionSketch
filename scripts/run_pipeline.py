@@ -3199,8 +3199,8 @@ class ActionSketchH100Pipeline:
         self._primary_hb_thread: Optional[threading.Thread] = None
         self._active_child_procs_lock = threading.Lock()
         self._active_child_procs: set[Any] = set()
-        self._stale_claim_timeout_s: float = 300.0
-        self._primary_stale_timeout_s: float = 180.0
+        self._stale_claim_timeout_s: float = 360.0
+        self._primary_stale_timeout_s: float = 360.0
         self._takeover_lock_stale_s: float = 60.0
         self._cluster_poll_s: float = 1.0
         self._cluster_hb_interval_s: float = 15.0
@@ -3352,12 +3352,16 @@ class ActionSketchH100Pipeline:
             return
         claim_p = self.cluster_dir / "primary.claim"
         try:
-            doc = json.loads(claim_p.read_text(encoding="utf-8"))
+            raw_txt = claim_p.read_text(encoding="utf-8")
+        except FileNotFoundError as exc:
+            raise RuntimeError(f"Lost Primary lease at {claim_p}: {exc}") from exc
+        try:
+            doc = json.loads(raw_txt)
         except Exception as exc:
             raise RuntimeError(f"Lost Primary lease at {claim_p}: {exc}") from exc
-        if doc.get("worker_node_id") != self.worker_node_id or doc.get("session_id") != self.session_id:
+        if (not isinstance(doc, dict)) or doc.get("worker_node_id") != self.worker_node_id or doc.get("session_id") != self.session_id:
             raise RuntimeError(
-                f"Lost Primary lease to {doc.get('worker_node_id')} (expected {self.worker_node_id}); aborting to prevent split-brain!"
+                f"Lost Primary lease to {doc.get('worker_node_id') if isinstance(doc, dict) else type(doc).__name__} (expected {self.worker_node_id}); aborting to prevent split-brain!"
             )
 
     def _acquire_pipeline_lock(self) -> None:
@@ -3490,14 +3494,21 @@ class ActionSketchH100Pipeline:
                 holder_job = str(holder.get("job_id", "") or "")
                 if detected_node_rank == 0:
                     prev_hb_ts = float(hb_doc.get("ts", 0.0) or 0.0)
+                    can_fast_dead_job = bool(holder_job) and bool(alloc_job_id) and (holder_job != alloc_job_id)
                     time.sleep(max(0.5, float(self._cluster_hb_interval_s) * 1.5))
                     cur_hb_ts = prev_hb_ts
-                    if hb_p.is_file():
-                        try:
-                            cur_hb_ts = float(json.loads(hb_p.read_text(encoding="utf-8")).get("ts", 0.0) or 0.0)
-                        except Exception:
-                            pass
-                    if cur_hb_ts <= prev_hb_ts:
+                    hb_read_ok = False
+                    try:
+                        if hb_p.is_file():
+                            hb_cur_doc = json.loads(hb_p.read_text(encoding="utf-8"))
+                            if isinstance(hb_cur_doc, dict):
+                                cur_hb_ts = float(hb_cur_doc.get("ts", 0.0) or 0.0)
+                                hb_read_ok = True
+                        else:
+                            hb_read_ok = True
+                    except Exception:
+                        hb_read_ok = False
+                    if can_fast_dead_job and hb_read_ok and cur_hb_ts <= prev_hb_ts:
                         if self._atomic_takeover_stale_primary(
                             claim_p,
                             hb_p,
@@ -4940,46 +4951,51 @@ class ActionSketchH100Pipeline:
                         pass
 
                 phb_p = self.cluster_dir / "primary_heartbeat.json"
-                if phb_p.is_file():
-                    last_seen_hb_mono = now_m
-                    try:
+                hb_ok = False
+                try:
+                    if phb_p.is_file():
                         phb = json.loads(phb_p.read_text(encoding="utf-8"))
-                        if phb.get("session_id") and str(phb["session_id"]) != active_session[0]:
-                            new_sid = str(phb["session_id"]).strip()
-                            claim_chk_p = self.cluster_dir / "primary.claim"
-                            claim_still_same = False
-                            rebound_old_sid: Optional[str] = None
-                            if claim_chk_p.is_file():
-                                try:
-                                    c_chk = json.loads(claim_chk_p.read_text(encoding="utf-8"))
-                                    c_chk_sid = str(c_chk.get("session_id", "")).strip()
-                                    c_chk_job = str(c_chk.get("job_id", "") or "")
-                                    with active_jobs_lock:
-                                        claim_still_same = (c_chk_sid == active_session[0])
-                                        if new_sid and c_chk_sid == new_sid and c_chk_job == my_alloc_job and active_local_jobs[0] == 0:
-                                            rebound_old_sid = active_session[0]
-                                            active_session[0] = new_sid
-                                except Exception:
-                                    pass
-                            if rebound_old_sid is not None:
-                                _write_worker_hb("running")
-                                last_hb_write = now_m
-                                print(
-                                    f"[CLUSTER HELPER] Re-bound to new Primary session_id={new_sid} (was {rebound_old_sid}, 0 active local jobs).",
-                                    flush=True,
-                                )
-                            elif not claim_still_same:
-                                primary_err = f"Primary session changed ({active_session[0]} -> {phb['session_id']})"
-                                break
-                        else:
-                            p_ts = max(float(phb.get("ts", 0.0) or 0.0), float(phb_p.stat().st_mtime))
-                            if (time.time() - p_ts) > max(float(self._stale_claim_timeout_s), float(self._primary_stale_timeout_s)):
-                                primary_err = f"Primary heartbeat stale for > {time.time() - p_ts:.0f}s"
-                                break
-                    except Exception:
-                        pass
+                        if isinstance(phb, dict) and phb:
+                            if phb.get("session_id") and str(phb["session_id"]) != active_session[0]:
+                                new_sid = str(phb["session_id"]).strip()
+                                claim_chk_p = self.cluster_dir / "primary.claim"
+                                claim_still_same = False
+                                rebound_old_sid: Optional[str] = None
+                                if claim_chk_p.is_file():
+                                    try:
+                                        c_chk = json.loads(claim_chk_p.read_text(encoding="utf-8"))
+                                        c_chk_sid = str(c_chk.get("session_id", "")).strip()
+                                        c_chk_job = str(c_chk.get("job_id", "") or "")
+                                        with active_jobs_lock:
+                                            claim_still_same = (c_chk_sid == active_session[0])
+                                            if new_sid and c_chk_sid == new_sid and c_chk_job == my_alloc_job and active_local_jobs[0] == 0:
+                                                rebound_old_sid = active_session[0]
+                                                active_session[0] = new_sid
+                                    except Exception:
+                                        pass
+                                if rebound_old_sid is not None:
+                                    _write_worker_hb("running")
+                                    last_hb_write = now_m
+                                    hb_ok = True
+                                    print(
+                                        f"[CLUSTER HELPER] Re-bound to new Primary session_id={new_sid} (was {rebound_old_sid}, 0 active local jobs).",
+                                        flush=True,
+                                    )
+                                elif not claim_still_same:
+                                    primary_err = f"Primary session changed ({active_session[0]} -> {phb['session_id']})"
+                                    break
+                            elif phb.get("ts") is not None:
+                                p_ts = max(float(phb.get("ts", 0.0) or 0.0), float(phb_p.stat().st_mtime))
+                                if (time.time() - p_ts) > max(float(self._stale_claim_timeout_s), float(self._primary_stale_timeout_s)):
+                                    primary_err = f"Primary heartbeat stale for > {time.time() - p_ts:.0f}s"
+                                    break
+                                hb_ok = True
+                except Exception:
+                    hb_ok = False
+                if hb_ok:
+                    last_seen_hb_mono = now_m
                 elif (now_m - last_seen_hb_mono) > 600.0:
-                    primary_err = "Primary heartbeat file disappeared for > 600s"
+                    primary_err = "Primary heartbeat unreadable or disappeared for > 600s"
                     break
 
                 time.sleep(max(0.02, float(self._cluster_poll_s)))
@@ -6167,6 +6183,15 @@ class ActionSketchH100Pipeline:
         self.state["current_stage"] = "stage0"
         if self.state["stage0"].get("done"):
             try:
+                if (not self._has_complete_local_models()) or (not (self.repo_dir / "data" / "calvin" / "sequences_original1000.json").is_file()):
+                    self._stage_predownloaded_hf_assets()
+                seq_src_res = self.downloads_dir / "eval" / "sequences_original1000.json"
+                seq_dst_res = self.repo_dir / "data" / "calvin" / "sequences_original1000.json"
+                if (not seq_dst_res.is_file()) and seq_src_res.is_file():
+                    if seq_dst_res.is_symlink():
+                        seq_dst_res.unlink(missing_ok=True)
+                    seq_dst_res.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(str(seq_src_res), str(seq_dst_res))
                 cur_c = self._verify_stage0_contracts()
                 val_lnk = self.repo_dir / "data" / "calvin" / "validation"
                 perm_val_chk = self.work_dir / "calvin_validation"
@@ -10927,7 +10952,10 @@ class ActionSketchH100Pipeline:
             raise
 
     def _run_primary(self) -> None:
-        if bool(getattr(self.args, "eval_deferred", False)) and bool(self.state.get("train_only_no_egl", False)):
+        want_deferred_transition = bool(getattr(self.args, "eval_deferred", False)) and bool(
+            self.state.get("train_only_no_egl", False)
+        )
+        if want_deferred_transition:
             s0_chk = self.state.get("stage0", {})
             s1_chk = self.state.get("stage1", {})
             s2_chk = self.state.get("stage2", {})
@@ -10943,13 +10971,15 @@ class ActionSketchH100Pipeline:
                 raise RuntimeError(
                     "Deferred eval preconditions failed before state transition: verified Stage 0/1/2 artifacts are incomplete (pipeline_state.json left unmodified)."
                 )
-            self.state["train_only_no_egl"] = False
-            atomic_write_json(self.state_path, self.state)
         if bool(getattr(self.args, "train_only_no_egl", False)) and (not bool(getattr(self.args, "eval_deferred", False))):
             if not bool(self.state.get("train_only_no_egl", False)):
                 self._activate_train_only_no_egl("explicit_train_only_no_egl")
         self.hf_sync.preflight_verify(self.state["run_tag"])
         self._flush_pending_uploads("resume_flush_pending_uploads")
+        deferred_transition_pending = False
+        if want_deferred_transition:
+            self.state["train_only_no_egl"] = False
+            deferred_transition_pending = True
         stages = [
             (0, self.run_stage0),
             (1, self.run_stage1),
@@ -10968,16 +10998,28 @@ class ActionSketchH100Pipeline:
                 continue
             selected.append((s_num, fn))
         if not selected:
+            if deferred_transition_pending:
+                self.state["train_only_no_egl"] = True
             raise ValueError(
                 f"Stage filters produced 0 stages to execute "
                 f"(only={self.args.only_stage}, start={self.args.start_stage}, stop={self.args.stop_after_stage})!"
             )
 
+        commit_stage = 0 if any(sn == 0 for sn, _ in selected) else selected[0][0]
         for s_num, fn in selected:
             try:
                 self._validate_stage_preconditions(s_num)
+                if deferred_transition_pending and s_num == commit_stage and s_num != 0:
+                    atomic_write_json(self.state_path, self.state)
+                    deferred_transition_pending = False
                 fn()
+                if deferred_transition_pending and s_num == commit_stage:
+                    atomic_write_json(self.state_path, self.state)
+                    deferred_transition_pending = False
             except (Exception, SystemExit) as exc:
+                if deferred_transition_pending:
+                    self.state["train_only_no_egl"] = True
+                    deferred_transition_pending = False
                 self._signal_cluster_exit(ok=False, error=f"stage {s_num} {type(exc).__name__}: {exc}")
                 tb = self._redact_secrets(traceback.format_exc())
                 err_p = self.logs_dir / f"ERROR_stage{s_num}.txt"
