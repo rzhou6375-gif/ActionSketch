@@ -2434,7 +2434,7 @@ def main() -> None:
                     if rank == 0:
                         assert ema is not None
                         cp = ckpt_dir / f"gripper_v2_step_{g_step:06d}.pt"
-                        tmp_cp = cp.with_suffix(".pt.tmp")
+                        tmp_cp = cp.with_name(f".{cp.name}.{os.getpid()}.{time.time_ns()}.tmp")
                         torch.save(
                             {
                                 "gripper_schema_version": (GRIPPER_SCHEMA_VERSION_V3 if use_u3_online else GRIPPER_SCHEMA_VERSION_V2),

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter
+import contextlib
 import datetime
+import errno
 import hashlib
 import json
 import math
@@ -3191,6 +3193,8 @@ class ActionSketchH100Pipeline:
         self.worker_node_id = f"{self.host_tag}_p{os.getpid()}_{uuid.uuid4().hex[:6]}"
         self.is_helper: bool = False
         self._owns_primary_claim: bool = False
+        self._primary_epoch: int = 0
+        self._deferred_state_disk_freeze: bool = False
         self.session_id: str = f"sess_{self.worker_node_id}_{int(time.time())}"
         self._bound_primary_session_id: str = ""
         self._bound_primary_worker_id: str = ""
@@ -3347,22 +3351,104 @@ class ActionSketchH100Pipeline:
         finally:
             tmp_p.unlink(missing_ok=True)
 
+    @contextlib.contextmanager
+    def _primary_takeover_flock(self, *, exclusive: bool = True):
+        if fcntl is None or (not isinstance(self.cluster_dir, Path)) or (not hasattr(os, "open")):
+            yield
+            return
+        flock_p = self.cluster_dir / "primary.takeover.flock"
+        fh = None
+        locked = False
+        try:
+            self.cluster_dir.mkdir(parents=True, exist_ok=True)
+            fh = flock_p.open("a+b")
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            locked = True
+            yield
+        finally:
+            if fh is not None:
+                if locked:
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+
+    def _max_primary_epoch(self, *, raise_on_io: bool = False) -> int:
+        if not isinstance(self.cluster_dir, Path):
+            return 0
+        best = 0
+        try:
+            for p in self.cluster_dir.glob("primary.epoch.*.claim"):
+                m = re.fullmatch(r"primary\.epoch\.(\d+)\.claim", p.name)
+                if m:
+                    best = max(best, int(m.group(1)))
+        except OSError:
+            if raise_on_io:
+                raise
+        return best
+
     def _assert_still_primary(self) -> None:
         if self.is_helper or (not self._owns_primary_claim):
             return
         claim_p = self.cluster_dir / "primary.claim"
-        try:
-            raw_txt = claim_p.read_text(encoding="utf-8")
-        except FileNotFoundError as exc:
-            raise RuntimeError(f"Lost Primary lease at {claim_p}: {exc}") from exc
+        raw_txt = None
+        last_fnf = None
+        for _att in range(3):
+            try:
+                raw_txt = claim_p.read_text(encoding="utf-8")
+                break
+            except FileNotFoundError as exc:
+                last_fnf = exc
+                if _att < 2:
+                    try:
+                        os.listdir(str(self.cluster_dir))
+                    except OSError:
+                        pass
+                    time.sleep(0.05)
+        if raw_txt is None:
+            raise RuntimeError(f"Lost Primary lease at {claim_p}: {last_fnf}") from last_fnf
         try:
             doc = json.loads(raw_txt)
-        except Exception as exc:
+        except (ValueError, TypeError) as exc:
             raise RuntimeError(f"Lost Primary lease at {claim_p}: {exc}") from exc
         if (not isinstance(doc, dict)) or doc.get("worker_node_id") != self.worker_node_id or doc.get("session_id") != self.session_id:
             raise RuntimeError(
                 f"Lost Primary lease to {doc.get('worker_node_id') if isinstance(doc, dict) else type(doc).__name__} (expected {self.worker_node_id}); aborting to prevent split-brain!"
             )
+        cur_ep = int(getattr(self, "_primary_epoch", 0) or 0)
+        if cur_ep > 0 and isinstance(self.cluster_dir, Path):
+            max_ep = self._max_primary_epoch(raise_on_io=True)
+            if max_ep > cur_ep:
+                raise RuntimeError(
+                    f"Lost Primary lease to newer epoch {max_ep} (ours={cur_ep}); aborting to prevent split-brain!"
+                )
+            ep_p = self.cluster_dir / f"primary.epoch.{cur_ep}.claim"
+            ep_raw = None
+            ep_fnf = None
+            for _att_ep in range(3):
+                try:
+                    ep_raw = ep_p.read_text(encoding="utf-8")
+                    break
+                except FileNotFoundError as exc:
+                    ep_fnf = exc
+                    if _att_ep < 2:
+                        try:
+                            os.listdir(str(self.cluster_dir))
+                        except OSError:
+                            pass
+                        time.sleep(0.05)
+            if ep_raw is None:
+                raise RuntimeError(f"Lost Primary epoch claim {ep_p}: {ep_fnf}") from ep_fnf
+            try:
+                ep_doc = json.loads(ep_raw)
+            except (ValueError, TypeError) as exc:
+                raise RuntimeError(f"Lost Primary epoch claim {ep_p}: {exc}") from exc
+            if (not isinstance(ep_doc, dict)) or ep_doc.get("worker_node_id") != self.worker_node_id or ep_doc.get("session_id") != self.session_id:
+                raise RuntimeError(f"Lost Primary epoch {cur_ep} ownership; aborting to prevent split-brain!")
 
     def _acquire_pipeline_lock(self) -> None:
         cluster_role = str(getattr(self.args, "cluster_role", "auto") or "auto").strip().lower()
@@ -3426,18 +3512,32 @@ class ActionSketchH100Pipeline:
         claim_p = self.cluster_dir / "primary.claim"
         hb_p = self.cluster_dir / "primary_heartbeat.json"
         for _ in range(16):
-            payload = json.dumps(
-                {
-                    "host": self.host_tag,
-                    "pid": os.getpid(),
-                    "worker_node_id": self.worker_node_id,
-                    "session_id": self.session_id,
-                    "job_id": alloc_job_id,
-                    "utc": _utc_now(),
-                    "ts": time.time(),
-                }
-            ).encode("utf-8")
-            if self._try_create_primary_claim_atomic(claim_p, payload):
+            claim_doc_init = {
+                "host": self.host_tag,
+                "pid": os.getpid(),
+                "worker_node_id": self.worker_node_id,
+                "session_id": self.session_id,
+                "job_id": alloc_job_id,
+                "utc": _utc_now(),
+                "ts": time.time(),
+            }
+            payload = json.dumps(claim_doc_init).encode("utf-8")
+            init_won = False
+            with self._primary_takeover_flock(exclusive=True):
+                if not claim_p.is_file():
+                    next_ep = self._max_primary_epoch() + 1
+                    claim_doc_ep = dict(claim_doc_init, epoch=next_ep)
+                    ep_bytes = json.dumps(claim_doc_ep).encode("utf-8")
+                    ep_p = self.cluster_dir / f"primary.epoch.{next_ep}.claim"
+                    if self._try_create_primary_claim_atomic(ep_p, ep_bytes):
+                        if self._try_create_primary_claim_atomic(claim_p, ep_bytes):
+                            self._primary_epoch = next_ep
+                            init_won = True
+                        elif self._max_primary_epoch() == next_ep:
+                            atomic_write_json(claim_p, claim_doc_ep)
+                            self._primary_epoch = next_ep
+                            init_won = True
+            if init_won:
                 self.is_helper = False
                 self._owns_primary_claim = True
                 return
@@ -3641,45 +3741,126 @@ class ActionSketchH100Pipeline:
         allow_dead_job_takeover: bool = False,
         expected_hb_ts: float = 0.0,
     ) -> bool:
+        real_fs = isinstance(self.cluster_dir, Path) and hasattr(os, "open")
+        flock_fh = None
+        flock_locked = False
+        _fcntl_mod = globals().get("fcntl")
+        if real_fs and _fcntl_mod is not None:
+            try:
+                flock_p = self.cluster_dir / "primary.takeover.flock"
+                flock_fh = flock_p.open("a+b")
+                try:
+                    _fcntl_mod.flock(flock_fh.fileno(), _fcntl_mod.LOCK_EX)
+                    flock_locked = True
+                except OSError:
+                    flock_fh.close()
+                    flock_fh = None
+                    return False
+            except OSError:
+                if flock_fh is not None:
+                    try:
+                        flock_fh.close()
+                    except OSError:
+                        pass
+                    flock_fh = None
+                return False
         lock_dir = self.cluster_dir / "primary.takeover.lockdir"
         owner_p = lock_dir / "owner.json"
+        takeover_stale_s = float(getattr(self, "_takeover_lock_stale_s", 60.0))
+        _uuid_mod = globals().get("uuid")
+        takeover_nonce = _uuid_mod.uuid4().hex if _uuid_mod is not None else f"{self.worker_node_id}_{time.time()}"
         acquired = False
-        for _ in range(12):
-            try:
-                os.mkdir(str(lock_dir))
-                atomic_write_json(owner_p, {"worker_node_id": self.worker_node_id, "ts": time.time()})
-                acquired = True
-                break
-            except FileExistsError:
-                try:
-                    st_lk = lock_dir.stat()
-                    lk_age = max(0.0, time.time() - float(st_lk.st_mtime))
-                    if lk_age >= float(self._takeover_lock_stale_s):
-                        o_doc: Dict[str, Any] = {}
-                        try:
-                            o_doc = json.loads(owner_p.read_text(encoding="utf-8"))
-                        except Exception:
-                            pass
-                        o_ts = float(o_doc.get("ts", 0.0) or 0.0)
-                        if o_ts <= 0.0 or (time.time() - o_ts) >= float(self._takeover_lock_stale_s):
-                            stale_dir = self.cluster_dir / f"primary.takeover.stale.{self.worker_node_id}"
-                            try:
-                                if lock_dir.stat().st_ino == st_lk.st_ino:
-                                    os.rename(str(lock_dir), str(stale_dir))
-                                    shutil.rmtree(stale_dir, ignore_errors=True)
-                            except OSError:
-                                pass
-                except OSError:
-                    pass
-                time.sleep(0.15)
-        if not acquired:
-            return False
+        lock_acquired_ts = 0.0
+        owner_recorded = False
         try:
+            for _ in range(12):
+                try:
+                    os.mkdir(str(lock_dir))
+                    lock_acquired_ts = float(time.time())
+                    atomic_write_json(
+                        owner_p,
+                        {"worker_node_id": self.worker_node_id, "ts": lock_acquired_ts, "nonce": takeover_nonce},
+                    )
+                    try:
+                        owner_recorded = bool(owner_p.is_file())
+                    except OSError:
+                        owner_recorded = False
+                    acquired = True
+                    break
+                except FileExistsError:
+                    try:
+                        st_lk = lock_dir.stat()
+                        lk_age = max(0.0, time.time() - float(st_lk.st_mtime))
+                        if lk_age >= takeover_stale_s:
+                            o_doc: Dict[str, Any] = {}
+                            try:
+                                o_doc = json.loads(owner_p.read_text(encoding="utf-8"))
+                            except Exception:
+                                pass
+                            o_ts = float(o_doc.get("ts", 0.0) or 0.0)
+                            if o_ts <= 0.0 or (time.time() - o_ts) >= takeover_stale_s:
+                                stale_dir = self.cluster_dir / f"primary.takeover.stale.{self.worker_node_id}"
+                                try:
+                                    if lock_dir.stat().st_ino == st_lk.st_ino:
+                                        os.rename(str(lock_dir), str(stale_dir))
+                                        shutil.rmtree(stale_dir, ignore_errors=True)
+                                except OSError:
+                                    pass
+                    except OSError:
+                        pass
+                    time.sleep(0.15)
+            if not acquired:
+                return False
+
+            def _takeover_still_ours() -> bool:
+                if (time.time() - lock_acquired_ts) >= (0.5 * takeover_stale_s):
+                    return False
+                if owner_recorded:
+                    try:
+                        if not owner_p.is_file():
+                            return False
+                        cur_own = json.loads(owner_p.read_text(encoding="utf-8"))
+                        if (
+                            not isinstance(cur_own, dict)
+                            or cur_own.get("worker_node_id") != self.worker_node_id
+                            or cur_own.get("nonce") != takeover_nonce
+                        ):
+                            return False
+                    except Exception:
+                        return False
+                return True
+
             try:
                 claim_exists = claim_p.is_file()
             except OSError:
                 return False
             if not claim_exists:
+                if not _takeover_still_ours():
+                    return False
+                if real_fs:
+                    max_ep = 0
+                    try:
+                        for ep_f in self.cluster_dir.glob("primary.epoch.*.claim"):
+                            parts = ep_f.name.split(".")
+                            if len(parts) == 4 and parts[2].isdigit():
+                                max_ep = max(max_ep, int(parts[2]))
+                    except OSError:
+                        return False
+                    next_ep = max_ep + 1
+                    try:
+                        doc_np = json.loads(new_payload.decode("utf-8")) if new_payload else {}
+                    except Exception:
+                        doc_np = {}
+                    doc_np["epoch"] = next_ep
+                    ep_bytes = json.dumps(doc_np).encode("utf-8")
+                    ep_p = self.cluster_dir / f"primary.epoch.{next_ep}.claim"
+                    if not self._try_create_primary_claim_atomic(ep_p, ep_bytes):
+                        return False
+                    if (self.cluster_dir / f"primary.epoch.{next_ep + 1}.claim").exists():
+                        return False
+                    atomic_write_json(claim_p, doc_np)
+                    self._primary_epoch = next_ep
+                    return True
                 return self._try_create_primary_claim_atomic(claim_p, new_payload)
             try:
                 cur = json.loads(claim_p.read_text(encoding="utf-8"))
@@ -3763,26 +3944,92 @@ class ActionSketchH100Pipeline:
                     )
             if not still_stale:
                 return False
+            if not _takeover_still_ours():
+                return False
+            if real_fs:
+                cur_ep = int(cur.get("epoch", 0) or 0)
+                max_ep = 0
+                try:
+                    for ep_f in self.cluster_dir.glob("primary.epoch.*.claim"):
+                        parts = ep_f.name.split(".")
+                        if len(parts) == 4 and parts[2].isdigit():
+                            max_ep = max(max_ep, int(parts[2]))
+                except OSError:
+                    return False
+                if max_ep > cur_ep:
+                    ep_hi_p = self.cluster_dir / f"primary.epoch.{max_ep}.claim"
+                    try:
+                        ep_hi_doc = json.loads(ep_hi_p.read_text(encoding="utf-8"))
+                        ep_hi_mtime = float(ep_hi_p.stat().st_mtime)
+                    except OSError:
+                        return False
+                    except Exception:
+                        ep_hi_doc = {}
+                        try:
+                            ep_hi_mtime = float(ep_hi_p.stat().st_mtime)
+                        except OSError:
+                            return False
+                    ep_hi_host = str(ep_hi_doc.get("host", "") or "") if isinstance(ep_hi_doc, dict) else ""
+                    ep_hi_pid = int(ep_hi_doc.get("pid", -1) or -1) if isinstance(ep_hi_doc, dict) else -1
+                    ep_hi_ts = float(ep_hi_doc.get("ts", 0.0) or 0.0) if isinstance(ep_hi_doc, dict) else 0.0
+                    ep_hi_stale = False
+                    if ep_hi_host and ep_hi_host == self.host_tag:
+                        ep_hi_stale = (ep_hi_pid <= 0) or (not _pid_alive_local(ep_hi_pid))
+                    else:
+                        ep_hi_stale = (time.time() - max(ep_hi_ts, ep_hi_mtime)) >= float(self._primary_stale_timeout_s)
+                    if not ep_hi_stale:
+                        return False
+                next_ep = max(cur_ep, max_ep) + 1
+                try:
+                    doc_np = json.loads(new_payload.decode("utf-8")) if new_payload else {}
+                except Exception:
+                    doc_np = {}
+                doc_np["epoch"] = next_ep
+                ep_bytes = json.dumps(doc_np).encode("utf-8")
+                ep_p = self.cluster_dir / f"primary.epoch.{next_ep}.claim"
+                if not self._try_create_primary_claim_atomic(ep_p, ep_bytes):
+                    return False
+                if (self.cluster_dir / f"primary.epoch.{next_ep + 1}.claim").exists():
+                    return False
+                atomic_write_json(claim_p, doc_np)
+                self._primary_epoch = next_ep
+                return True
             claim_p.unlink(missing_ok=True)
+            if not _takeover_still_ours():
+                return False
             hb_p.unlink(missing_ok=True)
+            if not _takeover_still_ours():
+                return False
             return self._try_create_primary_claim_atomic(claim_p, new_payload)
         finally:
-            try:
-                if owner_p.is_file():
-                    cur_o = json.loads(owner_p.read_text(encoding="utf-8"))
-                    if cur_o.get("worker_node_id") == self.worker_node_id:
-                        shutil.rmtree(lock_dir, ignore_errors=True)
-            except Exception:
-                pass
+            if acquired:
+                try:
+                    if owner_p.is_file():
+                        cur_o = json.loads(owner_p.read_text(encoding="utf-8"))
+                        if cur_o.get("worker_node_id") == self.worker_node_id and cur_o.get("nonce") == takeover_nonce:
+                            shutil.rmtree(lock_dir, ignore_errors=True)
+                except Exception:
+                    pass
+            if flock_fh is not None:
+                if flock_locked and _fcntl_mod is not None:
+                    try:
+                        _fcntl_mod.flock(flock_fh.fileno(), _fcntl_mod.LOCK_UN)
+                    except OSError:
+                        pass
+                try:
+                    flock_fh.close()
+                except OSError:
+                    pass
 
     def _init_primary_cluster_queue(self) -> None:
-        self._assert_still_primary()
-        for qd in (self.q_pending, self.q_claimed, self.q_done):
-            for p in qd.glob("*"):
-                if p.is_file():
-                    p.unlink(missing_ok=True)
-        for sig_name in ("PIPELINE_DONE.json", "PIPELINE_FAILED.json"):
-            (self.cluster_dir / sig_name).unlink(missing_ok=True)
+        with self._primary_takeover_flock(exclusive=True):
+            self._assert_still_primary()
+            for qd in (self.q_pending, self.q_claimed, self.q_done):
+                for p in qd.glob("*"):
+                    if p.is_file():
+                        p.unlink(missing_ok=True)
+            for sig_name in ("PIPELINE_DONE.json", "PIPELINE_FAILED.json"):
+                (self.cluster_dir / sig_name).unlink(missing_ok=True)
         self._primary_lease_lost.clear()
         self._write_primary_heartbeat()
         self._primary_hb_stop.clear()
@@ -3811,22 +4058,88 @@ class ActionSketchH100Pipeline:
         self._primary_hb_thread.start()
 
     def _write_primary_heartbeat(self) -> None:
-        atomic_write_json(
-            self.cluster_dir / "primary_heartbeat.json",
-            {
-                "host": self.host_tag,
-                "pid": os.getpid(),
-                "worker_node_id": self.worker_node_id,
-                "session_id": self.session_id,
-                "run_tag": self.state.get("run_tag", ""),
-                "utc": _utc_now(),
-                "ts": time.time(),
-            },
-        )
+        with self._primary_takeover_flock(exclusive=False):
+            self._assert_still_primary()
+            atomic_write_json(
+                self.cluster_dir / "primary_heartbeat.json",
+                {
+                    "host": self.host_tag,
+                    "pid": os.getpid(),
+                    "worker_node_id": self.worker_node_id,
+                    "session_id": self.session_id,
+                    "epoch": int(getattr(self, "_primary_epoch", 0) or 0),
+                    "run_tag": self.state.get("run_tag", ""),
+                    "utc": _utc_now(),
+                    "ts": time.time(),
+                },
+            )
+            try:
+                os.utime(str(self.cluster_dir / "primary.claim"), None)
+            except OSError:
+                pass
+
+    @contextlib.contextmanager
+    def _job_commit_flock(self, job_id: str):
+        base_d = getattr(self, "cluster_dir", None)
+        if not isinstance(base_d, Path):
+            q_c = getattr(self, "q_claimed", None)
+            base_d = q_c.parent if isinstance(q_c, Path) else None
+        if fcntl is None or (not isinstance(base_d, Path)):
+            yield
+            return
+        lock_dir = base_d / "commit_locks"
+        safe_jid = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(job_id))[:80]
+        lock_p = lock_dir / f"commit_{safe_jid}.flock"
+        fh = None
+        locked = False
         try:
-            os.utime(str(self.cluster_dir / "primary.claim"), None)
-        except OSError:
-            pass
+            lock_dir.mkdir(parents=True, exist_ok=True)
+            fh = lock_p.open("a+b")
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            locked = True
+            yield
+        finally:
+            if fh is not None:
+                if locked:
+                    try:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+                try:
+                    fh.close()
+                except OSError:
+                    pass
+
+    def _is_shared_train_job(self, job_doc: Dict[str, Any]) -> bool:
+        if job_doc.get("reclaim_stage1_dir") or job_doc.get("reclaim_af_dir"):
+            return True
+        cmd = job_doc.get("cmd") or ()
+        return any(isinstance(tok, str) and tok.endswith("train_gripper.py") for tok in cmd)
+
+    def _shared_train_worker_proven_dead(self, old_wid: Optional[str]) -> bool:
+        if not old_wid:
+            return False
+        wf_old = self.q_workers / f"{old_wid}.json"
+        try:
+            if not wf_old.is_file():
+                return False
+            wdoc_old = json.loads(wf_old.read_text(encoding="utf-8"))
+            if not isinstance(wdoc_old, dict):
+                return False
+            if str(wdoc_old.get("worker_node_id", "") or "") != str(old_wid):
+                return False
+            w_sid = str(wdoc_old.get("session_id", "") or "")
+            if not w_sid:
+                return False
+            if w_sid != self.session_id:
+                return True
+            return str(wdoc_old.get("status", "") or "") == "idle"
+        except (OSError, ValueError, TypeError):
+            return False
+
+    def _write_state_if_unfrozen(self) -> None:
+        if not bool(getattr(self, "_deferred_state_disk_freeze", False)):
+            atomic_write_json(self.state_path, self.state)
 
     def _active_helper_slot_count(self) -> int:
         total = 0
@@ -3871,11 +4184,14 @@ class ActionSketchH100Pipeline:
             claim_p = self.cluster_dir / "primary.claim"
             hb_p = self.cluster_dir / "primary_heartbeat.json"
             try:
-                if claim_p.is_file():
-                    doc = json.loads(claim_p.read_text(encoding="utf-8"))
-                    if doc.get("worker_node_id") == self.worker_node_id:
-                        claim_p.unlink(missing_ok=True)
-                        hb_p.unlink(missing_ok=True)
+                with self._primary_takeover_flock(exclusive=True):
+                    cur_ep = int(getattr(self, "_primary_epoch", 0) or 0)
+                    no_newer_ep = (cur_ep == 0) or (self._max_primary_epoch() <= cur_ep)
+                    if no_newer_ep and claim_p.is_file():
+                        doc = json.loads(claim_p.read_text(encoding="utf-8"))
+                        if doc.get("worker_node_id") == self.worker_node_id and doc.get("session_id") == self.session_id:
+                            claim_p.unlink(missing_ok=True)
+                            hb_p.unlink(missing_ok=True)
             except Exception:
                 pass
             self._owns_primary_claim = False
@@ -3941,13 +4257,17 @@ class ActionSketchH100Pipeline:
             explicit_rebase = str(getattr(self.args, "rebase_work_root", "") or "").strip()
             prev_wd = explicit_rebase or str(st.get("work_dir", "") or "").strip()
             cur_wd = str(self.work_dir)
+            defer_disk_write = bool(getattr(self.args, "eval_deferred", False)) and bool(st.get("train_only_no_egl", False))
+            if defer_disk_write:
+                self._deferred_state_disk_freeze = True
             if prev_wd and prev_wd != cur_wd and (bool(explicit_rebase) or bool(getattr(self.args, "eval_deferred", False))):
                 st = _rebase_state_paths(st, prev_wd, cur_wd)
                 st["work_dir"] = cur_wd
                 st.setdefault("work_dir_rebase_history", []).append(
                     {"utc": _utc_now(), "from": prev_wd, "to": cur_wd, "explicit": bool(explicit_rebase)}
                 )
-                atomic_write_json(self.state_path, st)
+                if not defer_disk_write:
+                    atomic_write_json(self.state_path, st)
                 print(f"[REBASE] Rebased state work_dir paths: {prev_wd} -> {cur_wd}", flush=True)
             else:
                 st.setdefault("work_dir", cur_wd)
@@ -4162,12 +4482,15 @@ class ActionSketchH100Pipeline:
             ]
             self.state["pending_uploads"] = pre_pending
             self.state["status_dirty"] = True
-        atomic_write_json(self.state_path, self.state)
-        self._render_status_md()
+        disk_frozen = bool(getattr(self, "_deferred_state_disk_freeze", False))
+        if not disk_frozen:
+            atomic_write_json(self.state_path, self.state)
+            self._render_status_md()
 
         upload_items = [(lp, rp) for rp, (lp, _fsha, _fsz, _fmt) in queued_map.items()]
-        upload_items.append((self.status_md_path, "STATUS.md"))
-        upload_items.append((self.state_path, "pipeline_state.json"))
+        if not disk_frozen:
+            upload_items.append((self.status_md_path, "STATUS.md"))
+            upload_items.append((self.state_path, "pipeline_state.json"))
         file_shas_map = {rp: str(fsha) for rp, (_lp, fsha, _fsz, _fmt) in queued_map.items() if fsha}
 
         ubt = self.state.setdefault("uploaded_manifest_by_target", {})
@@ -4214,8 +4537,9 @@ class ActionSketchH100Pipeline:
             ]
             self.state["status_dirty"] = (not bool(res["ok"])) or bool(deferred_pending)
             self._assert_still_primary()
-            atomic_write_json(self.state_path, self.state)
-            self._render_status_md()
+            if not disk_frozen:
+                atomic_write_json(self.state_path, self.state)
+                self._render_status_md()
         return bool(res["ok"] and not self.state.get("blocked_missing_uploads"))
 
     def _flush_pending_uploads(self, label: str = "flush_pending_uploads") -> bool:
@@ -4505,6 +4829,10 @@ class ActionSketchH100Pipeline:
         cwd_p = Path(self._decode_job_token(str(job.get("cwd", "__REPO_DIR__"))))
         log_rel = str(job.get("log_rel", f"logs/{job_id}.log"))
         log_p = Path(log_rel) if Path(log_rel).is_absolute() else (self.work_dir / log_rel)
+        job_sid = str(job.get("session_id", "") or self.session_id)
+        sid_short = re.sub(r"[^A-Za-z0-9_.-]+", "_", job_sid)[-12:] or "s0"
+        if attempt_id > 1 or reclaims > 0:
+            log_p = log_p.with_name(f"{log_p.stem}_{sid_short}_a{attempt_id}{log_p.suffix}")
         stage_label = str(job.get("stage_label", job_id))
         stall_timeout_s = float(job.get("stall_timeout_s", 5400.0))
         retries = max(1, int(job.get("retries", 1)))
@@ -4607,9 +4935,10 @@ class ActionSketchH100Pipeline:
                 claim_io_streak = 0
                 claim_io_since: Optional[float] = None
                 missing_grace_s = 3.0 if hb_interval >= 1.0 else 0.0
-                io_grace_s = min(
-                    max(60.0, 4.0 * hb_interval),
-                    max(1.0, 0.5 * float(self._stale_claim_timeout_s)),
+                io_grace_s = (
+                    min(45.0, max(1.0, 0.45 * float(self._stale_claim_timeout_s)))
+                    if hb_interval >= 1.0
+                    else min(0.25, max(0.05, 0.5 * hb_interval))
                 )
                 while not hb_stop.wait(timeout=fence_poll):
                     if (cancel_event is not None and cancel_event.is_set()) or self._primary_lease_lost.is_set():
@@ -4687,15 +5016,43 @@ class ActionSketchH100Pipeline:
             hb_thread = threading.Thread(target=_watch_and_touch_hb, daemon=True)
             hb_thread.start()
 
+        def _claim_owned_now() -> bool:
+            if claimed_path is None:
+                return True
+            try:
+                if not claimed_path.is_file():
+                    return False
+                cd = json.loads(claimed_path.read_text(encoding="utf-8"))
+                return (
+                    isinstance(cd, dict)
+                    and str(cd.get("job_id", "")) == job_id
+                    and str(cd.get("session_id", "")) == job_sid
+                    and int(cd.get("attempt_id", -1)) == attempt_id
+                )
+            except Exception:
+                return False
+
         last_exc: Optional[BaseException] = None
         try:
             for attempt in range(1, retries + 1):
-                if job_cancel_ev.is_set() or (cancel_event is not None and cancel_event.is_set()):
+                if job_cancel_ev.is_set() or (cancel_event is not None and cancel_event.is_set()) or (not _claim_owned_now()):
                     last_exc = JobCancelledError(f"[{stage_label}] Cancelled before attempt {attempt}.")
                     break
+                staged_eval_dir: Optional[Path] = None
+                exec_cmd = list(resolved_cmd)
                 if cleanup_eval_dir:
                     ev_p = Path(cleanup_eval_dir)
-                    if reclaims > 0 and attempt == 1 and ev_p.exists():
+                    ev_str = str(ev_p)
+                    if ev_str in exec_cmd:
+                        staged_eval_dir = ev_p.parent / f".{ev_p.name}.{sid_short}_a{attempt_id}_t{attempt}"
+                        if staged_eval_dir.exists():
+                            shutil.rmtree(staged_eval_dir, ignore_errors=True)
+                        staged_eval_dir.mkdir(parents=True, exist_ok=True)
+                        exec_cmd = [str(staged_eval_dir) if tok == ev_str else tok for tok in exec_cmd]
+                    elif reclaims > 0 and attempt == 1 and ev_p.exists():
+                        if not _claim_owned_now():
+                            last_exc = JobCancelledError(f"[{stage_label}] Lost claim before archiving eval dir.")
+                            break
                         _archive_path_safe(ev_p, self.archive_dir, f"reclaimed_eval_{job_id}_r{reclaims}")
                     elif ev_p.is_dir():
                         for pat in ("run_*_worker_*", "SIM_SUMMARY.json", "failed_chains_trajectories.json", "fail_keyframes.tar.gz"):
@@ -4708,9 +5065,9 @@ class ActionSketchH100Pipeline:
                 if kind == "torchrun":
                     nproc = int(job.get("nproc", len(slot_gpus)))
                     base_port = int(job.get("base_port", 29600)) + slot_idx * 100
-                    run_cmd = self._torchrun_cmd(resolved_cmd, master_port=base_port, nproc=nproc)
+                    run_cmd = self._torchrun_cmd(exec_cmd, master_port=base_port, nproc=nproc)
                 else:
-                    run_cmd = resolved_cmd
+                    run_cmd = exec_cmd
                 lbl_eff = f"{stage_label}_try{attempt}" if retries > 1 else stage_label
                 try:
                     run_streaming(
@@ -4723,16 +5080,28 @@ class ActionSketchH100Pipeline:
                         cancel_event=job_cancel_ev,
                         proc_registry=(self._active_child_procs_lock, self._active_child_procs),
                     )
+                    if staged_eval_dir is not None:
+                        with self._primary_takeover_flock(exclusive=False), self._job_commit_flock(job_id):
+                            if job_cancel_ev.is_set() or (not _claim_owned_now()):
+                                raise JobCancelledError(f"[{stage_label}] Claim revoked before committing staged eval output.")
+                            ev_p = Path(cleanup_eval_dir)
+                            if ev_p.exists():
+                                _archive_path_safe(ev_p, self.archive_dir, f"reclaimed_eval_{job_id}_a{attempt_id}")
+                            os.replace(str(staged_eval_dir), str(ev_p))
+                            staged_eval_dir = None
                     last_exc = None
                     break
                 except BaseException as exc:
                     last_exc = exc
+                    if staged_eval_dir is not None and staged_eval_dir.exists():
+                        shutil.rmtree(staged_eval_dir, ignore_errors=True)
                     if isinstance(exc, JobCancelledError) or job_cancel_ev.is_set():
                         break
-                    if attempt < retries and cleanup_eval_dir:
-                        ev_p = Path(cleanup_eval_dir)
-                        if ev_p.exists():
-                            _archive_path_safe(ev_p, self.archive_dir, f"failed_{job_id}_try{attempt}")
+                    if attempt < retries:
+                        if cleanup_eval_dir and staged_eval_dir is None:
+                            ev_p = Path(cleanup_eval_dir)
+                            if ev_p.exists() and _claim_owned_now():
+                                _archive_path_safe(ev_p, self.archive_dir, f"failed_{job_id}_try{attempt}")
                     else:
                         break
         finally:
@@ -4885,29 +5254,68 @@ class ActionSketchH100Pipeline:
         hb_p: Path,
         done_payload: Dict[str, Any],
     ) -> bool:
-        if not claimed_p.is_file():
+        attempt_id = int(done_payload.get("attempt_id", 1))
+        exp_sid = str(done_payload.get("session_id", "") or "")
+
+        def _still_owns_claim() -> bool:
+            try:
+                if not claimed_p.is_file():
+                    return False
+                cd = json.loads(claimed_p.read_text(encoding="utf-8"))
+                if not isinstance(cd, dict):
+                    return False
+                if str(cd.get("job_id", "")) != job_id:
+                    return False
+                if int(cd.get("attempt_id", -1)) != attempt_id:
+                    return False
+                if exp_sid and str(cd.get("session_id", "")) != exp_sid:
+                    return False
+                return True
+            except Exception:
+                return False
+
+        if not _still_owns_claim():
             try:
                 hb_p.unlink(missing_ok=True)
             except OSError:
                 pass
             return False
-        attempt_id = int(done_payload.get("attempt_id", 1))
-        done_p = self.q_done / f"{job_id}.a{attempt_id}.json"
+        orig_ino = None
+        try:
+            orig_ino = claimed_p.stat().st_ino
+        except OSError:
+            return False
+        sid_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", exp_sid or self.session_id)
+        done_p = self.q_done / f"{sid_tag}.{job_id}.a{attempt_id}.json"
         published = False
         for pub_try in range(3):
-            if not claimed_p.is_file():
-                break
-            try:
-                atomic_write_json(done_p, done_payload)
-                published = True
-                break
-            except Exception:
-                if pub_try < 2:
-                    time.sleep(0.5)
-        if published or (not claimed_p.is_file()):
-            for p_rm in (claimed_p, hb_p):
+            with self._job_commit_flock(job_id):
+                if not _still_owns_claim():
+                    break
                 try:
-                    p_rm.unlink(missing_ok=True)
+                    if orig_ino is not None and claimed_p.stat().st_ino != orig_ino:
+                        break
+                    atomic_write_json(done_p, done_payload)
+                    published = True
+                    break
+                except Exception:
+                    pass
+            if pub_try < 2:
+                time.sleep(0.5)
+        with self._job_commit_flock(job_id):
+            if published and _still_owns_claim():
+                try:
+                    if orig_ino is None or claimed_p.stat().st_ino == orig_ino:
+                        for p_rm in (claimed_p, hb_p):
+                            try:
+                                p_rm.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                except OSError:
+                    pass
+            elif not _still_owns_claim():
+                try:
+                    hb_p.unlink(missing_ok=True)
                 except OSError:
                     pass
         return published
@@ -4918,20 +5326,23 @@ class ActionSketchH100Pipeline:
         active_session: List[str] = [self._bound_primary_session_id]
 
         def _write_worker_hb(status: str = "idle") -> None:
-            atomic_write_json(
-                worker_file,
-                {
-                    "worker_node_id": self.worker_node_id,
-                    "host": self.host_tag,
-                    "pid": os.getpid(),
-                    "session_id": active_session[0],
-                    "num_slots": len(self.gpu_slots),
-                    "slot_size": self.slot_size,
-                    "status": status,
-                    "ts": time.time(),
-                    "utc": _utc_now(),
-                },
-            )
+            try:
+                atomic_write_json(
+                    worker_file,
+                    {
+                        "worker_node_id": self.worker_node_id,
+                        "host": self.host_tag,
+                        "pid": os.getpid(),
+                        "session_id": active_session[0],
+                        "num_slots": len(self.gpu_slots),
+                        "slot_size": self.slot_size,
+                        "status": status,
+                        "ts": time.time(),
+                        "utc": _utc_now(),
+                    },
+                )
+            except OSError as exc:
+                print(f"[CLUSTER HELPER WARN] Transient NAS error writing worker heartbeat: {exc}", flush=True)
 
         helper_launch_wall = time.time()
         my_alloc_job = str(getattr(self, "_alloc_job_id", "") or "")
@@ -5323,13 +5734,17 @@ class ActionSketchH100Pipeline:
                             raise
 
                 progressed = False
+                sid_tag_cur = re.sub(r"[^A-Za-z0-9_.-]+", "_", self.session_id)
                 for jid in list(active_jobs.keys()):
                     exp_att = int(active_attempts.get(jid, 1))
-                    done_p = self.q_done / f"{jid}.a{exp_att}.json"
+                    done_p = self.q_done / f"{sid_tag_cur}.{jid}.a{exp_att}.json"
                     try:
                         if not done_p.is_file():
+                            att_p = self.q_done / f"{jid}.a{exp_att}.json"
                             leg_p = self.q_done / f"{jid}.json"
-                            if leg_p.is_file():
+                            if att_p.is_file():
+                                done_p = att_p
+                            elif leg_p.is_file():
                                 done_p = leg_p
                             else:
                                 done_io_errs.pop(done_p.name, None)
@@ -5337,6 +5752,17 @@ class ActionSketchH100Pipeline:
                         raw_done_txt = done_p.read_text(encoding="utf-8")
                     except FileNotFoundError:
                         done_io_errs.pop(done_p.name, None)
+                        continue
+                    except UnicodeDecodeError:
+                        n_bd = self._corrupt_done_tries.get(done_p.name, 0) + 1
+                        self._corrupt_done_tries[done_p.name] = n_bd
+                        if n_bd >= 20:
+                            bad_dst = self.q_done / f".corrupt_{done_p.name}.{int(time.time())}.bad"
+                            try:
+                                os.replace(str(done_p), str(bad_dst))
+                            except OSError:
+                                done_p.unlink(missing_ok=True)
+                            self._corrupt_done_tries.pop(done_p.name, None)
                         continue
                     except OSError as d_io_exc:
                         d_err_n = done_io_errs.get(done_p.name, 0) + 1
@@ -5364,7 +5790,7 @@ class ActionSketchH100Pipeline:
                         res_att = int(raw_att)
                         self._corrupt_done_tries.pop(done_p.name, None)
                         done_io_errs.pop(done_p.name, None)
-                    except (json.JSONDecodeError, ValueError, TypeError) as parse_exc:
+                    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError) as parse_exc:
                         n_bd = self._corrupt_done_tries.get(done_p.name, 0) + 1
                         self._corrupt_done_tries[done_p.name] = n_bd
                         if n_bd in (1, 3, 10, 20):
@@ -5469,7 +5895,7 @@ class ActionSketchH100Pipeline:
                             unreadable_claim = True
                         if not unreadable_claim:
                             continue
-                    except (OSError, json.JSONDecodeError, ValueError):
+                    except (UnicodeDecodeError, OSError, json.JSONDecodeError, ValueError):
                         unreadable_claim = True
                     if unreadable_claim:
                         matched_aids = [
@@ -5504,15 +5930,30 @@ class ActionSketchH100Pipeline:
                             else:
                                 idle_u = now_mono - prev_u[1]
                             if idle_u > float(self._stale_claim_timeout_s):
+                                old_wid_u = None
                                 try:
-                                    cl_p.unlink(missing_ok=True)
-                                    hb_p_u.unlink(missing_ok=True)
-                                    still_u = cl_p.exists()
+                                    if hb_p_u.is_file():
+                                        old_wid_u = str(json.loads(hb_p_u.read_text(encoding="utf-8")).get("worker_node_id", "") or "")
+                                except Exception:
+                                    old_wid_u = None
+                                if any(self._is_shared_train_job(active_jobs[m_aid]) for m_aid in matched_aids):
+                                    if not self._shared_train_worker_proven_dead(old_wid_u):
+                                        fatal_exc = RuntimeError(
+                                            f"[{batch_label}] Shared-dir training job(s) {matched_aids} unreadable stale claim without idle confirmation from worker {old_wid_u!r}; refusing concurrent write."
+                                        )
+                                        break
+                                try:
+                                    with contextlib.ExitStack() as _ulk_st:
+                                        for _m_id in sorted(set(matched_aids)):
+                                            _ulk_st.enter_context(self._job_commit_flock(_m_id))
+                                        cl_p.unlink(missing_ok=True)
+                                        hb_p_u.unlink(missing_ok=True)
+                                        still_u = cl_p.exists()
                                 except OSError:
                                     still_u = True
                                 if not still_u:
                                     claim_tracker.pop(cl_p.name, None)
-                                    reclaim_grace = 12.0 if float(self._cluster_hb_interval_s) >= 1.0 else min(0.5, max(0.05, float(self._cluster_hb_interval_s)))
+                                    reclaim_grace = 55.0 if float(self._cluster_hb_interval_s) >= 1.0 else min(0.5, max(0.05, float(self._cluster_hb_interval_s)))
                                     time.sleep(reclaim_grace)
                                     for m_aid in matched_aids:
                                         reclaims_u = int(active_jobs[m_aid].get("reclaims", 0))
@@ -5573,21 +6014,35 @@ class ActionSketchH100Pipeline:
                     else:
                         idle_s = now_mono - prev_tr[1]
                     if idle_s > float(self._stale_claim_timeout_s):
+                        if self._is_shared_train_job(active_jobs[cid]):
+                            old_wid = None
+                            try:
+                                if hb_p.is_file():
+                                    old_wid = str(json.loads(hb_p.read_text(encoding="utf-8")).get("worker_node_id", "") or "")
+                            except Exception:
+                                old_wid = None
+                            if not self._shared_train_worker_proven_dead(old_wid):
+                                fatal_exc = RuntimeError(
+                                    f"[{batch_label}] Shared-dir training job {cid} claim stale without idle confirmation from worker {old_wid!r}; refusing concurrent write."
+                                )
+                                break
                         reclaims = int(active_jobs[cid].get("reclaims", 0))
                         if reclaims >= 2:
                             fatal_exc = RuntimeError(
                                 f"[{batch_label}] Job {cid} stalled/abandoned {reclaims + 1} times (stale claim > {self._stale_claim_timeout_s:.0f}s)!"
                             )
                             try:
-                                cl_p.unlink(missing_ok=True)
-                                hb_p.unlink(missing_ok=True)
+                                with self._job_commit_flock(cid):
+                                    cl_p.unlink(missing_ok=True)
+                                    hb_p.unlink(missing_ok=True)
                             except OSError:
                                 pass
                             break
                         try:
-                            cl_p.unlink(missing_ok=True)
-                            hb_p.unlink(missing_ok=True)
-                            still_there = cl_p.exists()
+                            with self._job_commit_flock(cid):
+                                cl_p.unlink(missing_ok=True)
+                                hb_p.unlink(missing_ok=True)
+                                still_there = cl_p.exists()
                         except OSError:
                             still_there = True
                         if still_there:
@@ -5610,7 +6065,7 @@ class ActionSketchH100Pipeline:
                             flush=True,
                         )
                         claim_tracker.pop(cl_p.name, None)
-                        reclaim_grace = 12.0 if float(self._cluster_hb_interval_s) >= 1.0 else min(0.5, max(0.05, float(self._cluster_hb_interval_s)))
+                        reclaim_grace = 55.0 if float(self._cluster_hb_interval_s) >= 1.0 else min(0.5, max(0.05, float(self._cluster_hb_interval_s)))
                         time.sleep(reclaim_grace)
                         try:
                             atomic_write_json(self.q_pending / re_fname, re_job)
@@ -5639,10 +6094,15 @@ class ActionSketchH100Pipeline:
                     wake_ev.clear()
                     continue
                 missing_grace_s = max(5.0, 5.0 * float(self._cluster_poll_s))
+                sid_tag_m = re.sub(r"[^A-Za-z0-9_.-]+", "_", self.session_id)
                 for jid in list(active_jobs.keys()):
                     exp_att = int(active_attempts.get(jid, 1))
                     try:
-                        in_done = (self.q_done / f"{jid}.a{exp_att}.json").is_file() or (self.q_done / f"{jid}.json").is_file()
+                        in_done = (
+                            (self.q_done / f"{sid_tag_m}.{jid}.a{exp_att}.json").is_file()
+                            or (self.q_done / f"{jid}.a{exp_att}.json").is_file()
+                            or (self.q_done / f"{jid}.json").is_file()
+                        )
                     except OSError:
                         in_done = True
                     in_pend = any(n.endswith(f"_{jid}.json") for n in pending_names)
@@ -5652,6 +6112,11 @@ class ActionSketchH100Pipeline:
                         continue
                     t_miss = missing_since.setdefault(jid, now_mono)
                     if (now_mono - t_miss) > missing_grace_s:
+                        if self._is_shared_train_job(active_jobs[jid]):
+                            fatal_exc = RuntimeError(
+                                f"[{batch_label}] Shared-dir training job {jid} disappeared from queue directories without idle confirmation; refusing concurrent write."
+                            )
+                            break
                         reclaims = int(active_jobs[jid].get("reclaims", 0))
                         if reclaims >= 2:
                             fatal_exc = RuntimeError(
@@ -5860,7 +6325,7 @@ class ActionSketchH100Pipeline:
         clean_reason = self._redact_secrets(str(reason))
         self.state["train_only_no_egl"] = True
         self.state["egl_fallback_reason"] = clean_reason
-        atomic_write_json(self.state_path, self.state)
+        self._write_state_if_unfrozen()
         print(
             f"[EGL AUTO-FALLBACK] Switching pipeline to zero-EGL train-only mode ({clean_reason}). "
             "Will train 1 Planner -> full Stage 2 -> 3 core AF models -> 3 U3-Online Gripper models and defer CALVIN eval.",
@@ -7785,7 +8250,7 @@ class ActionSketchH100Pipeline:
                     ):
                         fas_c = pc_doc_c["full_action_stats"]
                         self.state["stage2"]["snr_ref_unclipped_full"] = float(fas_c["snr_ref_unclipped_full"])
-                        atomic_write_json(self.state_path, self.state)
+                        self._write_state_if_unfrozen()
                     print("[Stage 2] Already complete and fully SHA/contract-verified, skipping.", flush=True)
                     return
             except Exception as exc:
@@ -9242,7 +9707,7 @@ class ActionSketchH100Pipeline:
                     c_item["ckpt_pruned_after_lock"] = True
                     pruned_losers += 1
             if pruned_losers > 0:
-                atomic_write_json(self.state_path, self.state)
+                self._write_state_if_unfrozen()
                 print(
                     f"[Stage 3 DISK] Pruned {pruned_losers} non-winning AF candidate checkpoint(s) after locking {winner['name']} (kept all eval JSONs & logs).",
                     flush=True,
@@ -10252,7 +10717,7 @@ class ActionSketchH100Pipeline:
             )["trained_file_sha256"]
             self.state["stage5"]["train_world_size"] = int(saved_g_ws)
             self.state["stage5"]["expected_save_steps"] = list(expected_save_steps)
-            atomic_write_json(self.state_path, self.state)
+            self._write_state_if_unfrozen()
         if not _promoted_g_valid():
             pre_g_map = self.state.get("stage5_train_only_grippers") or {}
             pre_g = pre_g_map.get(str(self.state["stage3"].get("locked_name", "")))
@@ -10295,7 +10760,7 @@ class ActionSketchH100Pipeline:
                     }
                     self.state["stage5"]["train_world_size"] = pre_ws
                     self.state["stage5"]["expected_save_steps"] = list(expected_save_steps)
-                    atomic_write_json(self.state_path, self.state)
+                    self._write_state_if_unfrozen()
                     print(
                         f"[Stage 5] Reused pre-trained Gripper v2 checkpoints for {self.state['stage3'].get('locked_name')} "
                         f"(train_world_size={pre_ws}, exact ODE contract + SHA match -> skipping Gripper retrain).",
@@ -10350,7 +10815,7 @@ class ActionSketchH100Pipeline:
                     )["trained_file_sha256"]
                     self.state["stage5"]["train_world_size"] = int(saved_g_ws)
                     self.state["stage5"]["expected_save_steps"] = list(expected_save_steps)
-                    atomic_write_json(self.state_path, self.state)
+                    self._write_state_if_unfrozen()
                     print("[Stage 5] Backfilled missing Gripper diag summary from verified checkpoints without retraining.", flush=True)
             except Exception as bf_exc:
                 if bool(getattr(self.args, "eval_deferred", False)):
@@ -10390,7 +10855,7 @@ class ActionSketchH100Pipeline:
                 }
             )
             self.state["stage5"].pop("trained_file_sha256", None)
-            atomic_write_json(self.state_path, self.state)
+            self._write_state_if_unfrozen()
             self._run_monitored(
                 self._torchrun_cmd(
                     [
@@ -11110,7 +11575,7 @@ class ActionSketchH100Pipeline:
         receipt_path = self.work_dir / "DELIVERY_RECEIPT.json"
         atomic_write_json(receipt_path, receipt)
         self.state["delivery_status"] = delivery_status
-        atomic_write_json(self.state_path, self.state)
+        self._write_state_if_unfrozen()
         self._render_status_md()
         if self.sync.enabled:
             prev_deliv = delivery_status
@@ -11124,7 +11589,7 @@ class ActionSketchH100Pipeline:
             receipt["blocked_missing_count"] = len(self.state.get("blocked_missing_uploads", []))
             atomic_write_json(receipt_path, receipt)
             self.state["delivery_status"] = delivery_status
-            atomic_write_json(self.state_path, self.state)
+            self._write_state_if_unfrozen()
             self._render_status_md()
             if prev_deliv != "DELIVERY_UPLOADED" and delivery_status == "DELIVERY_UPLOADED":
                 self._save_and_report(
@@ -11137,7 +11602,7 @@ class ActionSketchH100Pipeline:
                 receipt["blocked_missing_count"] = len(self.state.get("blocked_missing_uploads", []))
                 atomic_write_json(receipt_path, receipt)
                 self.state["delivery_status"] = delivery_status
-                atomic_write_json(self.state_path, self.state)
+                self._write_state_if_unfrozen()
                 self._render_status_md()
         print(f"\n[PIPELINE COMPLETE] {json.dumps(final_report, indent=2)}\n", flush=True)
         print(f"[DELIVERY RECEIPT] {json.dumps(receipt)}\n", flush=True)
@@ -11169,7 +11634,7 @@ class ActionSketchH100Pipeline:
                     pruned_g += 1
             if pruned_g > 0:
                 self.state.setdefault("stage5", {})["non_winners_pruned"] = True
-                atomic_write_json(self.state_path, self.state)
+                self._write_state_if_unfrozen()
                 print(f"[Stage 5 DISK] Pruned {pruned_g} non-winning Gripper checkpoint(s) (kept {win_g_ckpt.name}).", flush=True)
 
     def _validate_stage_preconditions(self, stage_num: int) -> None:
@@ -11299,17 +11764,20 @@ class ActionSketchH100Pipeline:
         if self.is_helper:
             return
         fname = "PIPELINE_DONE.json" if ok else "PIPELINE_FAILED.json"
-        atomic_write_json(
-            self.cluster_dir / fname,
-            {
-                "session_id": self.session_id,
-                "job_id": str(getattr(self, "_alloc_job_id", "") or ""),
-                "run_tag": self.state.get("run_tag", ""),
-                "ok": bool(ok),
-                "error": self._redact_secrets(error),
-                "utc": _utc_now(),
-            },
-        )
+        with self._primary_takeover_flock(exclusive=False):
+            self._assert_still_primary()
+            atomic_write_json(
+                self.cluster_dir / fname,
+                {
+                    "session_id": self.session_id,
+                    "epoch": int(getattr(self, "_primary_epoch", 0) or 0),
+                    "job_id": str(getattr(self, "_alloc_job_id", "") or ""),
+                    "run_tag": self.state.get("run_tag", ""),
+                    "ok": bool(ok),
+                    "error": self._redact_secrets(error),
+                    "utc": _utc_now(),
+                },
+            )
         if ok:
             t_wait = time.monotonic() + min(35.0, max(5.0, float(self._cluster_poll_s) * 20.0))
             while time.monotonic() < t_wait:
@@ -11333,6 +11801,7 @@ class ActionSketchH100Pipeline:
             self.state.get("train_only_no_egl", False)
         )
         if want_deferred_transition:
+            self._deferred_state_disk_freeze = True
             s0_chk = self.state.get("stage0", {})
             s1_chk = self.state.get("stage1", {})
             s2_chk = self.state.get("stage2", {})
@@ -11383,13 +11852,22 @@ class ActionSketchH100Pipeline:
                 self._validate_stage_preconditions(s_num)
                 fn()
                 if deferred_transition_pending and s_num == commit_stage:
+                    prev_train_only = self.state.get("train_only_no_egl", True)
+                    prev_dirty = self.state.get("status_dirty", False)
                     self.state["train_only_no_egl"] = False
                     self.state["status_dirty"] = True
-                    atomic_write_json(self.state_path, self.state)
+                    try:
+                        atomic_write_json(self.state_path, self.state)
+                    except BaseException:
+                        self.state["train_only_no_egl"] = prev_train_only
+                        self.state["status_dirty"] = prev_dirty
+                        raise
+                    self._deferred_state_disk_freeze = False
                     deferred_transition_pending = False
             except (Exception, SystemExit) as exc:
                 if deferred_transition_pending:
                     self.state["train_only_no_egl"] = True
+                    self._deferred_state_disk_freeze = True
                     deferred_transition_pending = False
                 tb = self._redact_secrets(traceback.format_exc())
                 err_p = self.logs_dir / f"ERROR_stage{s_num}.txt"
@@ -11490,7 +11968,7 @@ class ActionSketchH100Pipeline:
                 if not receipt_already_synced:
                     atomic_write_json(receipt_p, receipt)
                     self.state["delivery_status"] = deliv
-                    atomic_write_json(self.state_path, self.state)
+                    self._write_state_if_unfrozen()
                     self._render_status_md()
                     if self.sync.enabled and deliv == "DELIVERY_UPLOADED":
                         receipt_synced = self._save_and_report(
@@ -11505,7 +11983,7 @@ class ActionSketchH100Pipeline:
                             receipt["blocked_missing_count"] = len(self.state.get("blocked_missing_uploads", []))
                             atomic_write_json(receipt_p, receipt)
                             self.state["delivery_status"] = final_deliv
-                            atomic_write_json(self.state_path, self.state)
+                            self._write_state_if_unfrozen()
                             self._render_status_md()
                 if (
                     final_deliv in ("DELIVERY_UPLOADED", "DELIVERY_DISABLED")
