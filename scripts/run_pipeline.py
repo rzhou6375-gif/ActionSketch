@@ -3493,32 +3493,30 @@ class ActionSketchH100Pipeline:
             if holder_host and age_s < self._primary_stale_timeout_s:
                 holder_job = str(holder.get("job_id", "") or "")
                 if detected_node_rank == 0:
-                    prev_hb_ts = float(hb_doc.get("ts", 0.0) or 0.0)
-                    can_fast_dead_job = bool(holder_job) and bool(alloc_job_id) and (holder_job != alloc_job_id)
-                    time.sleep(max(0.5, float(self._cluster_hb_interval_s) * 1.5))
-                    cur_hb_ts = prev_hb_ts
-                    hb_read_ok = False
-                    try:
-                        if hb_p.is_file():
-                            hb_cur_doc = json.loads(hb_p.read_text(encoding="utf-8"))
-                            if isinstance(hb_cur_doc, dict):
-                                cur_hb_ts = float(hb_cur_doc.get("ts", 0.0) or 0.0)
-                                hb_read_ok = True
-                        else:
-                            hb_read_ok = True
-                    except Exception:
-                        hb_read_ok = False
-                    if can_fast_dead_job and hb_read_ok and cur_hb_ts <= prev_hb_ts:
+                    holder_sid = str(holder.get("session_id", "") or "")
+                    has_terminal_proof = False
+                    if holder_sid:
+                        for term_name in ("PIPELINE_DONE.json", "PIPELINE_FAILED.json"):
+                            tp = self.cluster_dir / term_name
+                            try:
+                                if tp.is_file():
+                                    tdoc = json.loads(tp.read_text(encoding="utf-8"))
+                                    if isinstance(tdoc, dict) and str(tdoc.get("session_id", "")) == holder_sid:
+                                        has_terminal_proof = True
+                                        break
+                            except Exception:
+                                pass
+                    if has_terminal_proof:
                         if self._atomic_takeover_stale_primary(
                             claim_p,
                             hb_p,
                             payload,
                             holder,
                             allow_dead_job_takeover=True,
-                            expected_hb_ts=prev_hb_ts,
+                            expected_hb_ts=float(hb_doc.get("ts", 0.0) or 0.0),
                         ):
                             print(
-                                f"[CLUSTER] Replaced dead prior Primary ({holder_job or holder_host} -> {alloc_job_id or self.host_tag}) on rank-0 launch.",
+                                f"[CLUSTER] Replaced exited prior Primary ({holder_job or holder_host} -> {alloc_job_id or self.host_tag}) on rank-0 launch.",
                                 flush=True,
                             )
                             self.is_helper = False
@@ -3527,8 +3525,8 @@ class ActionSketchH100Pipeline:
                         continue
                     self.close()
                     raise RuntimeError(
-                        f"DUPLICATE_RANK0_PRIMARY_ACTIVE: Rank-0 launch refuses to self-demote while active Primary on {holder_host} "
-                        f"(job={holder_job}, pid={holder_pid}) is still heartbeating!"
+                        f"DUPLICATE_RANK0_PRIMARY_ACTIVE: Rank-0 launch refuses to take over or self-demote while prior Primary on {holder_host} "
+                        f"(job={holder_job}, pid={holder_pid}, age={age_s:.1f}s < {self._primary_stale_timeout_s:.0f}s) has no terminal exit proof!"
                     )
                 if cluster_role == "primary":
                     self.close()
@@ -3616,32 +3614,39 @@ class ActionSketchH100Pipeline:
                 try:
                     last_ts = max(last_ts, float(claim_p.stat().st_mtime))
                 except OSError:
-                    pass
-                if hb_p.is_file():
+                    return False
+                try:
+                    hb_present = hb_p.is_file()
+                except OSError:
+                    return False
+                if hb_present:
                     try:
                         hdoc = json.loads(hb_p.read_text(encoding="utf-8"))
-                        if hdoc.get("worker_node_id") == cur.get("worker_node_id") and cur.get("worker_node_id"):
-                            last_ts = max(last_ts, float(hdoc.get("ts", 0.0) or 0.0), float(hb_p.stat().st_mtime))
+                        if not isinstance(hdoc, dict):
+                            return False
+                        hb_mtime = float(hb_p.stat().st_mtime)
                     except Exception:
-                        pass
+                        return False
+                    if hdoc.get("worker_node_id") == cur.get("worker_node_id") and cur.get("worker_node_id"):
+                        last_ts = max(last_ts, float(hdoc.get("ts", 0.0) or 0.0), hb_mtime)
                 still_stale = (time.time() - last_ts) >= float(self._primary_stale_timeout_s)
                 if (not still_stale) and allow_dead_job_takeover:
-                    cur_hb_val = 0.0
-                    hb_read_ok = False
-                    try:
-                        if hb_p.is_file():
-                            hb_chk = json.loads(hb_p.read_text(encoding="utf-8"))
-                            if isinstance(hb_chk, dict):
-                                cur_hb_val = float(hb_chk.get("ts", 0.0) or 0.0)
-                                hb_read_ok = True
-                        else:
-                            hb_read_ok = True
-                    except Exception:
-                        hb_read_ok = False
+                    cur_sid = str(cur.get("session_id", "") or "")
+                    has_terminal_proof = False
+                    if cur_sid:
+                        for term_name in ("PIPELINE_DONE.json", "PIPELINE_FAILED.json"):
+                            tp = self.cluster_dir / term_name
+                            try:
+                                if tp.is_file():
+                                    tdoc = json.loads(tp.read_text(encoding="utf-8"))
+                                    if isinstance(tdoc, dict) and str(tdoc.get("session_id", "")) == cur_sid:
+                                        has_terminal_proof = True
+                                        break
+                            except Exception:
+                                pass
                     still_stale = (
-                        hb_read_ok
+                        has_terminal_proof
                         and str(cur.get("worker_node_id", "")) == str(expected_holder.get("worker_node_id", ""))
-                        and cur_hb_val <= float(expected_hb_ts)
                     )
             if not still_stale:
                 return False
@@ -4480,17 +4485,37 @@ class ActionSketchH100Pipeline:
 
             def _watch_and_touch_hb() -> None:
                 last_w = time.monotonic()
+                claim_missing_streak = 0
+                claim_io_streak = 0
                 while not hb_stop.wait(timeout=fence_poll):
                     if (cancel_event is not None and cancel_event.is_set()) or self._primary_lease_lost.is_set():
                         job_cancel_ev.set()
                         break
-                    if claimed_path is not None and (not claimed_path.is_file()):
-                        print(
-                            f"[CLUSTER ZOMBIE FENCE] Claim {claimed_path.name} revoked for {job_id} (attempt={attempt_id}); cancelling local process group.",
-                            flush=True,
-                        )
-                        job_cancel_ev.set()
-                        break
+                    if claimed_path is not None:
+                        try:
+                            os.lstat(claimed_path)
+                            claim_missing_streak = 0
+                            claim_io_streak = 0
+                        except FileNotFoundError:
+                            claim_missing_streak += 1
+                            claim_io_streak = 0
+                            if claim_missing_streak >= 3:
+                                print(
+                                    f"[CLUSTER ZOMBIE FENCE] Claim {claimed_path.name} missing 3 consecutive checks for {job_id} (attempt={attempt_id}); cancelling local process group.",
+                                    flush=True,
+                                )
+                                job_cancel_ev.set()
+                                break
+                        except OSError as c_exc:
+                            claim_io_streak += 1
+                            if claim_io_streak in (1, 5, 10, 20):
+                                print(
+                                    f"[CLUSTER WARN] Transient NAS error checking claim {claimed_path.name} ({claim_io_streak}/20): {c_exc}",
+                                    flush=True,
+                                )
+                            if claim_io_streak >= 20:
+                                job_cancel_ev.set()
+                                break
                     now_w = time.monotonic()
                     if hb_path is not None and (now_w - last_w) >= hb_interval:
                         last_w = now_w
@@ -5139,6 +5164,7 @@ class ActionSketchH100Pipeline:
         last_remote_hb = time.monotonic()
         last_lease_chk = time.monotonic()
         lease_chk_errs = 0
+        dispatch_io_errs = 0
         fatal_exc: Optional[BaseException] = None
         try:
             while active_jobs:
@@ -5164,24 +5190,40 @@ class ActionSketchH100Pipeline:
                 for jid in list(active_jobs.keys()):
                     exp_att = int(active_attempts.get(jid, 1))
                     done_p = self.q_done / f"{jid}.a{exp_att}.json"
-                    if not done_p.is_file():
-                        leg_p = self.q_done / f"{jid}.json"
-                        if leg_p.is_file():
-                            done_p = leg_p
-                        else:
-                            continue
                     try:
-                        res = json.loads(done_p.read_text(encoding="utf-8"))
+                        if not done_p.is_file():
+                            leg_p = self.q_done / f"{jid}.json"
+                            if leg_p.is_file():
+                                done_p = leg_p
+                            else:
+                                continue
+                        raw_done_txt = done_p.read_text(encoding="utf-8")
+                    except FileNotFoundError:
+                        continue
+                    except OSError as d_io_exc:
+                        dispatch_io_errs += 1
+                        if dispatch_io_errs in (1, 5, 10, 20):
+                            print(
+                                f"[CLUSTER WARN] Transient NAS error reading {done_p.name} ({dispatch_io_errs}/20): {d_io_exc}",
+                                flush=True,
+                            )
+                        if dispatch_io_errs >= 20:
+                            raise
+                        continue
+                    try:
+                        res = json.loads(raw_done_txt)
+                        if not isinstance(res, dict):
+                            raise ValueError("done payload must be a JSON object")
                         self._corrupt_done_tries.pop(done_p.name, None)
-                    except Exception:
+                        dispatch_io_errs = 0
+                    except (json.JSONDecodeError, ValueError) as parse_exc:
                         n_bd = self._corrupt_done_tries.get(done_p.name, 0) + 1
                         self._corrupt_done_tries[done_p.name] = n_bd
-                        if n_bd >= 3:
-                            try:
-                                done_p.unlink(missing_ok=True)
-                            except OSError:
-                                pass
-                            self._corrupt_done_tries.pop(done_p.name, None)
+                        if n_bd in (1, 3, 10):
+                            print(
+                                f"[CLUSTER WARN] Unreadable/partial done file {done_p.name} (attempt {n_bd}): {parse_exc}; preserving file.",
+                                flush=True,
+                            )
                         continue
                     res_sid = str(res.get("session_id", ""))
                     res_att = int(res.get("attempt_id", exp_att if done_p.name == f"{jid}.json" else -1))
@@ -5220,7 +5262,21 @@ class ActionSketchH100Pipeline:
                 now_mono = time.monotonic()
                 seen_claim_names: set[str] = set()
                 claimed_jids: set[str] = set()
-                for cl_p in list(self.q_claimed.glob("*.json")):
+                try:
+                    claimed_list = list(self.q_claimed.glob("*.json"))
+                    dispatch_io_errs = 0
+                except OSError as g_exc:
+                    dispatch_io_errs += 1
+                    print(
+                        f"[CLUSTER WARN] Transient NAS error listing q_claimed ({dispatch_io_errs}/20): {g_exc}",
+                        flush=True,
+                    )
+                    if dispatch_io_errs >= 20:
+                        raise
+                    wake_ev.wait(timeout=min(0.5, max(0.05, float(self._cluster_poll_s))))
+                    wake_ev.clear()
+                    continue
+                for cl_p in claimed_list:
                     try:
                         c_job = json.loads(cl_p.read_text(encoding="utf-8"))
                         cl_mtime = float(cl_p.stat().st_mtime)
@@ -5295,7 +5351,19 @@ class ActionSketchH100Pipeline:
                 if fatal_exc is not None:
                     break
 
-                pending_names = [p.name for p in self.q_pending.glob("*.json") if not p.name.startswith(".")]
+                try:
+                    pending_names = [p.name for p in self.q_pending.glob("*.json") if not p.name.startswith(".")]
+                except OSError as p_exc:
+                    dispatch_io_errs += 1
+                    print(
+                        f"[CLUSTER WARN] Transient NAS error listing q_pending ({dispatch_io_errs}/20): {p_exc}",
+                        flush=True,
+                    )
+                    if dispatch_io_errs >= 20:
+                        raise
+                    wake_ev.wait(timeout=min(0.5, max(0.05, float(self._cluster_poll_s))))
+                    wake_ev.clear()
+                    continue
                 missing_grace_s = max(5.0, 5.0 * float(self._cluster_poll_s))
                 for jid in list(active_jobs.keys()):
                     exp_att = int(active_attempts.get(jid, 1))
@@ -11030,9 +11098,6 @@ class ActionSketchH100Pipeline:
         for s_num, fn in selected:
             try:
                 self._validate_stage_preconditions(s_num)
-                if deferred_transition_pending and s_num == commit_stage and s_num != 0:
-                    atomic_write_json(self.state_path, self.state)
-                    deferred_transition_pending = False
                 fn()
                 if deferred_transition_pending and s_num == commit_stage:
                     atomic_write_json(self.state_path, self.state)
