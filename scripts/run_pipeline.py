@@ -3452,25 +3452,42 @@ class ActionSketchH100Pipeline:
                     pass
                 time.sleep(0.2)
             hb_doc: Dict[str, Any] = {}
-            if hb_p.is_file():
+            hb_mtime_val = 0.0
+            hb_io_err = False
+            for _hb_r in range(3):
                 try:
-                    hb_doc = json.loads(hb_p.read_text(encoding="utf-8"))
+                    raw_hb_txt = hb_p.read_text(encoding="utf-8")
+                    cand_hb = json.loads(raw_hb_txt)
+                    if isinstance(cand_hb, dict):
+                        hb_doc = cand_hb
+                        hb_mtime_val = float(hb_p.stat().st_mtime)
+                    else:
+                        hb_io_err = True
+                    break
+                except FileNotFoundError:
+                    if _hb_r < 2:
+                        try:
+                            os.listdir(str(self.cluster_dir))
+                        except OSError:
+                            pass
+                        time.sleep(0.05)
+                    continue
                 except Exception:
-                    hb_doc = {}
+                    hb_io_err = True
+                    break
+            if hb_io_err:
+                time.sleep(0.3)
+                continue
             holder_host = str(holder.get("host", ""))
             holder_pid = int(holder.get("pid", 0) or 0)
             last_ts = float(holder.get("ts", 0.0) or 0.0)
             if hb_doc.get("worker_node_id") == holder.get("worker_node_id") and holder.get("worker_node_id"):
-                last_ts = max(last_ts, float(hb_doc.get("ts", 0.0) or 0.0))
+                last_ts = max(last_ts, float(hb_doc.get("ts", 0.0) or 0.0), hb_mtime_val)
             try:
-                last_ts = max(last_ts, float(claim_p.stat().st_mtime))
+                claim_mtime_val = float(claim_p.stat().st_mtime)
+                last_ts = max(last_ts, claim_mtime_val)
             except OSError:
                 continue
-            try:
-                if hb_p.is_file() and hb_doc.get("worker_node_id") == holder.get("worker_node_id"):
-                    last_ts = max(last_ts, float(hb_p.stat().st_mtime))
-            except OSError:
-                pass
             age_s = max(0.0, time.time() - last_ts)
 
             if (not holder_host) and age_s < self._primary_stale_timeout_s:
@@ -3494,6 +3511,7 @@ class ActionSketchH100Pipeline:
                 holder_job = str(holder.get("job_id", "") or "")
                 if detected_node_rank == 0:
                     holder_sid = str(holder.get("session_id", "") or "")
+                    holder_wid = str(holder.get("worker_node_id", "") or "")
                     has_terminal_proof = False
                     if holder_sid:
                         for term_name in ("PIPELINE_DONE.json", "PIPELINE_FAILED.json"):
@@ -3522,6 +3540,69 @@ class ActionSketchH100Pipeline:
                             self.is_helper = False
                             self._owns_primary_claim = True
                             return
+                        continue
+                    init_hb_ts = float(hb_doc.get("ts", 0.0) or 0.0)
+                    init_hb_mt = hb_mtime_val
+                    init_cl_mt = claim_mtime_val
+                    wait_poll = min(2.0, max(0.05, float(self._cluster_poll_s)))
+                    wait_deadline = time.monotonic() + max(1.0, float(self._primary_stale_timeout_s) - age_s + 2.0)
+                    print(
+                        f"[CLUSTER] Rank-0 launch observed prior Primary on {holder_host} (job={holder_job}, pid={holder_pid}, age={age_s:.1f}s); "
+                        f"waiting up to {max(0.0, float(self._primary_stale_timeout_s) - age_s):.0f}s to distinguish live duplicate from preempted host.",
+                        flush=True,
+                    )
+                    stale_ready = False
+                    while time.monotonic() < wait_deadline:
+                        time.sleep(wait_poll)
+                        try:
+                            cur_cl_txt = claim_p.read_text(encoding="utf-8").strip()
+                            cur_cl = json.loads(cur_cl_txt) if cur_cl_txt else {}
+                            cur_cl_mt = float(claim_p.stat().st_mtime)
+                        except FileNotFoundError:
+                            stale_ready = True
+                            break
+                        except Exception:
+                            continue
+                        if str(cur_cl.get("worker_node_id", "")) != holder_wid or str(cur_cl.get("session_id", "")) != holder_sid:
+                            stale_ready = True
+                            break
+                        if holder_sid:
+                            term_now = False
+                            for term_name in ("PIPELINE_DONE.json", "PIPELINE_FAILED.json"):
+                                tp = self.cluster_dir / term_name
+                                try:
+                                    if tp.is_file():
+                                        tdoc = json.loads(tp.read_text(encoding="utf-8"))
+                                        if isinstance(tdoc, dict) and str(tdoc.get("session_id", "")) == holder_sid:
+                                            term_now = True
+                                            break
+                                except Exception:
+                                    pass
+                            if term_now:
+                                stale_ready = True
+                                break
+                        cur_hb_ts = init_hb_ts
+                        cur_hb_mt = init_hb_mt
+                        try:
+                            chb = json.loads(hb_p.read_text(encoding="utf-8"))
+                            if isinstance(chb, dict) and str(chb.get("worker_node_id", "")) == holder_wid:
+                                cur_hb_ts = float(chb.get("ts", 0.0) or 0.0)
+                                cur_hb_mt = float(hb_p.stat().st_mtime)
+                        except FileNotFoundError:
+                            pass
+                        except Exception:
+                            continue
+                        if cur_hb_ts > init_hb_ts + 1e-6 or cur_hb_mt > init_hb_mt + 1e-6 or cur_cl_mt > init_cl_mt + 1e-6:
+                            self.close()
+                            raise RuntimeError(
+                                f"DUPLICATE_RANK0_PRIMARY_ACTIVE: Rank-0 launch observed advancing heartbeat from live Primary on {holder_host} "
+                                f"(job={holder_job}, pid={holder_pid}); refusing split-brain!"
+                            )
+                        cur_last = max(float(cur_cl.get("ts", 0.0) or 0.0), cur_cl_mt, cur_hb_ts, cur_hb_mt)
+                        if (time.time() - cur_last) >= float(self._primary_stale_timeout_s):
+                            stale_ready = True
+                            break
+                    if stale_ready:
                         continue
                     self.close()
                     raise RuntimeError(
@@ -3594,11 +3675,19 @@ class ActionSketchH100Pipeline:
         if not acquired:
             return False
         try:
-            if not claim_p.is_file():
+            try:
+                claim_exists = claim_p.is_file()
+            except OSError:
+                return False
+            if not claim_exists:
                 return self._try_create_primary_claim_atomic(claim_p, new_payload)
             try:
                 cur = json.loads(claim_p.read_text(encoding="utf-8"))
+            except OSError:
+                return False
             except Exception:
+                cur = {}
+            if not isinstance(cur, dict):
                 cur = {}
             exp_wid = str(expected_holder.get("worker_node_id", ""))
             exp_sid = str(expected_holder.get("session_id", ""))
@@ -3615,20 +3704,37 @@ class ActionSketchH100Pipeline:
                     last_ts = max(last_ts, float(claim_p.stat().st_mtime))
                 except OSError:
                     return False
-                try:
-                    hb_present = hb_p.is_file()
-                except OSError:
-                    return False
-                if hb_present:
+                hb_doc_t = None
+                hb_mtime_t = 0.0
+                hb_found = False
+                for _hb_i in range(3):
                     try:
-                        hdoc = json.loads(hb_p.read_text(encoding="utf-8"))
-                        if not isinstance(hdoc, dict):
+                        raw_hb = hb_p.read_text(encoding="utf-8")
+                        cand_hb = json.loads(raw_hb)
+                        if not isinstance(cand_hb, dict):
                             return False
-                        hb_mtime = float(hb_p.stat().st_mtime)
+                        hb_mtime_t = float(hb_p.stat().st_mtime)
+                        hb_doc_t = cand_hb
+                        hb_found = True
+                        break
+                    except FileNotFoundError:
+                        if _hb_i < 2:
+                            _ld = getattr(os, "listdir", None)
+                            if _ld is not None:
+                                try:
+                                    _ld(str(hb_p.parent))
+                                except OSError:
+                                    pass
+                            _sl = getattr(time, "sleep", None)
+                            if _sl is not None:
+                                _sl(0.05)
+                        continue
                     except Exception:
                         return False
-                    if hdoc.get("worker_node_id") == cur.get("worker_node_id") and cur.get("worker_node_id"):
-                        last_ts = max(last_ts, float(hdoc.get("ts", 0.0) or 0.0), hb_mtime)
+                if hb_found and hb_doc_t is not None:
+                    cur_wid = cur.get("worker_node_id")
+                    if (not cur_wid) or hb_doc_t.get("worker_node_id") == cur_wid:
+                        last_ts = max(last_ts, float(hb_doc_t.get("ts", 0.0) or 0.0), hb_mtime_t)
                 still_stale = (time.time() - last_ts) >= float(self._primary_stale_timeout_s)
                 if (not still_stale) and allow_dead_job_takeover:
                     cur_sid = str(cur.get("session_id", "") or "")
@@ -3710,6 +3816,10 @@ class ActionSketchH100Pipeline:
                 "ts": time.time(),
             },
         )
+        try:
+            os.utime(str(self.cluster_dir / "primary.claim"), None)
+        except OSError:
+            pass
 
     def _active_helper_slot_count(self) -> int:
         total = 0
@@ -4486,7 +4596,14 @@ class ActionSketchH100Pipeline:
             def _watch_and_touch_hb() -> None:
                 last_w = time.monotonic()
                 claim_missing_streak = 0
+                claim_missing_since: Optional[float] = None
                 claim_io_streak = 0
+                claim_io_since: Optional[float] = None
+                missing_grace_s = 3.0 if hb_interval >= 1.0 else 0.0
+                io_grace_s = min(
+                    max(60.0, 4.0 * hb_interval),
+                    max(1.0, 0.5 * float(self._stale_claim_timeout_s)),
+                )
                 while not hb_stop.wait(timeout=fence_poll):
                     if (cancel_event is not None and cancel_event.is_set()) or self._primary_lease_lost.is_set():
                         job_cancel_ev.set()
@@ -4495,25 +4612,36 @@ class ActionSketchH100Pipeline:
                         try:
                             os.lstat(claimed_path)
                             claim_missing_streak = 0
+                            claim_missing_since = None
                             claim_io_streak = 0
+                            claim_io_since = None
                         except FileNotFoundError:
+                            now_m = time.monotonic()
+                            if claim_missing_since is None:
+                                claim_missing_since = now_m
                             claim_missing_streak += 1
                             claim_io_streak = 0
-                            if claim_missing_streak >= 3:
+                            claim_io_since = None
+                            if claim_missing_streak >= 3 and (now_m - claim_missing_since) >= missing_grace_s:
                                 print(
-                                    f"[CLUSTER ZOMBIE FENCE] Claim {claimed_path.name} missing 3 consecutive checks for {job_id} (attempt={attempt_id}); cancelling local process group.",
+                                    f"[CLUSTER ZOMBIE FENCE] Claim {claimed_path.name} missing {claim_missing_streak} consecutive checks for {job_id} (attempt={attempt_id}); cancelling local process group.",
                                     flush=True,
                                 )
                                 job_cancel_ev.set()
                                 break
                         except OSError as c_exc:
+                            now_io = time.monotonic()
+                            if claim_io_since is None:
+                                claim_io_since = now_io
                             claim_io_streak += 1
-                            if claim_io_streak in (1, 5, 10, 20):
+                            io_elapsed = now_io - claim_io_since
+                            if claim_io_streak in (1, 10, 40) or io_elapsed >= io_grace_s:
                                 print(
-                                    f"[CLUSTER WARN] Transient NAS error checking claim {claimed_path.name} ({claim_io_streak}/20): {c_exc}",
+                                    f"[CLUSTER WARN] Transient NAS error checking claim {claimed_path.name} "
+                                    f"(streak={claim_io_streak}, elapsed={io_elapsed:.1f}s/{io_grace_s:.1f}s): {c_exc}",
                                     flush=True,
                                 )
-                            if claim_io_streak >= 20:
+                            if io_elapsed >= io_grace_s:
                                 job_cancel_ev.set()
                                 break
                     now_w = time.monotonic()
@@ -5164,7 +5292,8 @@ class ActionSketchH100Pipeline:
         last_remote_hb = time.monotonic()
         last_lease_chk = time.monotonic()
         lease_chk_errs = 0
-        dispatch_io_errs = 0
+        done_io_errs: Dict[str, int] = {}
+        glob_io_errs = 0
         fatal_exc: Optional[BaseException] = None
         try:
             while active_jobs:
@@ -5196,46 +5325,73 @@ class ActionSketchH100Pipeline:
                             if leg_p.is_file():
                                 done_p = leg_p
                             else:
+                                done_io_errs.pop(done_p.name, None)
                                 continue
                         raw_done_txt = done_p.read_text(encoding="utf-8")
                     except FileNotFoundError:
+                        done_io_errs.pop(done_p.name, None)
                         continue
                     except OSError as d_io_exc:
-                        dispatch_io_errs += 1
-                        if dispatch_io_errs in (1, 5, 10, 20):
+                        d_err_n = done_io_errs.get(done_p.name, 0) + 1
+                        done_io_errs[done_p.name] = d_err_n
+                        if d_err_n in (1, 5, 10, 20):
                             print(
-                                f"[CLUSTER WARN] Transient NAS error reading {done_p.name} ({dispatch_io_errs}/20): {d_io_exc}",
+                                f"[CLUSTER WARN] Transient NAS error reading {done_p.name} ({d_err_n}/20): {d_io_exc}",
                                 flush=True,
                             )
-                        if dispatch_io_errs >= 20:
+                        if d_err_n >= 20:
                             raise
                         continue
                     try:
                         res = json.loads(raw_done_txt)
                         if not isinstance(res, dict):
                             raise ValueError("done payload must be a JSON object")
+                        if not isinstance(res.get("ok"), bool):
+                            raise ValueError(f"done payload ok must be bool, got {res.get('ok')!r}")
+                        res_jid = str(res.get("job_id", ""))
+                        if res_jid != jid:
+                            raise ValueError(f"done payload job_id mismatch ({res_jid!r} != {jid!r})")
+                        raw_att = res.get("attempt_id", exp_att if done_p.name == f"{jid}.json" else -1)
+                        if isinstance(raw_att, bool) or not isinstance(raw_att, int):
+                            raise ValueError(f"done payload attempt_id must be int, got {raw_att!r}")
+                        res_att = int(raw_att)
                         self._corrupt_done_tries.pop(done_p.name, None)
-                        dispatch_io_errs = 0
-                    except (json.JSONDecodeError, ValueError) as parse_exc:
+                        done_io_errs.pop(done_p.name, None)
+                    except (json.JSONDecodeError, ValueError, TypeError) as parse_exc:
                         n_bd = self._corrupt_done_tries.get(done_p.name, 0) + 1
                         self._corrupt_done_tries[done_p.name] = n_bd
-                        if n_bd in (1, 3, 10):
+                        if n_bd in (1, 3, 10, 20):
                             print(
-                                f"[CLUSTER WARN] Unreadable/partial done file {done_p.name} (attempt {n_bd}): {parse_exc}; preserving file.",
+                                f"[CLUSTER WARN] Unreadable/invalid done file {done_p.name} (attempt {n_bd}/20): {parse_exc}",
                                 flush=True,
                             )
+                        if n_bd >= 20:
+                            bad_dst = self.q_done / f".corrupt_{done_p.name}.{int(time.time())}.bad"
+                            try:
+                                os.replace(str(done_p), str(bad_dst))
+                            except OSError:
+                                try:
+                                    done_p.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                            self._corrupt_done_tries.pop(done_p.name, None)
                         continue
                     res_sid = str(res.get("session_id", ""))
-                    res_att = int(res.get("attempt_id", exp_att if done_p.name == f"{jid}.json" else -1))
                     if res_sid != self.session_id or res_att != exp_att:
-                        done_p.unlink(missing_ok=True)
+                        try:
+                            done_p.unlink(missing_ok=True)
+                        except OSError:
+                            pass
                         continue
-                    done_p.unlink(missing_ok=True)
+                    try:
+                        done_p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                     active_jobs.pop(jid, None)
                     missing_since.pop(jid, None)
                     results[jid] = res
                     progressed = True
-                    if (not bool(res.get("ok"))) and (not allow_job_failure):
+                    if (not res["ok"]) and (not allow_job_failure):
                         with local_excs_lock:
                             orig_exc = local_excs.get((jid, exp_att))
                         log_f = res.get("log_path")
@@ -5264,23 +5420,56 @@ class ActionSketchH100Pipeline:
                 claimed_jids: set[str] = set()
                 try:
                     claimed_list = list(self.q_claimed.glob("*.json"))
-                    dispatch_io_errs = 0
                 except OSError as g_exc:
-                    dispatch_io_errs += 1
+                    glob_io_errs += 1
                     print(
-                        f"[CLUSTER WARN] Transient NAS error listing q_claimed ({dispatch_io_errs}/20): {g_exc}",
+                        f"[CLUSTER WARN] Transient NAS error listing q_claimed ({glob_io_errs}/20): {g_exc}",
                         flush=True,
                     )
-                    if dispatch_io_errs >= 20:
+                    if glob_io_errs >= 20:
                         raise
                     wake_ev.wait(timeout=min(0.5, max(0.05, float(self._cluster_poll_s))))
                     wake_ev.clear()
                     continue
                 for cl_p in claimed_list:
+                    c_job: Optional[Dict[str, Any]] = None
+                    cl_mtime = -1.0
                     try:
                         c_job = json.loads(cl_p.read_text(encoding="utf-8"))
                         cl_mtime = float(cl_p.stat().st_mtime)
-                    except (FileNotFoundError, OSError, json.JSONDecodeError, ValueError):
+                    except FileNotFoundError:
+                        continue
+                    except (OSError, json.JSONDecodeError, ValueError):
+                        matched_aids = [
+                            aid
+                            for aid in active_jobs
+                            if re.match(r"^\d+_\d+_" + re.escape(aid) + r"\.", cl_p.name)
+                        ]
+                        if matched_aids:
+                            seen_claim_names.add(cl_p.name)
+                            for m_aid in matched_aids:
+                                claimed_jids.add(m_aid)
+                            try:
+                                cl_mtime = float(cl_p.stat().st_mtime)
+                            except OSError:
+                                cl_mtime = -1.0
+                            hb_p_u = cl_p.with_suffix(".hb")
+                            hb_mt_u = -1.0
+                            hb_ts_u = -1.0
+                            try:
+                                if hb_p_u.is_file():
+                                    hb_mt_u = float(hb_p_u.stat().st_mtime)
+                                    hb_d_u = json.loads(hb_p_u.read_text(encoding="utf-8"))
+                                    if isinstance(hb_d_u, dict):
+                                        hb_ts_u = float(hb_d_u.get("ts", -1.0) or -1.0)
+                            except (OSError, json.JSONDecodeError, ValueError):
+                                pass
+                            sig_u = (cl_mtime, hb_mt_u, hb_ts_u)
+                            prev_u = claim_tracker.get(cl_p.name)
+                            if prev_u is None or prev_u[0] != sig_u:
+                                claim_tracker[cl_p.name] = (sig_u, now_mono)
+                        continue
+                    if not isinstance(c_job, dict):
                         continue
                     cid = str(c_job.get("job_id", ""))
                     if cid not in active_jobs or str(c_job.get("session_id", "")) != self.session_id:
@@ -5338,14 +5527,21 @@ class ActionSketchH100Pipeline:
                         try:
                             cl_p.unlink(missing_ok=True)
                             hb_p.unlink(missing_ok=True)
+                            still_there = cl_p.exists()
                         except OSError:
-                            pass
-                        if cl_p.exists():
+                            still_there = True
+                        if still_there:
                             continue
                         claim_tracker.pop(cl_p.name, None)
                         reclaim_grace = 12.0 if float(self._cluster_hb_interval_s) >= 1.0 else min(0.5, max(0.05, float(self._cluster_hb_interval_s)))
                         time.sleep(reclaim_grace)
-                        atomic_write_json(self.q_pending / re_fname, re_job)
+                        try:
+                            atomic_write_json(self.q_pending / re_fname, re_job)
+                        except OSError as rq_exc:
+                            glob_io_errs += 1
+                            print(f"[CLUSTER WARN] Transient NAS error writing reclaim {re_fname} ({glob_io_errs}/20): {rq_exc}", flush=True)
+                            if glob_io_errs >= 20:
+                                raise
                 for stale_k in [k for k in claim_tracker.keys() if k not in seen_claim_names]:
                     claim_tracker.pop(stale_k, None)
                 if fatal_exc is not None:
@@ -5353,13 +5549,14 @@ class ActionSketchH100Pipeline:
 
                 try:
                     pending_names = [p.name for p in self.q_pending.glob("*.json") if not p.name.startswith(".")]
+                    glob_io_errs = 0
                 except OSError as p_exc:
-                    dispatch_io_errs += 1
+                    glob_io_errs += 1
                     print(
-                        f"[CLUSTER WARN] Transient NAS error listing q_pending ({dispatch_io_errs}/20): {p_exc}",
+                        f"[CLUSTER WARN] Transient NAS error listing q_pending ({glob_io_errs}/20): {p_exc}",
                         flush=True,
                     )
-                    if dispatch_io_errs >= 20:
+                    if glob_io_errs >= 20:
                         raise
                     wake_ev.wait(timeout=min(0.5, max(0.05, float(self._cluster_poll_s))))
                     wake_ev.clear()
@@ -5367,7 +5564,10 @@ class ActionSketchH100Pipeline:
                 missing_grace_s = max(5.0, 5.0 * float(self._cluster_poll_s))
                 for jid in list(active_jobs.keys()):
                     exp_att = int(active_attempts.get(jid, 1))
-                    in_done = (self.q_done / f"{jid}.a{exp_att}.json").is_file() or (self.q_done / f"{jid}.json").is_file()
+                    try:
+                        in_done = (self.q_done / f"{jid}.a{exp_att}.json").is_file() or (self.q_done / f"{jid}.json").is_file()
+                    except OSError:
+                        in_done = True
                     in_pend = any(n.endswith(f"_{jid}.json") for n in pending_names)
                     in_claim = jid in claimed_jids
                     if in_done or in_pend or in_claim:
@@ -5394,7 +5594,13 @@ class ActionSketchH100Pipeline:
                             f"[CLUSTER RECOVERY] Missing job {jid} absent from pending/claimed/done -> re-queueing (attempt {new_att})",
                             flush=True,
                         )
-                        atomic_write_json(self.q_pending / re_fname, re_job)
+                        try:
+                            atomic_write_json(self.q_pending / re_fname, re_job)
+                        except OSError as mr_exc:
+                            glob_io_errs += 1
+                            print(f"[CLUSTER WARN] Transient NAS error writing recovery {re_fname} ({glob_io_errs}/20): {mr_exc}", flush=True)
+                            if glob_io_errs >= 20:
+                                raise
                 if fatal_exc is not None:
                     break
 
@@ -11065,10 +11271,7 @@ class ActionSketchH100Pipeline:
                 self._activate_train_only_no_egl("explicit_train_only_no_egl")
         self.hf_sync.preflight_verify(self.state["run_tag"])
         self._flush_pending_uploads("resume_flush_pending_uploads")
-        deferred_transition_pending = False
-        if want_deferred_transition:
-            self.state["train_only_no_egl"] = False
-            deferred_transition_pending = True
+        deferred_transition_pending = bool(want_deferred_transition)
         stages = [
             (0, self.run_stage0),
             (1, self.run_stage1),
@@ -11087,8 +11290,6 @@ class ActionSketchH100Pipeline:
                 continue
             selected.append((s_num, fn))
         if not selected:
-            if deferred_transition_pending:
-                self.state["train_only_no_egl"] = True
             raise ValueError(
                 f"Stage filters produced 0 stages to execute "
                 f"(only={self.args.only_stage}, start={self.args.start_stage}, stop={self.args.stop_after_stage})!"
@@ -11100,6 +11301,7 @@ class ActionSketchH100Pipeline:
                 self._validate_stage_preconditions(s_num)
                 fn()
                 if deferred_transition_pending and s_num == commit_stage:
+                    self.state["train_only_no_egl"] = False
                     atomic_write_json(self.state_path, self.state)
                     deferred_transition_pending = False
             except (Exception, SystemExit) as exc:
