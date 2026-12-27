@@ -1047,6 +1047,22 @@ if [ "${CLI_PLAN_ONLY}" = "1" ]; then
 fi
 
 _AS_EPOCH_FLOOR=''
+check_actionsketch_chain_state() {
+    local probe_py="${REPO_DIR}/baselines/.venv_train/bin/python"
+    if [ ! -x "$probe_py" ]; then probe_py="${BASE_PY_BIN}"; fi
+    "$probe_py" -I -B - "${SCRIPT_DIR}" "${EFF_CHAIN_WORK_ROOT}" "${EFF_RUN_TAG}" "${CMD[@]:3}" <<'AS_CHECK_PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import run_pipeline
+root, tag = sys.argv[2:4]
+del sys.argv[1:4]
+try:
+    run_pipeline.check_chain_state(run_pipeline.parse_args(), root, tag)
+except (OSError, RuntimeError, ValueError) as exc:
+    raise SystemExit(f"[ERROR] ActionSketch preflight before baselines: {exc}")
+AS_CHECK_PY
+}
+
 read_actionsketch_epoch_floor() {
     local probe_py="${REPO_DIR}/baselines/.venv_train/bin/python"
     if [ ! -x "$probe_py" ]; then probe_py="${BASE_PY_BIN}"; fi
@@ -1377,6 +1393,7 @@ print(f'[CLEANUP] Pruned {n} unpinned local baseline staging entries ({b / (1024
 if [ "${PIPELINE_ORDER}" = "baselines_first" ]; then
     if [ "${SHOULD_CHAIN_BASELINES}" = "1" ]; then
         if [ "${RUN_ACTIONSKETCH}" = "1" ] && [ -f "${REPO_DIR}/baselines/scripts/run_pipeline.sh" ]; then
+            check_actionsketch_chain_state
             _AS_EPOCH_FLOOR="$(read_actionsketch_epoch_floor 2>/dev/null)" || _AS_EPOCH_FLOOR=unknown
             if ! [[ "${_AS_EPOCH_FLOOR}" =~ ^[0-9]+$ ]]; then
                 _AS_EPOCH_FLOOR=unknown

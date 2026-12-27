@@ -53,6 +53,59 @@ def _retry_cluster_io(operation: Callable[[], _T]) -> _T:
     return operation()
 
 
+def _repo_git_sha(repo_dir: Path) -> str:
+    try:
+        r = subprocess.run(["git", "-C", str(repo_dir), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=15)
+        return r.stdout.strip() if r.returncode == 0 else "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _check_state_identity(args, state_path, st, cur_sha):
+    req_tag = args.run_tag.strip() if args.run_tag else ""
+    if req_tag and st.get("run_tag") != req_tag:
+        raise ValueError(
+            f"Existing state at {state_path} belongs to run_tag={st.get('run_tag')!r}, "
+            f"conflicting with --run-tag={req_tag!r}! Use a fresh --work-dir or matching --run-tag."
+        )
+    locked_sha = st.get("locked_repo_git_sha") or st.get("repo_git_sha")
+    if locked_sha and cur_sha != "unknown" and locked_sha != cur_sha:
+        msg = f"Repository git SHA changed since init: {locked_sha} -> {cur_sha}"
+        if bool(args.strict_git_sha):
+            raise RuntimeError(f"{msg} (--strict-git-sha=1 refuses mixed commits).")
+        return msg
+    return ""
+
+
+def check_chain_state(args, chain_root, chain_tag):
+    work_dir = _retry_cluster_io(lambda: Path(args.work_dir).resolve())
+    if work_dir != _retry_cluster_io(lambda: Path(chain_root).resolve()) or args.run_tag.strip() != chain_tag:
+        raise ValueError("Joint launch requires matching work directories and run tags for both phases.")
+    state_path = work_dir / "pipeline_state.json"
+
+    def read_state():
+        try:
+            return state_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            try:
+                state_path.lstat()
+            except FileNotFoundError:
+                return None
+            raise
+
+    raw = _retry_cluster_io(read_state)
+    if raw is None:
+        time.sleep(0.2)
+        raw = _retry_cluster_io(read_state)
+        if raw is None:
+            return
+    st = json.loads(raw)
+    if not isinstance(st, dict):
+        raise ValueError(f"Expected a JSON object in {state_path}")
+    cur_sha = _repo_git_sha(_retry_cluster_io(lambda: Path(args.repo_dir).resolve()))
+    _check_state_identity(args, state_path, st, cur_sha)
+
+
 SEEDS_9: Tuple[int, ...] = (
     202606,
     26,
@@ -4253,11 +4306,7 @@ class ActionSketchH100Pipeline:
             self._lock_fh = None
 
     def _get_repo_git_sha(self) -> str:
-        try:
-            r = subprocess.run(["git", "-C", str(self.repo_dir), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=15)
-            return r.stdout.strip() if r.returncode == 0 else "unknown"
-        except Exception:
-            return "unknown"
+        return _repo_git_sha(self.repo_dir)
 
     def _canonical_sequences_sha(self) -> Optional[str]:
         seq_p = self.repo_dir / "data" / "calvin" / "sequences_original1000.json"
@@ -4280,22 +4329,14 @@ class ActionSketchH100Pipeline:
         cur_sha = self._get_repo_git_sha()
         if self.state_path.is_file():
             st = json.loads(self.state_path.read_text(encoding="utf-8"))
-            req_tag = self.args.run_tag.strip() if self.args.run_tag else ""
-            if req_tag and st.get("run_tag") != req_tag:
-                raise ValueError(
-                    f"Existing state at {self.state_path} belongs to run_tag={st.get('run_tag')!r}, "
-                    f"conflicting with --run-tag={req_tag!r}! Use a fresh --work-dir or matching --run-tag."
-                )
+            msg = _check_state_identity(self.args, self.state_path, st, cur_sha)
             st.setdefault("pending_uploads", [])
             st.setdefault("blocked_missing_uploads", [])
             st.setdefault("uploaded_manifest", {})
             st.setdefault("uploaded_manifest_by_target", {})
             st.setdefault("repo_git_sha_history", [])
             locked_sha = st.get("locked_repo_git_sha") or st.get("repo_git_sha")
-            if locked_sha and cur_sha != "unknown" and locked_sha != cur_sha:
-                msg = f"Repository git SHA changed since init: {locked_sha} -> {cur_sha}"
-                if bool(self.args.strict_git_sha):
-                    raise RuntimeError(f"{msg} (--strict-git-sha=1 refuses mixed commits).")
+            if msg:
                 print(f"[WARN] {msg}", flush=True)
                 st["repo_git_sha_history"].append({"utc": _utc_now(), "from": locked_sha, "to": cur_sha})
             st.setdefault("locked_repo_git_sha", cur_sha)
