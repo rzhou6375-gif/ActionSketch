@@ -3750,8 +3750,15 @@ class ActionSketchH100Pipeline:
                                         break
                             except Exception:
                                 pass
+                    hb_advanced = (
+                        hb_found
+                        and hb_doc_t is not None
+                        and float(expected_hb_ts or 0.0) > 0.0
+                        and float(hb_doc_t.get("ts", 0.0) or 0.0) > float(expected_hb_ts) + 1e-6
+                    )
                     still_stale = (
                         has_terminal_proof
+                        and (not hb_advanced)
                         and str(cur.get("worker_node_id", "")) == str(expected_holder.get("worker_node_id", ""))
                     )
             if not still_stale:
@@ -5367,14 +5374,29 @@ class ActionSketchH100Pipeline:
                             )
                         if n_bd >= 20:
                             bad_dst = self.q_done / f".corrupt_{done_p.name}.{int(time.time())}.bad"
+                            quarantined_ok = False
                             try:
                                 os.replace(str(done_p), str(bad_dst))
+                                quarantined_ok = True
                             except OSError:
                                 try:
                                     done_p.unlink(missing_ok=True)
+                                    quarantined_ok = not done_p.exists()
                                 except OSError:
-                                    pass
-                            self._corrupt_done_tries.pop(done_p.name, None)
+                                    quarantined_ok = False
+                            if quarantined_ok:
+                                self._corrupt_done_tries.pop(done_p.name, None)
+                                with consumed_lock:
+                                    cev_q = consumed_evs.get(jid)
+                                if cev_q is not None:
+                                    cev_q.set()
+                            else:
+                                d_err_q = done_io_errs.get(done_p.name, 0) + 1
+                                done_io_errs[done_p.name] = d_err_q
+                                if d_err_q >= 20:
+                                    raise RuntimeError(
+                                        f"[{batch_label}] Failed to quarantine corrupt done file {done_p.name} after {d_err_q} attempts!"
+                                    )
                         continue
                     res_sid = str(res.get("session_id", ""))
                     if res_sid != self.session_id or res_att != exp_att:
@@ -5434,12 +5456,22 @@ class ActionSketchH100Pipeline:
                 for cl_p in claimed_list:
                     c_job: Optional[Dict[str, Any]] = None
                     cl_mtime = -1.0
+                    unreadable_claim = False
                     try:
                         c_job = json.loads(cl_p.read_text(encoding="utf-8"))
                         cl_mtime = float(cl_p.stat().st_mtime)
+                        if not isinstance(c_job, dict):
+                            unreadable_claim = True
                     except FileNotFoundError:
-                        continue
+                        try:
+                            unreadable_claim = cl_p.exists()
+                        except OSError:
+                            unreadable_claim = True
+                        if not unreadable_claim:
+                            continue
                     except (OSError, json.JSONDecodeError, ValueError):
+                        unreadable_claim = True
+                    if unreadable_claim:
                         matched_aids = [
                             aid
                             for aid in active_jobs
@@ -5468,8 +5500,48 @@ class ActionSketchH100Pipeline:
                             prev_u = claim_tracker.get(cl_p.name)
                             if prev_u is None or prev_u[0] != sig_u:
                                 claim_tracker[cl_p.name] = (sig_u, now_mono)
-                        continue
-                    if not isinstance(c_job, dict):
+                                idle_u = 0.0
+                            else:
+                                idle_u = now_mono - prev_u[1]
+                            if idle_u > float(self._stale_claim_timeout_s):
+                                try:
+                                    cl_p.unlink(missing_ok=True)
+                                    hb_p_u.unlink(missing_ok=True)
+                                    still_u = cl_p.exists()
+                                except OSError:
+                                    still_u = True
+                                if not still_u:
+                                    claim_tracker.pop(cl_p.name, None)
+                                    reclaim_grace = 12.0 if float(self._cluster_hb_interval_s) >= 1.0 else min(0.5, max(0.05, float(self._cluster_hb_interval_s)))
+                                    time.sleep(reclaim_grace)
+                                    for m_aid in matched_aids:
+                                        reclaims_u = int(active_jobs[m_aid].get("reclaims", 0))
+                                        if reclaims_u >= 2:
+                                            fatal_exc = RuntimeError(
+                                                f"[{batch_label}] Job {m_aid} stalled/abandoned {reclaims_u + 1} times (unreadable stale claim > {self._stale_claim_timeout_s:.0f}s)!"
+                                            )
+                                            break
+                                        new_att_u = active_attempts.get(m_aid, 1) + 1
+                                        active_attempts[m_aid] = new_att_u
+                                        re_job_u = dict(active_jobs[m_aid])
+                                        re_job_u["reclaims"] = reclaims_u + 1
+                                        re_job_u["attempt_id"] = new_att_u
+                                        active_jobs[m_aid] = re_job_u
+                                        with consumed_lock:
+                                            old_cev_u = consumed_evs.get(m_aid)
+                                            if old_cev_u is not None:
+                                                old_cev_u.set()
+                                            consumed_evs[m_aid] = threading.Event()
+                                        self._job_seq += 1
+                                        re_fname_u = f"05_{self._job_seq:06d}_{m_aid}.json"
+                                        try:
+                                            atomic_write_json(self.q_pending / re_fname_u, re_job_u)
+                                        except OSError as rqu_exc:
+                                            glob_io_errs += 1
+                                            if glob_io_errs >= 20:
+                                                raise rqu_exc
+                                    if fatal_exc is not None:
+                                        break
                         continue
                     cid = str(c_job.get("job_id", ""))
                     if cid not in active_jobs or str(c_job.get("session_id", "")) != self.session_id:
@@ -5512,18 +5584,6 @@ class ActionSketchH100Pipeline:
                             except OSError:
                                 pass
                             break
-                        new_att = active_attempts.get(cid, 1) + 1
-                        active_attempts[cid] = new_att
-                        re_job = dict(active_jobs[cid])
-                        re_job["reclaims"] = reclaims + 1
-                        re_job["attempt_id"] = new_att
-                        active_jobs[cid] = re_job
-                        self._job_seq += 1
-                        re_fname = f"05_{self._job_seq:06d}_{cid}.json"
-                        print(
-                            f"[CLUSTER RECLAIM] Stale claim {cl_p.name} (idle {idle_s:.1f}s) -> re-queueing {cid} (attempt {new_att}, reclaims={re_job['reclaims']})",
-                            flush=True,
-                        )
                         try:
                             cl_p.unlink(missing_ok=True)
                             hb_p.unlink(missing_ok=True)
@@ -5532,6 +5592,23 @@ class ActionSketchH100Pipeline:
                             still_there = True
                         if still_there:
                             continue
+                        new_att = active_attempts.get(cid, 1) + 1
+                        active_attempts[cid] = new_att
+                        re_job = dict(active_jobs[cid])
+                        re_job["reclaims"] = reclaims + 1
+                        re_job["attempt_id"] = new_att
+                        active_jobs[cid] = re_job
+                        with consumed_lock:
+                            old_cev_r = consumed_evs.get(cid)
+                            if old_cev_r is not None:
+                                old_cev_r.set()
+                            consumed_evs[cid] = threading.Event()
+                        self._job_seq += 1
+                        re_fname = f"05_{self._job_seq:06d}_{cid}.json"
+                        print(
+                            f"[CLUSTER RECLAIM] Stale claim {cl_p.name} (idle {idle_s:.1f}s) -> re-queueing {cid} (attempt {new_att}, reclaims={re_job['reclaims']})",
+                            flush=True,
+                        )
                         claim_tracker.pop(cl_p.name, None)
                         reclaim_grace = 12.0 if float(self._cluster_hb_interval_s) >= 1.0 else min(0.5, max(0.05, float(self._cluster_hb_interval_s)))
                         time.sleep(reclaim_grace)
@@ -5588,6 +5665,11 @@ class ActionSketchH100Pipeline:
                         re_job["attempt_id"] = new_att
                         active_jobs[jid] = re_job
                         missing_since.pop(jid, None)
+                        with consumed_lock:
+                            old_cev_m = consumed_evs.get(jid)
+                            if old_cev_m is not None:
+                                old_cev_m.set()
+                            consumed_evs[jid] = threading.Event()
                         self._job_seq += 1
                         re_fname = f"05_{self._job_seq:06d}_{jid}.json"
                         print(
@@ -11302,13 +11384,13 @@ class ActionSketchH100Pipeline:
                 fn()
                 if deferred_transition_pending and s_num == commit_stage:
                     self.state["train_only_no_egl"] = False
+                    self.state["status_dirty"] = True
                     atomic_write_json(self.state_path, self.state)
                     deferred_transition_pending = False
             except (Exception, SystemExit) as exc:
                 if deferred_transition_pending:
                     self.state["train_only_no_egl"] = True
                     deferred_transition_pending = False
-                self._signal_cluster_exit(ok=False, error=f"stage {s_num} {type(exc).__name__}: {exc}")
                 tb = self._redact_secrets(traceback.format_exc())
                 err_p = self.logs_dir / f"ERROR_stage{s_num}.txt"
                 atomic_write_text(err_p, tb)
@@ -11327,6 +11409,7 @@ class ActionSketchH100Pipeline:
                     )
                 except Exception as rep_exc:
                     print(f"[SYNC WARN] Failed to upload failure report: {self._redact_secrets(str(rep_exc))}", flush=True)
+                self._signal_cluster_exit(ok=False, error=f"stage {s_num} {type(exc).__name__}: {exc}")
                 raise
             if self.args.stop_after_stage is not None and s_num >= int(self.args.stop_after_stage) and s_num < 5:
                 flushed_stop = self._flush_pending_uploads(f"post_stage{s_num}_flush")
