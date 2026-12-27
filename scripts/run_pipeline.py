@@ -3627,13 +3627,20 @@ class ActionSketchH100Pipeline:
                 still_stale = (time.time() - last_ts) >= float(self._primary_stale_timeout_s)
                 if (not still_stale) and allow_dead_job_takeover:
                     cur_hb_val = 0.0
-                    if hb_p.is_file():
-                        try:
-                            cur_hb_val = float(json.loads(hb_p.read_text(encoding="utf-8")).get("ts", 0.0) or 0.0)
-                        except Exception:
-                            pass
+                    hb_read_ok = False
+                    try:
+                        if hb_p.is_file():
+                            hb_chk = json.loads(hb_p.read_text(encoding="utf-8"))
+                            if isinstance(hb_chk, dict):
+                                cur_hb_val = float(hb_chk.get("ts", 0.0) or 0.0)
+                                hb_read_ok = True
+                        else:
+                            hb_read_ok = True
+                    except Exception:
+                        hb_read_ok = False
                     still_stale = (
-                        str(cur.get("worker_node_id", "")) == str(expected_holder.get("worker_node_id", ""))
+                        hb_read_ok
+                        and str(cur.get("worker_node_id", "")) == str(expected_holder.get("worker_node_id", ""))
                         and cur_hb_val <= float(expected_hb_ts)
                     )
             if not still_stale:
@@ -5131,13 +5138,27 @@ class ActionSketchH100Pipeline:
 
         last_remote_hb = time.monotonic()
         last_lease_chk = time.monotonic()
+        lease_chk_errs = 0
         fatal_exc: Optional[BaseException] = None
         try:
             while active_jobs:
                 now_mono = time.monotonic()
                 if self._primary_lease_lost.is_set() or (now_mono - last_lease_chk) >= max(2.0, float(self._cluster_hb_interval_s)):
                     last_lease_chk = now_mono
-                    self._assert_still_primary()
+                    if self._primary_lease_lost.is_set():
+                        self._assert_still_primary()
+                        raise RuntimeError("Primary heartbeat thread lost lease")
+                    try:
+                        self._assert_still_primary()
+                        lease_chk_errs = 0
+                    except OSError as l_exc:
+                        lease_chk_errs += 1
+                        print(
+                            f"[CLUSTER WARN] Dispatch lease check transient NAS OSError ({lease_chk_errs}/20): {l_exc}",
+                            flush=True,
+                        )
+                        if lease_chk_errs >= 20:
+                            raise
 
                 progressed = False
                 for jid in list(active_jobs.keys()):
