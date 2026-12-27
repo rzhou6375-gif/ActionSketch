@@ -24,7 +24,7 @@ import tempfile
 import threading
 import time
 import traceback
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, TypeVar
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -36,6 +36,21 @@ except ImportError:
     fcntl = None
 
 import numpy as np
+
+
+_T = TypeVar("_T")
+
+
+def _retry_cluster_io(operation: Callable[[], _T]) -> _T:
+    for _ in range(2):
+        try:
+            return operation()
+        except OSError as exc:
+            transient = exc.errno in (errno.EIO, errno.ESTALE, errno.ETIMEDOUT, errno.EAGAIN, errno.EINTR)
+            if not transient and getattr(exc, "winerror", None) != 32:
+                raise
+            time.sleep(0.05)
+    return operation()
 
 
 SEEDS_9: Tuple[int, ...] = (
@@ -367,8 +382,13 @@ def _canon_hash(obj: Any) -> str:
 def atomic_write_json(path: Path, data: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False, sort_keys=False) + "\n", encoding="utf-8")
-    os.replace(str(tmp), str(path))
+    try:
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False, sort_keys=False) + "\n", encoding="utf-8")
+        os.replace(str(tmp), str(path))
+    except OSError:
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+        raise
 
 
 def atomic_write_text(path: Path, text: str) -> None:
@@ -3382,10 +3402,11 @@ class ActionSketchH100Pipeline:
             return 0
         best = 0
         try:
-            for p in self.cluster_dir.glob("primary.epoch.*.claim"):
-                m = re.fullmatch(r"primary\.epoch\.(\d+)\.claim", p.name)
-                if m:
-                    best = max(best, int(m.group(1)))
+            with os.scandir(self.cluster_dir) as entries:
+                for p in entries:
+                    m = re.fullmatch(r"primary\.epoch\.([0-9]+)\.claim", p.name)
+                    if m:
+                        best = max(best, int(m.group(1)))
         except OSError:
             if raise_on_io:
                 raise
@@ -3394,6 +3415,9 @@ class ActionSketchH100Pipeline:
     def _assert_still_primary(self) -> None:
         if self.is_helper or (not self._owns_primary_claim):
             return
+        _retry_cluster_io(self._check_primary_lease)
+
+    def _check_primary_lease(self) -> None:
         claim_p = self.cluster_dir / "primary.claim"
         raw_txt = None
         last_fnf = None
@@ -3482,6 +3506,9 @@ class ActionSketchH100Pipeline:
                 alloc_job_id = f"{jenv}:{jv}"
                 break
         self._alloc_job_id = alloc_job_id
+        self._attempt_uuid = os.environ.get("ACTIONSKETCH_ATTEMPT_UUID", "").strip()
+        if self._attempt_uuid and not re.fullmatch(r"[0-9a-f]{32}", self._attempt_uuid):
+            raise ValueError("ACTIONSKETCH_ATTEMPT_UUID must be a fresh 32-character lowercase hex UUID shared by this launch")
 
         if cluster_role != "helper":
             host_lock_p = self.work_dir / f".pipeline_host_{self.host_tag}.lock"
@@ -3521,6 +3548,8 @@ class ActionSketchH100Pipeline:
                 "utc": _utc_now(),
                 "ts": time.time(),
             }
+            if self._attempt_uuid:
+                claim_doc_init["attempt_uuid"] = self._attempt_uuid
             payload = json.dumps(claim_doc_init).encode("utf-8")
             init_won = False
             with self._primary_takeover_flock(exclusive=True):
@@ -3716,7 +3745,10 @@ class ActionSketchH100Pipeline:
                     )
                 self.is_helper = True
                 self._bound_primary_worker_id = str(holder.get("worker_node_id", ""))
-                self._bound_primary_session_id = str(holder.get("session_id", ""))
+                self._bound_primary_epoch = holder.get("epoch")
+                self._bound_primary_session_id = str(holder.get("session_id", "")) if (
+                    holder.get("attempt_uuid", "") == self._attempt_uuid and holder_job == alloc_job_id
+                ) else ""
                 print(
                     f"[CLUSTER] Detected active Primary on remote host={holder_host} (age={age_s:.1f}s) -> "
                     f"joining as HELPER worker on host={self.host_tag} ({len(self.gpu_slots)} x {self.slot_size}-GPU slot(s))",
@@ -4115,6 +4147,19 @@ class ActionSketchH100Pipeline:
             return True
         cmd = job_doc.get("cmd") or ()
         return any(isinstance(tok, str) and tok.endswith("train_gripper.py") for tok in cmd)
+
+    @staticmethod
+    def _job_claim_matches(path: Path, job_id: str, attempt_id: int, session_id: str) -> bool:
+        try:
+            doc = json.loads(_retry_cluster_io(lambda: path.read_text(encoding="utf-8")))
+            return (
+                isinstance(doc, dict)
+                and str(doc.get("job_id", "")) == job_id
+                and int(doc.get("attempt_id", -1)) == attempt_id
+                and (not session_id or str(doc.get("session_id", "")) == session_id)
+            )
+        except (FileNotFoundError, ValueError, TypeError, OverflowError):
+            return False
 
     def _shared_train_worker_proven_dead(self, old_wid: Optional[str]) -> bool:
         if not old_wid:
@@ -5016,26 +5061,24 @@ class ActionSketchH100Pipeline:
             hb_thread = threading.Thread(target=_watch_and_touch_hb, daemon=True)
             hb_thread.start()
 
-        def _claim_owned_now() -> bool:
-            if claimed_path is None:
-                return True
-            try:
-                if not claimed_path.is_file():
-                    return False
-                cd = json.loads(claimed_path.read_text(encoding="utf-8"))
-                return (
-                    isinstance(cd, dict)
-                    and str(cd.get("job_id", "")) == job_id
-                    and str(cd.get("session_id", "")) == job_sid
-                    and int(cd.get("attempt_id", -1)) == attempt_id
-                )
-            except Exception:
+        def _cancelled() -> bool:
+            return (
+                job_cancel_ev.is_set()
+                or self._primary_lease_lost.is_set()
+                or (cancel_event is not None and cancel_event.is_set())
+            )
+
+        def _can_continue() -> bool:
+            if _cancelled():
                 return False
+            if claimed_path is not None and not self._job_claim_matches(claimed_path, job_id, attempt_id, job_sid):
+                return False
+            return not _cancelled()
 
         last_exc: Optional[BaseException] = None
         try:
             for attempt in range(1, retries + 1):
-                if job_cancel_ev.is_set() or (cancel_event is not None and cancel_event.is_set()) or (not _claim_owned_now()):
+                if not _can_continue():
                     last_exc = JobCancelledError(f"[{stage_label}] Cancelled before attempt {attempt}.")
                     break
                 staged_eval_dir: Optional[Path] = None
@@ -5050,7 +5093,7 @@ class ActionSketchH100Pipeline:
                         staged_eval_dir.mkdir(parents=True, exist_ok=True)
                         exec_cmd = [str(staged_eval_dir) if tok == ev_str else tok for tok in exec_cmd]
                     elif reclaims > 0 and attempt == 1 and ev_p.exists():
-                        if not _claim_owned_now():
+                        if not _can_continue():
                             last_exc = JobCancelledError(f"[{stage_label}] Lost claim before archiving eval dir.")
                             break
                         _archive_path_safe(ev_p, self.archive_dir, f"reclaimed_eval_{job_id}_r{reclaims}")
@@ -5082,7 +5125,7 @@ class ActionSketchH100Pipeline:
                     )
                     if staged_eval_dir is not None:
                         with self._primary_takeover_flock(exclusive=False), self._job_commit_flock(job_id):
-                            if job_cancel_ev.is_set() or (not _claim_owned_now()):
+                            if not _can_continue():
                                 raise JobCancelledError(f"[{stage_label}] Claim revoked before committing staged eval output.")
                             ev_p = Path(cleanup_eval_dir)
                             if ev_p.exists():
@@ -5095,12 +5138,12 @@ class ActionSketchH100Pipeline:
                     last_exc = exc
                     if staged_eval_dir is not None and staged_eval_dir.exists():
                         shutil.rmtree(staged_eval_dir, ignore_errors=True)
-                    if isinstance(exc, JobCancelledError) or job_cancel_ev.is_set():
+                    if isinstance(exc, JobCancelledError) or _cancelled():
                         break
                     if attempt < retries:
                         if cleanup_eval_dir and staged_eval_dir is None:
                             ev_p = Path(cleanup_eval_dir)
-                            if ev_p.exists() and _claim_owned_now():
+                            if ev_p.exists() and _can_continue():
                                 _archive_path_safe(ev_p, self.archive_dir, f"failed_{job_id}_try{attempt}")
                     else:
                         break
@@ -5257,24 +5300,17 @@ class ActionSketchH100Pipeline:
         attempt_id = int(done_payload.get("attempt_id", 1))
         exp_sid = str(done_payload.get("session_id", "") or "")
 
-        def _still_owns_claim() -> bool:
+        def _still_owns_claim() -> Optional[bool]:
             try:
-                if not claimed_p.is_file():
-                    return False
-                cd = json.loads(claimed_p.read_text(encoding="utf-8"))
-                if not isinstance(cd, dict):
-                    return False
-                if str(cd.get("job_id", "")) != job_id:
-                    return False
-                if int(cd.get("attempt_id", -1)) != attempt_id:
-                    return False
-                if exp_sid and str(cd.get("session_id", "")) != exp_sid:
-                    return False
-                return True
-            except Exception:
-                return False
+                return self._job_claim_matches(claimed_p, job_id, attempt_id, exp_sid)
+            except OSError as exc:
+                print(f"[CLUSTER WARN] Cannot verify claim {claimed_p.name} to publish or release done: {exc}", flush=True)
+                return None
 
-        if not _still_owns_claim():
+        owned = _still_owns_claim()
+        if owned is None:
+            return False
+        if not owned:
             try:
                 hb_p.unlink(missing_ok=True)
             except OSError:
@@ -5282,7 +5318,7 @@ class ActionSketchH100Pipeline:
             return False
         orig_ino = None
         try:
-            orig_ino = claimed_p.stat().st_ino
+            orig_ino = _retry_cluster_io(claimed_p.stat).st_ino
         except OSError:
             return False
         sid_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", exp_sid or self.session_id)
@@ -5303,17 +5339,15 @@ class ActionSketchH100Pipeline:
             if pub_try < 2:
                 time.sleep(0.5)
         with self._job_commit_flock(job_id):
-            if published and _still_owns_claim():
+            owned = _still_owns_claim()
+            if published and owned:
                 try:
-                    if orig_ino is None or claimed_p.stat().st_ino == orig_ino:
-                        for p_rm in (claimed_p, hb_p):
-                            try:
-                                p_rm.unlink(missing_ok=True)
-                            except OSError:
-                                pass
-                except OSError:
-                    pass
-            elif not _still_owns_claim():
+                    if orig_ino is None or _retry_cluster_io(claimed_p.stat).st_ino == orig_ino:
+                        _retry_cluster_io(lambda: claimed_p.unlink(missing_ok=True))
+                        _retry_cluster_io(lambda: hb_p.unlink(missing_ok=True))
+                except OSError as exc:
+                    print(f"[CLUSTER WARN] Published done but could not release claim {claimed_p.name}: {exc}", flush=True)
+            elif owned is False:
                 try:
                     hb_p.unlink(missing_ok=True)
                 except OSError:
@@ -5345,47 +5379,111 @@ class ActionSketchH100Pipeline:
                 print(f"[CLUSTER HELPER WARN] Transient NAS error writing worker heartbeat: {exc}", flush=True)
 
         helper_launch_wall = time.time()
+        bind_timeout_s = float(getattr(self, "_helper_bind_timeout_s", 600.0))
         my_alloc_job = str(getattr(self, "_alloc_job_id", "") or "")
+        claim_p = self.cluster_dir / "primary.claim"
+        requested_tag = str(getattr(self.args, "run_tag", "") or "").strip()
+        attempt = getattr(self, "_attempt_uuid", "")
+        floor_text = os.environ.get("_AS_PRE_BASELINE_EPOCH", "")
+        floor = int(floor_text) if not attempt and re.fullmatch(r"[0-9]{1,18}", floor_text) else None
+        guarded = bool(attempt or floor_text)
+        bound_epoch = getattr(self, "_bound_primary_epoch", None)
+        bound_job = my_alloc_job
+        bound_tag = requested_tag
+        if guarded:
+            active_session[0] = ""
+        launch_terminal_claims: set[str] = set()
 
-        def _check_early_terminal_sig() -> bool:
+        def _matches(doc, sid, epoch, expected_job):
+            return (
+                isinstance(doc, dict) and doc.get("session_id") == sid
+                and type(doc.get("epoch")) is int and doc["epoch"] == epoch
+                and doc.get("job_id", "") == expected_job
+                and doc.get("attempt_uuid", "") == attempt
+            )
+
+        def _current_epoch(sid, epoch, expected_job):
+            if type(epoch) is not int or epoch <= 0 or (floor is not None and epoch <= floor):
+                return False
+            epoch_p = self.cluster_dir / f"primary.epoch.{epoch}.claim"
+            durable = json.loads(epoch_p.read_text(encoding="utf-8"))
+            return _matches(durable, sid, epoch, expected_job) and epoch == self._max_primary_epoch(raise_on_io=True)
+
+        def _can_bind(sid, claim, heartbeat):
+            with self._primary_takeover_flock(exclusive=False):
+                holder = json.loads(claim_p.read_text(encoding="utf-8"))
+                epoch = claim.get("epoch")
+                job = my_alloc_job or claim.get("job_id", "")
+                if not (
+                    sid not in launch_terminal_claims
+                    and isinstance(job, str)
+                    and _matches(holder, sid, epoch, job)
+                    and _current_epoch(sid, epoch, job)
+                ):
+                    return False
+                return not (guarded or requested_tag) or (
+                    heartbeat.get("session_id") == sid
+                    and heartbeat.get("worker_node_id") == holder.get("worker_node_id")
+                    and type(heartbeat.get("epoch")) is int and heartbeat["epoch"] == epoch
+                    and (not bound_tag or heartbeat.get("run_tag") == bound_tag)
+                )
+
+        def _check_terminal_sig(*, at_launch: bool = False, bind_expired: bool = False, bound: bool = False) -> bool:
             for sig_name, is_done in (("PIPELINE_DONE.json", True), ("PIPELINE_FAILED.json", False)):
                 sig_p = self.cluster_dir / sig_name
-                if sig_p.is_file():
-                    try:
-                        s_doc = json.loads(sig_p.read_text(encoding="utf-8"))
-                        s_job = str(s_doc.get("job_id", "") or "")
-                        job_matches = bool(my_alloc_job) and (s_job == my_alloc_job)
-                        recent_no_job = (not my_alloc_job) and sig_p.stat().st_mtime >= (helper_launch_wall - 60.0)
-                        already_finalized = False
-                        job_conflicts = bool(my_alloc_job) and bool(s_job) and (s_job != my_alloc_job)
-                        if is_done and bool(s_doc.get("ok")) and (not job_conflicts) and (not (self.cluster_dir / "primary.claim").is_file()):
-                            if self.state_path.is_file():
-                                st_chk = json.loads(self.state_path.read_text(encoding="utf-8"))
-                                if (self.work_dir / "FINAL_REPORT.json").is_file() and bool(st_chk.get("stage5", {}).get("done")) and st_chk.get("delivery_status") in (
-                                    "DELIVERY_UPLOADED",
-                                    "DELIVERY_DISABLED",
-                                ):
-                                    already_finalized = True
-                                elif (
-                                    (not bool(getattr(self.args, "eval_deferred", False)))
-                                    and (self.work_dir / "TRAIN_ONLY_MANIFEST.json").is_file()
-                                    and bool(st_chk.get("train_only_no_egl"))
-                                    and bool(st_chk.get("stage5", {}).get("done"))
-                                ):
-                                    already_finalized = True
-                        if job_matches or recent_no_job or already_finalized:
-                            if is_done:
-                                print(f"[CLUSTER HELPER] Primary already completed ({sig_p}); exiting cleanly.", flush=True)
-                                return True
-                            raise RuntimeError(f"CLUSTER_HELPER_ABORTED: Primary failed before bind: {s_doc.get('error', '')}")
-                    except RuntimeError:
-                        raise
-                    except Exception:
-                        pass
+                try:
+                    if not sig_p.is_file():
+                        continue
+                    with self._primary_takeover_flock(exclusive=False):
+                        with sig_p.open(encoding="utf-8") as stream:
+                            s_doc = json.load(stream)
+                            sig_stat = os.fstat(stream.fileno())
+                        s_sid = s_doc.get("session_id")
+                        s_epoch = s_doc.get("epoch")
+                        job = bound_job if bound else my_alloc_job
+                        if (
+                            not isinstance(s_sid, str) or not s_sid
+                            or type(s_epoch) is not int or s_epoch <= 0
+                            or not isinstance(job, str) or not _matches(s_doc, s_sid, s_epoch, job)
+                            or s_doc.get("ok") is not is_done
+                            or (bound_tag and s_doc.get("run_tag") != bound_tag)
+                            or (active_session[0] and s_sid != active_session[0])
+                            or (floor is not None and s_epoch <= floor)
+                        ):
+                            continue
+                        if bound and s_epoch != bound_epoch:
+                            continue
+                        if not bound and not _current_epoch(s_sid, s_epoch, job):
+                            continue
+                        if guarded and not bound_tag:
+                            saved_tag = json.loads(self.state_path.read_text(encoding="utf-8")).get("run_tag")
+                            if not saved_tag or s_doc.get("run_tag") != saved_tag:
+                                continue
+                        if not bound:
+                            try:
+                                raw_claim = claim_p.read_text(encoding="utf-8")
+                            except FileNotFoundError:
+                                pass
+                            else:
+                                if not _matches(json.loads(raw_claim), s_sid, s_epoch, job):
+                                    continue
+                        if not bound and not attempt and floor is None and (at_launch or s_sid in launch_terminal_claims or sig_stat.st_mtime <= helper_launch_wall):
+                            launch_terminal_claims.add(s_sid)
+                            if floor_text or not bind_expired or sig_stat.st_mtime < helper_launch_wall - 60.0:
+                                continue
+                except (OSError, ValueError, AttributeError):
+                    continue
+                if is_done:
+                    print(f"[CLUSTER HELPER] Primary already completed ({sig_p}); exiting cleanly.", flush=True)
+                    return True
+                reason = "Primary failed" if bound else "Primary failed before bind"
+                raise RuntimeError(f"CLUSTER_HELPER_ABORTED: {reason}: {s_doc.get('error', '')}")
             return False
 
-        if (not active_session[0]) and _check_early_terminal_sig():
+        if _check_terminal_sig(at_launch=True):
             return
+        if active_session[0] in launch_terminal_claims:
+            active_session[0] = ""
 
         self._helper_no_egl = bool(getattr(self.args, "train_only_no_egl", False))
         if (not bool(self.args.skip_egl_smoke)) and (not self._helper_no_egl):
@@ -5410,12 +5508,11 @@ class ActionSketchH100Pipeline:
                 else:
                     raise
 
-        bind_timeout_s = float(getattr(self, "_helper_bind_timeout_s", 600.0))
         bind_deadline = time.monotonic() + bind_timeout_s
         while not active_session[0]:
-            if _check_early_terminal_sig():
+            bind_expired = time.monotonic() >= bind_deadline
+            if _check_terminal_sig(bind_expired=bind_expired):
                 return
-            claim_p = self.cluster_dir / "primary.claim"
             phb_p = self.cluster_dir / "primary_heartbeat.json"
             if claim_p.is_file():
                 try:
@@ -5423,9 +5520,14 @@ class ActionSketchH100Pipeline:
                     c_sid = str(c_doc.get("session_id", "")).strip()
                     c_wid = str(c_doc.get("worker_node_id", "")).strip()
                     c_job = str(c_doc.get("job_id", "") or "")
-                    if my_alloc_job and c_job != my_alloc_job:
+                    if floor is not None and (type(c_doc.get("epoch")) is not int or c_doc["epoch"] <= floor):
+                        c_sid = ""
+                    if c_doc.get("attempt_uuid", "") != attempt:
+                        c_sid = ""
+                    if c_sid in launch_terminal_claims or (my_alloc_job and c_job != my_alloc_job):
                         c_sid = ""
                     last_ts = max(float(c_doc.get("ts", 0.0) or 0.0), float(claim_p.stat().st_mtime))
+                    h_doc = {}
                     if phb_p.is_file():
                         try:
                             h_doc = json.loads(phb_p.read_text(encoding="utf-8"))
@@ -5433,14 +5535,19 @@ class ActionSketchH100Pipeline:
                                 last_ts = max(last_ts, float(h_doc.get("ts", 0.0) or 0.0), float(phb_p.stat().st_mtime))
                         except Exception:
                             pass
-                    if c_sid and (time.time() - last_ts) < float(self._primary_stale_timeout_s):
+                    if c_sid and (time.time() - last_ts) < float(self._primary_stale_timeout_s) and _can_bind(c_sid, c_doc, h_doc):
+                        bound_epoch, bound_job = c_doc["epoch"], c_job
+                        if guarded and not bound_tag:
+                            bound_tag = str(h_doc.get("run_tag") or "")
                         active_session[0] = c_sid
                         break
                 except Exception:
                     pass
-            if time.monotonic() >= bind_deadline:
+            if bind_expired:
                 raise RuntimeError(f"CLUSTER_HELPER_ABORTED: Timed out waiting {bind_timeout_s:.0f}s for active fresh Primary session_id.")
-            time.sleep(min(0.2, max(0.02, float(self._cluster_poll_s))))
+            now_mono = time.monotonic()
+            bind_remaining = max(0.0, bind_deadline - now_mono)
+            time.sleep(min(bind_remaining, 0.2, max(0.02, float(self._cluster_poll_s))))
 
         active_jobs_lock = threading.Lock()
         active_local_jobs = [0]
@@ -5509,24 +5616,8 @@ class ActionSketchH100Pipeline:
                     _write_worker_hb("running")
                     last_hb_write = now_m
 
-                done_sig = self.cluster_dir / "PIPELINE_DONE.json"
-                if done_sig.is_file():
-                    try:
-                        ddoc = json.loads(done_sig.read_text(encoding="utf-8"))
-                        if str(ddoc.get("session_id", "")) == active_session[0]:
-                            print(f"[CLUSTER HELPER] Primary completed ({done_sig}); exiting cleanly.", flush=True)
-                            break
-                    except Exception:
-                        pass
-                fail_sig = self.cluster_dir / "PIPELINE_FAILED.json"
-                if fail_sig.is_file():
-                    try:
-                        fdoc = json.loads(fail_sig.read_text(encoding="utf-8"))
-                        if str(fdoc.get("session_id", "")) == active_session[0]:
-                            primary_err = str(fdoc.get("error", "Primary failed"))
-                            break
-                    except Exception:
-                        pass
+                if _check_terminal_sig(bound=True):
+                    break
 
                 phb_p = self.cluster_dir / "primary_heartbeat.json"
                 hb_ok = False
@@ -5537,17 +5628,19 @@ class ActionSketchH100Pipeline:
                             if phb.get("session_id") and str(phb["session_id"]) != active_session[0]:
                                 new_sid = str(phb["session_id"]).strip()
                                 claim_chk_p = self.cluster_dir / "primary.claim"
-                                claim_still_same = False
+                                claim_still_same = None
                                 rebound_old_sid: Optional[str] = None
                                 if claim_chk_p.is_file():
                                     try:
                                         c_chk = json.loads(claim_chk_p.read_text(encoding="utf-8"))
                                         c_chk_sid = str(c_chk.get("session_id", "")).strip()
                                         c_chk_job = str(c_chk.get("job_id", "") or "")
+                                        can_rebind = _can_bind(new_sid, c_chk, phb)
                                         with active_jobs_lock:
                                             claim_still_same = (c_chk_sid == active_session[0])
-                                            if new_sid and c_chk_sid == new_sid and c_chk_job == my_alloc_job and active_local_jobs[0] == 0:
+                                            if can_rebind and new_sid and c_chk_sid == new_sid and c_chk_job == bound_job and active_local_jobs[0] == 0:
                                                 rebound_old_sid = active_session[0]
+                                                bound_epoch, bound_job = c_chk["epoch"], c_chk_job
                                                 active_session[0] = new_sid
                                     except Exception:
                                         pass
@@ -5559,7 +5652,7 @@ class ActionSketchH100Pipeline:
                                         f"[CLUSTER HELPER] Re-bound to new Primary session_id={new_sid} (was {rebound_old_sid}, 0 active local jobs).",
                                         flush=True,
                                     )
-                                elif not claim_still_same:
+                                elif claim_still_same is False:
                                     primary_err = f"Primary session changed ({active_session[0]} -> {phb['session_id']})"
                                     break
                             elif phb.get("ts") is not None:
@@ -5604,6 +5697,8 @@ class ActionSketchH100Pipeline:
         if not initial_jobs:
             return {}
         self._assert_still_primary()
+        if self._primary_lease_lost.is_set():
+            raise RuntimeError("Primary heartbeat thread lost lease")
         active_jobs: Dict[str, Dict[str, Any]] = {}
         active_attempts: Dict[str, int] = {}
         results: Dict[str, Dict[str, Any]] = {}
@@ -5617,6 +5712,26 @@ class ActionSketchH100Pipeline:
         consumed_lock = threading.Lock()
         claim_tracker: Dict[str, Tuple[Tuple[float, float, float], float]] = {}
         missing_since: Dict[str, float] = {}
+        session_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", self.session_id)
+
+        def _done_paths(job_id: str, attempt_id: int) -> Tuple[Path, Path, Path]:
+            return (
+                self.q_done / f"{session_tag}.{job_id}.a{attempt_id}.json",
+                self.q_done / f"{job_id}.a{attempt_id}.json",
+                self.q_done / f"{job_id}.json",
+            )
+
+        def _find_done(paths: Sequence[Path]) -> Optional[Path]:
+            for path in paths:
+                try:
+                    if stat.S_ISREG(path.stat().st_mode):
+                        return path
+                except FileNotFoundError:
+                    continue
+            return None
+
+        def _has_current_done(job_id: str) -> bool:
+            return _find_done(_done_paths(job_id, active_attempts.get(job_id, 1))) is not None
 
         def _enqueue(job: Dict[str, Any], *, priority: int = 50) -> None:
             self._job_seq += 1
@@ -5734,21 +5849,16 @@ class ActionSketchH100Pipeline:
                             raise
 
                 progressed = False
-                sid_tag_cur = re.sub(r"[^A-Za-z0-9_.-]+", "_", self.session_id)
                 for jid in list(active_jobs.keys()):
                     exp_att = int(active_attempts.get(jid, 1))
-                    done_p = self.q_done / f"{sid_tag_cur}.{jid}.a{exp_att}.json"
+                    done_paths = _done_paths(jid, exp_att)
+                    done_p = done_paths[0]
                     try:
-                        if not done_p.is_file():
-                            att_p = self.q_done / f"{jid}.a{exp_att}.json"
-                            leg_p = self.q_done / f"{jid}.json"
-                            if att_p.is_file():
-                                done_p = att_p
-                            elif leg_p.is_file():
-                                done_p = leg_p
-                            else:
-                                done_io_errs.pop(done_p.name, None)
-                                continue
+                        candidate = _find_done(done_paths)
+                        if candidate is None:
+                            done_io_errs.pop(done_p.name, None)
+                            continue
+                        done_p = candidate
                         raw_done_txt = done_p.read_text(encoding="utf-8")
                     except FileNotFoundError:
                         done_io_errs.pop(done_p.name, None)
@@ -5930,22 +6040,24 @@ class ActionSketchH100Pipeline:
                             else:
                                 idle_u = now_mono - prev_u[1]
                             if idle_u > float(self._stale_claim_timeout_s):
-                                old_wid_u = None
-                                try:
-                                    if hb_p_u.is_file():
-                                        old_wid_u = str(json.loads(hb_p_u.read_text(encoding="utf-8")).get("worker_node_id", "") or "")
-                                except Exception:
-                                    old_wid_u = None
-                                if any(self._is_shared_train_job(active_jobs[m_aid]) for m_aid in matched_aids):
-                                    if not self._shared_train_worker_proven_dead(old_wid_u):
-                                        fatal_exc = RuntimeError(
-                                            f"[{batch_label}] Shared-dir training job(s) {matched_aids} unreadable stale claim without idle confirmation from worker {old_wid_u!r}; refusing concurrent write."
-                                        )
-                                        break
                                 try:
                                     with contextlib.ExitStack() as _ulk_st:
                                         for _m_id in sorted(set(matched_aids)):
                                             _ulk_st.enter_context(self._job_commit_flock(_m_id))
+                                        if any(_has_current_done(m_aid) for m_aid in matched_aids):
+                                            continue
+                                        if any(self._is_shared_train_job(active_jobs[m_aid]) for m_aid in matched_aids):
+                                            old_wid_u = None
+                                            try:
+                                                if hb_p_u.is_file():
+                                                    old_wid_u = str(json.loads(hb_p_u.read_text(encoding="utf-8")).get("worker_node_id", "") or "")
+                                            except Exception:
+                                                pass
+                                            if not self._shared_train_worker_proven_dead(old_wid_u):
+                                                fatal_exc = RuntimeError(
+                                                    f"[{batch_label}] Shared-dir training job(s) {matched_aids} unreadable stale claim without idle confirmation from worker {old_wid_u!r}; refusing concurrent write."
+                                                )
+                                                break
                                         cl_p.unlink(missing_ok=True)
                                         hb_p_u.unlink(missing_ok=True)
                                         still_u = cl_p.exists()
@@ -6014,37 +6126,34 @@ class ActionSketchH100Pipeline:
                     else:
                         idle_s = now_mono - prev_tr[1]
                     if idle_s > float(self._stale_claim_timeout_s):
-                        if self._is_shared_train_job(active_jobs[cid]):
-                            old_wid = None
-                            try:
-                                if hb_p.is_file():
-                                    old_wid = str(json.loads(hb_p.read_text(encoding="utf-8")).get("worker_node_id", "") or "")
-                            except Exception:
-                                old_wid = None
-                            if not self._shared_train_worker_proven_dead(old_wid):
-                                fatal_exc = RuntimeError(
-                                    f"[{batch_label}] Shared-dir training job {cid} claim stale without idle confirmation from worker {old_wid!r}; refusing concurrent write."
-                                )
-                                break
                         reclaims = int(active_jobs[cid].get("reclaims", 0))
-                        if reclaims >= 2:
-                            fatal_exc = RuntimeError(
-                                f"[{batch_label}] Job {cid} stalled/abandoned {reclaims + 1} times (stale claim > {self._stale_claim_timeout_s:.0f}s)!"
-                            )
-                            try:
-                                with self._job_commit_flock(cid):
-                                    cl_p.unlink(missing_ok=True)
-                                    hb_p.unlink(missing_ok=True)
-                            except OSError:
-                                pass
-                            break
                         try:
                             with self._job_commit_flock(cid):
+                                if _has_current_done(cid):
+                                    continue
+                                if self._is_shared_train_job(active_jobs[cid]):
+                                    old_wid = None
+                                    try:
+                                        if hb_p.is_file():
+                                            old_wid = str(json.loads(hb_p.read_text(encoding="utf-8")).get("worker_node_id", "") or "")
+                                    except Exception:
+                                        pass
+                                    if not self._shared_train_worker_proven_dead(old_wid):
+                                        fatal_exc = RuntimeError(
+                                            f"[{batch_label}] Shared-dir training job {cid} claim stale without idle confirmation from worker {old_wid!r}; refusing concurrent write."
+                                        )
+                                        break
+                                if reclaims >= 2:
+                                    fatal_exc = RuntimeError(
+                                        f"[{batch_label}] Job {cid} stalled/abandoned {reclaims + 1} times (stale claim > {self._stale_claim_timeout_s:.0f}s)!"
+                                    )
                                 cl_p.unlink(missing_ok=True)
                                 hb_p.unlink(missing_ok=True)
                                 still_there = cl_p.exists()
                         except OSError:
                             still_there = True
+                        if fatal_exc is not None:
+                            break
                         if still_there:
                             continue
                         new_att = active_attempts.get(cid, 1) + 1
@@ -6094,15 +6203,9 @@ class ActionSketchH100Pipeline:
                     wake_ev.clear()
                     continue
                 missing_grace_s = max(5.0, 5.0 * float(self._cluster_poll_s))
-                sid_tag_m = re.sub(r"[^A-Za-z0-9_.-]+", "_", self.session_id)
                 for jid in list(active_jobs.keys()):
-                    exp_att = int(active_attempts.get(jid, 1))
                     try:
-                        in_done = (
-                            (self.q_done / f"{sid_tag_m}.{jid}.a{exp_att}.json").is_file()
-                            or (self.q_done / f"{jid}.a{exp_att}.json").is_file()
-                            or (self.q_done / f"{jid}.json").is_file()
-                        )
+                        in_done = _has_current_done(jid)
                     except OSError:
                         in_done = True
                     in_pend = any(n.endswith(f"_{jid}.json") for n in pending_names)
@@ -11619,23 +11722,25 @@ class ActionSketchH100Pipeline:
             return
         if self.state.get("pending_uploads") or self.state.get("blocked_missing_uploads"):
             return
-        if not win_g_ckpt.is_file():
-            return
-        c1_dir_p = g_run_dir / "c1_fp64_cache"
-        if c1_dir_p.is_dir():
-            shutil.rmtree(c1_dir_p, ignore_errors=True)
-            print(f"[Stage 5 DISK] Pruned temporary Gripper C1 FP64 cache {c1_dir_p}.", flush=True)
-        g_cdir = g_run_dir / "checkpoints"
-        if g_cdir.is_dir():
-            pruned_g = 0
-            for g_cp in g_cdir.glob("gripper_v2_step_*.pt"):
-                if g_cp.resolve() != win_g_ckpt.resolve():
-                    g_cp.unlink(missing_ok=True)
-                    pruned_g += 1
-            if pruned_g > 0:
-                self.state.setdefault("stage5", {})["non_winners_pruned"] = True
-                self._write_state_if_unfrozen()
-                print(f"[Stage 5 DISK] Pruned {pruned_g} non-winning Gripper checkpoint(s) (kept {win_g_ckpt.name}).", flush=True)
+        with self._primary_takeover_flock(exclusive=False):
+            self._assert_still_primary()
+            if not win_g_ckpt.is_file():
+                return
+            c1_dir_p = g_run_dir / "c1_fp64_cache"
+            if c1_dir_p.is_dir():
+                shutil.rmtree(c1_dir_p, ignore_errors=True)
+                print(f"[Stage 5 DISK] Pruned temporary Gripper C1 FP64 cache {c1_dir_p}.", flush=True)
+            g_cdir = g_run_dir / "checkpoints"
+            if g_cdir.is_dir():
+                pruned_g = 0
+                for g_cp in g_cdir.glob("gripper_v2_step_*.pt"):
+                    if g_cp.resolve() != win_g_ckpt.resolve():
+                        g_cp.unlink(missing_ok=True)
+                        pruned_g += 1
+                if pruned_g > 0:
+                    self.state.setdefault("stage5", {})["non_winners_pruned"] = True
+                    self._write_state_if_unfrozen()
+                    print(f"[Stage 5 DISK] Pruned {pruned_g} non-winning Gripper checkpoint(s) (kept {win_g_ckpt.name}).", flush=True)
 
     def _validate_stage_preconditions(self, stage_num: int) -> None:
         if stage_num >= 1:
@@ -11766,18 +11871,35 @@ class ActionSketchH100Pipeline:
         fname = "PIPELINE_DONE.json" if ok else "PIPELINE_FAILED.json"
         with self._primary_takeover_flock(exclusive=False):
             self._assert_still_primary()
-            atomic_write_json(
-                self.cluster_dir / fname,
-                {
-                    "session_id": self.session_id,
-                    "epoch": int(getattr(self, "_primary_epoch", 0) or 0),
-                    "job_id": str(getattr(self, "_alloc_job_id", "") or ""),
-                    "run_tag": self.state.get("run_tag", ""),
-                    "ok": bool(ok),
-                    "error": self._redact_secrets(error),
-                    "utc": _utc_now(),
-                },
-            )
+            payload = {
+                "session_id": self.session_id,
+                "epoch": int(getattr(self, "_primary_epoch", 0) or 0),
+                "job_id": str(getattr(self, "_alloc_job_id", "") or ""),
+                "run_tag": self.state.get("run_tag", ""),
+                "ok": bool(ok),
+                "error": self._redact_secrets(error),
+                "utc": _utc_now(),
+            }
+            if getattr(self, "_attempt_uuid", ""):
+                payload["attempt_uuid"] = self._attempt_uuid
+            terminal = self.cluster_dir / fname
+            try:
+                _retry_cluster_io(lambda: atomic_write_json(terminal, payload))
+            except OSError as exc:
+                try:
+                    stored = json.loads(_retry_cluster_io(lambda: terminal.read_text(encoding="utf-8")))
+                except FileNotFoundError:
+                    stored = None
+                except (OSError, ValueError):
+                    raise exc
+                if stored != payload:
+                    if ok and stored is None:
+                        failure = dict(payload, ok=False, error=self._redact_secrets(f"Completion write failed: {exc}"))
+                        failed = self.cluster_dir / "PIPELINE_FAILED.json"
+                        self._assert_still_primary()
+                        with contextlib.suppress(OSError):
+                            _retry_cluster_io(lambda: atomic_write_json(failed, failure))
+                    raise
         if ok:
             t_wait = time.monotonic() + min(35.0, max(5.0, float(self._cluster_poll_s) * 20.0))
             while time.monotonic() < t_wait:
@@ -11791,10 +11913,10 @@ class ActionSketchH100Pipeline:
             return
         try:
             self._run_primary()
-            self._signal_cluster_exit(ok=True)
         except BaseException as exc:
             self._signal_cluster_exit(ok=False, error=f"{type(exc).__name__}: {exc}")
             raise
+        self._signal_cluster_exit(ok=True)
 
     def _run_primary(self) -> None:
         want_deferred_transition = bool(getattr(self.args, "eval_deferred", False)) and bool(

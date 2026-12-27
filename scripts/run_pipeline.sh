@@ -1046,13 +1046,32 @@ if [ "${CLI_PLAN_ONLY}" = "1" ]; then
     exit 0
 fi
 
+_AS_EPOCH_FLOOR=''
+read_actionsketch_epoch_floor() {
+    local probe_py="${REPO_DIR}/baselines/.venv_train/bin/python"
+    if [ ! -x "$probe_py" ]; then probe_py="${BASE_PY_BIN}"; fi
+    "$probe_py" -I -B - "${EFF_CHAIN_WORK_ROOT}" <<'AS_EPOCH_PY'
+import os, re, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+with os.scandir(root) as entries:
+    names = {e.name for e in entries}
+if 'cluster_queue' not in names:
+    print('unknown' if 'pipeline_state.json' in names else '0')
+else:
+    with os.scandir(root / 'cluster_queue') as entries:
+        found = [int(m[1]) for e in entries if (m := re.fullmatch(r'primary\.epoch\.([0-9]+)\.claim', e.name))]
+    print(max(found, default=0))
+AS_EPOCH_PY
+}
+
 run_actionsketch_phase() {
     ensure_actionsketch_preflight
     export SWANLAB_MODE="${SWANLAB_MODE:-offline}"
     export SWANLAB_ON_ONLINE_ERROR="${SWANLAB_ON_ONLINE_ERROR:-offline}"
     export SWANLAB_LOG_DIR="${_USER_SWANLAB_DIR:-${EFF_CHAIN_WORK_ROOT}/swanlog}"
     log_msg "[LAUNCH ACTIONSKETCH] ${CMD[*]}"
-    "${CMD[@]}" 2>&1 | tee -a "${MASTER_LOG}"
+    _AS_PRE_BASELINE_EPOCH="${_AS_EPOCH_FLOOR}" "${CMD[@]}" 2>&1 | tee -a "${MASTER_LOG}"
     "${PYTHON_BIN}" -c "
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -1357,6 +1376,13 @@ print(f'[CLEANUP] Pruned {n} unpinned local baseline staging entries ({b / (1024
 
 if [ "${PIPELINE_ORDER}" = "baselines_first" ]; then
     if [ "${SHOULD_CHAIN_BASELINES}" = "1" ]; then
+        if [ "${RUN_ACTIONSKETCH}" = "1" ] && [ -f "${REPO_DIR}/baselines/scripts/run_pipeline.sh" ]; then
+            _AS_EPOCH_FLOOR="$(read_actionsketch_epoch_floor 2>/dev/null)" || _AS_EPOCH_FLOOR=unknown
+            if ! [[ "${_AS_EPOCH_FLOOR}" =~ ^[0-9]+$ ]]; then
+                _AS_EPOCH_FLOOR=unknown
+                log_msg "[WARN] Could not confirm pre-baseline ActionSketch epoch. Early terminal acceptance disabled."
+            fi
+        fi
         run_baselines_phase
     fi
     if [ "${RUN_ACTIONSKETCH}" = "1" ]; then
