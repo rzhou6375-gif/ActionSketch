@@ -652,6 +652,18 @@ def run_streaming(
         last_heartbeat = last_activity
         eof_seen = False
         exited_at: Optional[float] = None
+        log_write_warned = False
+
+        def _safe_lf_write(text: str) -> None:
+            nonlocal log_write_warned
+            try:
+                lf.write(text)
+                lf.flush()
+                log_write_warned = False
+            except OSError as exc:
+                if not log_write_warned:
+                    print(f"[LOG WARN] {stage_label} transient log write error (continuing): {exc}", flush=True)
+                    log_write_warned = True
 
         def _maybe_heartbeat() -> None:
             nonlocal last_heartbeat
@@ -669,8 +681,7 @@ def run_streaming(
             while not eof_seen:
                 if cancel_event is not None and cancel_event.is_set():
                     msg = f"[{stage_label}] Cancelled via stop event; terminating process group."
-                    lf.write(f"\n===== [{_utc_now()}] CANCELLED: {msg} =====\n")
-                    lf.flush()
+                    _safe_lf_write(f"\n===== [{_utc_now()}] CANCELLED: {msg} =====\n")
                     _terminate_proc_group(proc)
                     raise JobCancelledError(msg)
                 try:
@@ -684,14 +695,20 @@ def run_streaming(
                         continue
                     idle = time.monotonic() - last_activity
                     if stall_timeout_s > 0.0 and idle > stall_timeout_s:
-                        msg = (
-                            f"[{stage_label}] Process stalled with no output for {idle:.0f}s "
-                            f"(limit={stall_timeout_s:.0f}s); terminating process group."
-                        )
-                        lf.write(f"\n===== [{_utc_now()}] STALL_TIMEOUT: {msg} =====\n")
-                        lf.flush()
-                        _terminate_proc_group(proc)
-                        raise StallTimeoutError(msg)
+                        if os.environ.get("ACTIONSKETCH_DISABLE_STALL_KILL", "0").strip() == "1":
+                            warn_msg = (
+                                f"[{stage_label}] No output for {idle:.0f}s (stall kill disabled; continuing)."
+                            )
+                            _safe_lf_write(f"\n===== [{_utc_now()}] STALL_WARN: {warn_msg} =====\n")
+                            last_activity = time.monotonic()
+                        else:
+                            msg = (
+                                f"[{stage_label}] Process stalled with no output for {idle:.0f}s "
+                                f"(limit={stall_timeout_s:.0f}s); terminating process group."
+                            )
+                            _safe_lf_write(f"\n===== [{_utc_now()}] STALL_TIMEOUT: {msg} =====\n")
+                            _terminate_proc_group(proc)
+                            raise StallTimeoutError(msg)
                     _maybe_heartbeat()
                     continue
                 if item is None:
@@ -699,36 +716,43 @@ def run_streaming(
                     break
                 last_activity = time.monotonic()
                 with _STDOUT_LOCK:
-                    sys.stdout.write(item)
-                    sys.stdout.flush()
-                lf.write(item)
-                lf.flush()
+                    try:
+                        sys.stdout.write(item)
+                        sys.stdout.flush()
+                    except OSError:
+                        pass
+                _safe_lf_write(item)
                 _maybe_heartbeat()
 
             while proc.poll() is None:
                 if cancel_event is not None and cancel_event.is_set():
                     msg = f"[{stage_label}] Cancelled while waiting for exit; terminating process group."
-                    lf.write(f"\n===== [{_utc_now()}] CANCELLED: {msg} =====\n")
-                    lf.flush()
+                    _safe_lf_write(f"\n===== [{_utc_now()}] CANCELLED: {msg} =====\n")
                     _terminate_proc_group(proc)
                     raise JobCancelledError(msg)
                 idle = time.monotonic() - last_activity
                 if stall_timeout_s > 0.0 and idle > stall_timeout_s:
-                    msg = (
-                        f"[{stage_label}] Process closed stdout and remained idle for {idle:.0f}s "
-                        f"(limit={stall_timeout_s:.0f}s); terminating process group."
-                    )
-                    lf.write(f"\n===== [{_utc_now()}] STALL_TIMEOUT: {msg} =====\n")
-                    lf.flush()
-                    _terminate_proc_group(proc)
-                    raise StallTimeoutError(msg)
+                    if os.environ.get("ACTIONSKETCH_DISABLE_STALL_KILL", "0").strip() == "1":
+                        warn_msg = (
+                            f"[{stage_label}] Process closed stdout and remained idle for {idle:.0f}s "
+                            f"(stall kill disabled; continuing)."
+                        )
+                        _safe_lf_write(f"\n===== [{_utc_now()}] STALL_WARN: {warn_msg} =====\n")
+                        last_activity = time.monotonic()
+                    else:
+                        msg = (
+                            f"[{stage_label}] Process closed stdout and remained idle for {idle:.0f}s "
+                            f"(limit={stall_timeout_s:.0f}s); terminating process group."
+                        )
+                        _safe_lf_write(f"\n===== [{_utc_now()}] STALL_TIMEOUT: {msg} =====\n")
+                        _terminate_proc_group(proc)
+                        raise StallTimeoutError(msg)
                 try:
                     proc.wait(timeout=0.5)
                 except subprocess.TimeoutExpired:
                     pass
             rc = int(proc.returncode)
-            lf.write(f"===== [{_utc_now()}] EXIT_CODE={rc} =====\n")
-            lf.flush()
+            _safe_lf_write(f"===== [{_utc_now()}] EXIT_CODE={rc} =====\n")
         except BaseException:
             _terminate_proc_group(proc)
             raise
@@ -3637,10 +3661,10 @@ class ActionSketchH100Pipeline:
                 except OSError as exc:
                     transient_errs += 1
                     print(
-                        f"[CLUSTER WARN] Primary heartbeat transient NAS OSError ({transient_errs}/3): {exc}",
+                        f"[CLUSTER WARN] Primary heartbeat transient NAS OSError ({transient_errs}/20): {exc}",
                         flush=True,
                     )
-                    if transient_errs >= 3:
+                    if transient_errs >= 20:
                         self._primary_lease_lost.set()
                         break
                 except Exception:
@@ -4954,8 +4978,8 @@ class ActionSketchH100Pipeline:
                                 break
                     except Exception:
                         pass
-                elif (now_m - last_seen_hb_mono) > 60.0:
-                    primary_err = "Primary heartbeat file disappeared for > 60s"
+                elif (now_m - last_seen_hb_mono) > 600.0:
+                    primary_err = "Primary heartbeat file disappeared for > 600s"
                     break
 
                 time.sleep(max(0.02, float(self._cluster_poll_s)))
