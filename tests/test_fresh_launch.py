@@ -10,6 +10,25 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_fresh_counts_visible_devices_without_smi():
+    script = (ROOT / "scripts/run_pipeline.sh").read_text()
+    probe = script[script.index('DETECTED_GPUS="0"'):script.index('RESOLVED_NASTK=""')]
+    bash = str(Path(shutil.which("git")).parents[1] / "bin/bash.exe") if os.name == "nt" else "bash"
+    env = {k:v for k,v in os.environ.items() if k.upper() in ("PATH","PATHEXT","SYSTEMROOT","WINDIR","COMSPEC","TEMP","TMP")}
+    source = r'''
+set -euo pipefail
+_FRESH_TAG=clean
+PYTHON_BIN=mock_torch
+mock_torch() { [[ "$2" == *"torch.cuda.device_count()"* ]] && echo 8; }
+nvidia-smi() { echo unexpected >&2; exit 1; }
+''' + probe + '\necho "$NUM_GPUS"'
+    for flags, expected in [({}, "8"), ({"CUDA_VISIBLE_DEVICES": "GPU-abcd,GPU-abce"}, "2"),
+                            ({"NPROC_PER_NODE": "4"}, "4"), ({"NUM_GPUS": "16"}, "16")]:
+        result = subprocess.run([bash, "--noprofile", "--norc", "-c", source], env=dict(env, **flags),
+                                capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0 and result.stdout.strip() == expected and "unexpected" not in result.stderr
+
+
 def test_fresh_starts_both_nodes_on_distinct_outputs_without_touching_history(tmp_path):
     scripts = tmp_path / "scripts"
     scripts.mkdir()

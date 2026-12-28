@@ -735,6 +735,19 @@ export HF_HUB_ETAG_TIMEOUT="${HF_HUB_ETAG_TIMEOUT:-30}"
 DETECTED_GPUS="0"
 if [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then
     DETECTED_GPUS="$(echo "${CUDA_VISIBLE_DEVICES}" | tr ',' '\n' | sed '/^[[:space:]]*$/d' | wc -l | tr -d '[:space:]')"
+elif [ -n "${_FRESH_TAG}" ]; then
+    DETECTED_GPUS="${NUM_GPUS:-${NPROC_PER_NODE:-}}"
+    if [ -z "${DETECTED_GPUS}" ]; then
+        _count_python="${PYTHON_BIN}"
+        if [ -x "${REPO_DIR:-.}/baselines/.venv_train/bin/python" ]; then
+            _count_python="${REPO_DIR:-.}/baselines/.venv_train/bin/python"
+        fi
+        if [ "${CLI_PLAN_ONLY:-0}" = "1" ]; then
+            DETECTED_GPUS="0"
+        else
+            DETECTED_GPUS="$("${_count_python}" -c 'import torch; print(torch.cuda.device_count())')"
+        fi
+    fi
 elif command -v nvidia-smi >/dev/null 2>&1; then
     DETECTED_GPUS="$(nvidia-smi -L 2>/dev/null | wc -l | tr -d '[:space:]' || echo 0)"
 fi
