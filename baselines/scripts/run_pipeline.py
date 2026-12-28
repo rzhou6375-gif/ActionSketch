@@ -57,6 +57,7 @@ from scripts.download_assets import (
     RUA,
     VLACT,
     build_assets_provenance,
+    check_training_asset_snapshot,
     dataset_root,
     resolve_raw_dir,
     unpack_kitchen,
@@ -1363,7 +1364,7 @@ def _prepare_slow_launch(cmd, folder, width):
     print(f"[PERF] phase=prelaunch_resume task={folder.name} width={width}", flush=True)
     for attempt in range(2):
         check_source()
-        staged = ckpt_io.stage_ckpt_for_load(source, allow_direct_fallback=False)
+        staged = ckpt_io.stage_ckpt_for_load(source, allow_direct_fallback=False, stop=current_stop_event())
         if staged == source or ckpt_io.is_nas_path(staged):
             raise RuntimeError("Refusing to launch all ranks against an unstaged NAS checkpoint")
         try:
@@ -4733,7 +4734,6 @@ def _training_pack_root(data):
     return data / "ActionSketch" / "benchmarks/robocasa_mimicgen"
 
 
-@contextlib.contextmanager
 def _warm_slow_models(queue, recipes, include_csdw):
     from ref_baselines import ckpt_io
 
@@ -4741,20 +4741,23 @@ def _warm_slow_models(queue, recipes, include_csdw):
         _control_stat(recipes[task].slow_dir(kind, seed) / "TRAINING_COMPLETE.json") is None
         for task, kind, seed in slow_schedule(recipes, include_csdw)
     )
-    with contextlib.ExitStack() as release:
-        if pending and os.environ.get("AS_BASELINE_STAGE_CKPT", "auto").strip().lower() not in ("0", "off", "false", "no"):
-            for key in ("AS_BASELINE_BASE_VLM", "AS_BASELINE_VLACT_CKPT"):
-                path = queue.env.get(key)
-                if not path or not ckpt_io.is_nas_path(path):
-                    continue
-                if _check_cancel_state(queue.control, queue.run_uuid, stop_ev=queue.stop) == "cancelled":
-                    raise InterruptedError("Model preparation cancelled")
-                start = time.monotonic()
-                print(f"[PERF] phase=model_stage_start asset={key}", flush=True)
-                local = ckpt_io.stage_ckpt_for_load(path, allow_direct_fallback=False)
-                release.callback(ckpt_io.unpin_ckpt_for_pid, local)
-                print(f"[PERF] phase=model_stage_ready asset={key} duration_s={time.monotonic() - start:.2f}", flush=True)
-        yield
+    if not pending or os.environ.get("AS_BASELINE_STAGE_CKPT", "auto").strip().lower() in ("0", "off", "false", "no"):
+        return
+    stop = _AssetStop(queue)
+    for key in ("AS_BASELINE_BASE_VLM", "AS_BASELINE_VLACT_CKPT"):
+        path = queue.env.get(key)
+        if not path or not ckpt_io.is_nas_path(path):
+            continue
+        if stop.is_set():
+            raise InterruptedError("Model preparation cancelled")
+        start = time.monotonic()
+        print(f"[PERF] phase=model_stage_start asset={key}", flush=True)
+        local = ckpt_io.stage_ckpt_for_load(path, stop=stop)
+        if ckpt_io.is_nas_path(local):
+            print(f"[WARN] phase=model_stage_skipped asset={key}", flush=True)
+            continue
+        ckpt_io.unpin_ckpt_for_pid(local)
+        print(f"[PERF] phase=model_stage_ready asset={key} duration_s={time.monotonic() - start:.2f}", flush=True)
 
 
 class _AssetStop:
@@ -4771,7 +4774,7 @@ class _AssetStop:
         if run and time.monotonic() >= self.check_at and self.guard.acquire(blocking=False):
             try:
                 self.check_at = time.monotonic() + 5.0
-                if _check_cancel_state(self.queue.control, run, retries=1) == "cancelled":
+                if _check_cancel_state(self.queue.control, run, retries=1) == "cancelled" and self.queue.run_uuid == run:
                     self.abort.set()
             finally:
                 self.guard.release()
@@ -4781,7 +4784,7 @@ class _AssetStop:
         return self.abort.wait(seconds) or self.is_set()
 
 
-def _verify_local_training_assets(queue, data, contract_path):
+def _verify_local_training_assets(queue, data, contract_path, *, snapshot=None):
     result = None
     stop = _AssetStop(queue)
 
@@ -4789,13 +4792,13 @@ def _verify_local_training_assets(queue, data, contract_path):
         nonlocal result
         with job_fence():
             pass
-        result = verified_training_assets(data, prepare_links=True, stop=stop)
+        result = verified_training_assets(data, prepare_links=True, stop=stop, snapshot=snapshot)
         with job_fence():
             pass
 
     queue.run("assets", {"download": verify}, refresh=True, outputs=lambda _: [contract_path])
     if result is None:
-        result = verified_training_assets(data, prepare_links=False, stop=stop)
+        result = verified_training_assets(data, prepare_links=False, stop=stop, snapshot=snapshot)
     return result
 
 
@@ -4859,6 +4862,7 @@ def main(argv=None):
         and _all_packs_prematerialized(recipes, eval_deferred=args.eval_deferred)
     )
     offline_packs = bool(pack_training and args.offline_assets and packs_prematerialized and not args.track_c)
+    asset_snapshot = {}
     missing_mg_tasks = [
         t_pk
         for t_pk, r_pk in recipes.items()
@@ -5060,7 +5064,7 @@ def main(argv=None):
                     reporter = threading.Thread(target=heartbeat, args=(queue, sync, finished, prune), daemon=True)
                     reporter.start()
                 if offline_packs:
-                    prov = _verify_local_training_assets(queue, data, contract_path)
+                    prov = _verify_local_training_assets(queue, data, contract_path, snapshot=asset_snapshot)
                 else:
                     queue.run("assets", {"download": lambda run: run(download)}, refresh=True,
                               outputs=lambda _: [contract_path])
@@ -5165,7 +5169,7 @@ def main(argv=None):
             if not primary:
                 allow_missing_rcpt = args.offline_assets and (os.environ.get("STRICT_MODEL_RECEIPT", "0").strip() != "1")
                 if offline_packs:
-                    local_prov = verified_training_assets(data, prepare_links=False, stop=_AssetStop(queue))
+                    local_prov = verified_training_assets(data, prepare_links=False, stop=_AssetStop(queue), snapshot=asset_snapshot)
                 else:
                     local_prov = build_assets_provenance(
                         data,
@@ -5370,9 +5374,11 @@ def main(argv=None):
             if not args.train_only:
                 with ThreadPoolExecutor(len(queue.ids)) as pool:
                     list(pool.map(probe, queue.ids))
-            warm = _warm_slow_models(queue, recipes, args.rc_include_csdw) if offline_packs else contextlib.nullcontext()
-            with warm:
-                run_experiment(args, recipes, queue, sync, data, recipes_ready=recipes_ready, verified_launch=verified_launch)
+            if offline_packs:
+                check_training_asset_snapshot(asset_snapshot, stop=_AssetStop(queue))
+                _warm_slow_models(queue, recipes, args.rc_include_csdw)
+                check_training_asset_snapshot(asset_snapshot, stop=_AssetStop(queue))
+            run_experiment(args, recipes, queue, sync, data, recipes_ready=recipes_ready, verified_launch=verified_launch)
             post_cancel_st = _check_cancel_with_grace(unknown_grace_s)
             if post_cancel_st == "unknown":
                 raise _CancelStateUnknownError(errno.EIO, "Unable to verify cluster cancel state after work")

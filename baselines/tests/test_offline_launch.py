@@ -51,11 +51,15 @@ def test_offline_primary_one_pass_keeps_provenance_and_cancel(tmp_path, monkeypa
         return old(p, **kwargs)
 
     monkeypatch.setattr(assets, "sha256_file", observed)
-    result = pipeline._verify_local_training_assets(queue, data, contract)
+    snapshot = {}
+    result = pipeline._verify_local_training_assets(queue, data, contract, snapshot=snapshot)
+    assets.check_training_asset_snapshot(snapshot, stop=queue.stop)
     assert result == expected
     assert counts.count(Path(assets.VLACT).name) == counts.count("model.safetensors") == 1
     assert (queue.control / "assets/download.done").is_file()
     (data / assets.VLACT).write_bytes(b"badfile")
+    with pytest.raises(ValueError, match="asset changed"):
+        assets.check_training_asset_snapshot(snapshot, stop=queue.stop)
     with pytest.raises(ValueError, match="VLAct"):
         assets.verified_training_assets(data, prepare_links=False, stop=queue.stop)
     (data / assets.VLACT).write_bytes(b"weights")
@@ -176,7 +180,7 @@ def test_prelaunch_one_stage_eight_readers_and_owner_cleanup(tmp_path, monkeypat
             meta = slow._validate_resume_for_load(local, source, {"target_type": kind}, world_size=8,
                                                    rank_filter=rank, no_deepspeed=False, stop_at_step=75000)
             assert meta["successful_steps"] == 2000
-    assert calls == [(source, {"allow_direct_fallback": False})]
+    assert calls == [(source, {"allow_direct_fallback": False, "stop": None})]
     assert not list((tmp_path / "cache/meta").glob("*.pid.*"))
     assert (source / "resume_meta.json").is_file()
 
@@ -236,7 +240,7 @@ def test_fresh_launch_pins_absence(tmp_path):
         assert "--prepared_resume_source" not in cmd.args
 
 
-def test_model_pins_exist_before_ranks_and_unwind_on_launch_failure(tmp_path, monkeypatch):
+def test_model_cache_is_reusable_but_evictable_for_resume(tmp_path, monkeypatch):
     data, _ = _assets(tmp_path, monkeypatch)
     monkeypatch.setenv("AS_BASELINE_LOCAL_CKPT_DIR", str(tmp_path / "cache"))
     monkeypatch.setenv("AS_BASELINE_NAS_PREFIXES", str(data))
@@ -245,16 +249,22 @@ def test_model_pins_exist_before_ranks_and_unwind_on_launch_failure(tmp_path, mo
     queue = cluster.Queue(tmp_path, ["0"], dict(AS_BASELINE_BASE_VLM=str(data / assets.QWEN),
                                                 AS_BASELINE_VLACT_CKPT=str(data / assets.VLACT)))
     recipe = pipeline.Recipe(tmp_path, tmp_path, "rc24", 75000, "12d", 8, "PandaOmron")
-    with pytest.raises(RuntimeError, match="child failed"):
-        with pipeline._warm_slow_models(queue, {"rc24": recipe}, True):
-            assert len(list((tmp_path / "cache/meta").glob("*.pid.*"))) == 2
-            def no_copy(*args, **kwargs):
-                pytest.fail("model was copied twice")
-            monkeypatch.setattr(ckpt_io, "_copy_one_file", no_copy)
-            for p in queue.env.values():
-                assert ckpt_io.stage_ckpt_for_load(p).exists()
-            raise RuntimeError("child failed")
+    pipeline._warm_slow_models(queue, {"rc24": recipe}, True)
     assert not list((tmp_path / "cache/meta").glob("*.pid.*"))
+    def no_copy(*args, **kwargs):
+        pytest.fail("model was copied twice")
+    monkeypatch.setattr(ckpt_io, "_copy_one_file", no_copy)
+    for p in queue.env.values():
+        local = ckpt_io.stage_ckpt_for_load(p)
+        assert local.exists() and not ckpt_io.is_nas_path(local)
+        assert ckpt_io.unpin_ckpt_for_pid(local)
+    def full(*args, **kwargs):
+        raise ckpt_io.CkptStageError("Insufficient local cache space")
+    monkeypatch.setattr(ckpt_io, "_stage", full)
+    pipeline._warm_slow_models(queue, {"rc24": recipe}, True)
+    monkeypatch.setenv("AS_BASELINE_REQUIRE_NASTK", "1")
+    with pytest.raises(ckpt_io.CkptStageError, match="Insufficient"):
+        pipeline._warm_slow_models(queue, {"rc24": recipe}, True)
 
 
 def test_asset_stop_checks_current_generation_only(tmp_path):
@@ -265,3 +275,13 @@ def test_asset_stop_checks_current_generation_only(tmp_path):
     assert not pipeline._AssetStop(queue).is_set()
     (queue.control / "cancel_current.json").write_text("{}")
     assert pipeline._AssetStop(queue).is_set()
+
+
+def test_late_cancel_response_does_not_stop_next_generation(tmp_path, monkeypatch):
+    queue = cluster.Queue(tmp_path, ["0"], {})
+    queue.run_uuid = "previous"
+    def response(*args, **kwargs):
+        queue.run_uuid = "current"
+        return "cancelled"
+    monkeypatch.setattr(pipeline, "_check_cancel_state", response)
+    assert not pipeline._AssetStop(queue).is_set()

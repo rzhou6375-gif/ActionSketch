@@ -852,16 +852,30 @@ def _prepare_data_links(data_dir):
     return data
 
 
-def verified_training_assets(data_dir, *, prepare_links, stop):
+def check_training_asset_snapshot(snapshot, *, stop):
+    from scripts.cluster import _retry_control_io
+
+    for path, identity in snapshot.items():
+        if stop.is_set():
+            raise InterruptedError("Model preparation cancelled")
+        if _retry_control_io(lambda: _asset_identity(path.stat()), stop=stop) != identity:
+            raise ValueError(f"Verified training asset changed before launch: {path.name}")
+
+
+def verified_training_assets(data_dir, *, prepare_links, stop, snapshot=None):
     from scripts.cluster import _retry_control_io
 
     data = _prepare_data_links(data_dir) if prepare_links else Path(data_dir)
 
     def digest(path):
         start = time.monotonic()
-        if _retry_control_io(lambda: path.stat().st_size, stop=stop) >= _SHA256_MEMO_MIN_BYTES:
+        identity = _retry_control_io(lambda: _asset_identity(path.stat()), stop=stop)
+        if identity[2] >= _SHA256_MEMO_MIN_BYTES:
             print(f"[PERF] phase=asset_digest_start file={path.name}", flush=True)
         result = _retry_control_io(lambda: sha256_file(path, stop=stop), stop=stop)
+        if snapshot is not None:
+            with _SHA256_LOCK:
+                snapshot[path] = identity
         if time.monotonic() - start >= 0.5:
             print(f"[PERF] phase=asset_digest file={path.name} duration_s={time.monotonic() - start:.2f}", flush=True)
         return result

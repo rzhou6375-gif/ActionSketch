@@ -1,7 +1,9 @@
+import errno
 import json
+import subprocess
 import os
 from pathlib import Path
-from threading import Barrier, Lock
+from threading import Barrier, Event, Lock
 
 import pytest
 
@@ -27,6 +29,53 @@ def resume(tmp_path, monkeypatch):
 
 def _ready_path(cache, staged):
     return cache / "meta" / f"{staged.name.rsplit('_', 1)[1]}.ready.json"
+
+
+def test_nastk_timeout_retries_locally_once_and_no_false_nastk_receipt(resume, monkeypatch):
+    source, cache = resume
+    attempts = []
+    def timeout(args, **kwargs):
+        attempts.append(args[2])
+        Path(args[3]).write_bytes(b"partial")
+        raise subprocess.TimeoutExpired(args, 1800)
+    monkeypatch.setattr(ckpt_io, "resolve_nastk_bin", lambda: "nastk")
+    monkeypatch.setattr(ckpt_io.subprocess, "run", timeout)
+    staged = ckpt_io.stage_ckpt_for_load(source, allow_direct_fallback=False, stop=Event())
+    assert len(attempts) == len(set(attempts)) == 3
+    assert all((staged / p.name).read_bytes() == p.read_bytes() for p in source.iterdir())
+    assert not json.loads(_ready_path(cache, staged).read_text())["used_nastk"]
+    assert ckpt_io.unpin_ckpt_for_pid(staged)
+
+
+@pytest.mark.parametrize("err", [errno.EIO, errno.ESTALE, errno.ETIMEDOUT, errno.EAGAIN])
+def test_mounted_transient_copy_retries_into_local_cache(resume, monkeypatch, err):
+    source, _ = resume
+    original = Path.open
+    attempts = []
+    def opened(self, *args, **kwargs):
+        if self == source / "first.pt" and args == ("rb",):
+            attempts.append(self)
+            if len(attempts) == 1:
+                raise OSError(err, "transient read failure")
+        return original(self, *args, **kwargs)
+    monkeypatch.setattr(Path, "open", opened)
+    staged = ckpt_io.stage_ckpt_for_load(source, allow_direct_fallback=False, stop=Event())
+    assert len(attempts) == 2 and (staged / "first.pt").read_bytes() == b"first shard"
+    assert ckpt_io.unpin_ckpt_for_pid(staged)
+
+
+def test_cancel_mid_copy_never_publishes_or_falls_back(resume, monkeypatch):
+    source, cache = resume
+    stop = Event()
+    original = ckpt_io.shutil.copystat
+    def cancel(*args, **kwargs):
+        original(*args, **kwargs)
+        stop.set()
+    monkeypatch.setattr(ckpt_io.shutil, "copystat", cancel)
+    with pytest.raises(InterruptedError, match="cancelled"):
+        ckpt_io.stage_ckpt_for_load(source, stop=stop)
+    assert not list((cache / "meta").glob("*.ready.json"))
+    assert not list((cache / "meta").glob("*.pid.*"))
 
 
 def test_prepared_resume_pins_existing_snapshot_without_stage_or_allocation(resume, monkeypatch):
