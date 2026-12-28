@@ -39,6 +39,7 @@ import numpy as np
 
 
 _T = TypeVar("_T")
+_PENDING_RENAME_GUARD = threading.Lock() if os.name == "nt" else contextlib.nullcontext()
 
 
 def _retry_cluster_io(operation: Callable[[], _T]) -> _T:
@@ -5256,13 +5257,22 @@ class ActionSketchH100Pipeline:
             claimed_name = f"{pend_p.stem}.{self.worker_node_id}.s{slot_idx}.json"
             claimed_p = self.q_claimed / claimed_name
             try:
-                os.rename(str(pend_p), str(claimed_p))
+                with _PENDING_RENAME_GUARD:
+                    os.rename(str(pend_p), str(claimed_p))
             except OSError:
                 continue
             try:
-                job = json.loads(claimed_p.read_text(encoding="utf-8"))
+                job = json.loads(_retry_cluster_io(lambda: claimed_p.read_text(encoding="utf-8")))
                 self._corrupt_pending_tries.pop(pend_p.name, None)
-            except Exception:
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                print(
+                    f"[CLUSTER WARN] Cannot read {claimed_p.name} (errno={exc.errno}), preserving claim for recovery",
+                    flush=True,
+                )
+                continue
+            except (UnicodeError, json.JSONDecodeError):
                 n_bad = self._corrupt_pending_tries.get(pend_p.name, 0) + 1
                 self._corrupt_pending_tries[pend_p.name] = n_bad
                 if n_bad >= 3:

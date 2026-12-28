@@ -84,6 +84,43 @@ def _set_primary(runner, session, epoch):
     pipeline.atomic_write_json(runner.cluster_dir / "primary.claim", doc)
 
 
+@pytest.mark.parametrize("failure", ["once", "persistent", "lost"])
+def test_first_claim_read_never_quarantines_io_failure(runner, monkeypatch, failure):
+    pending = runner.q_pending / "50_000001_eval.json"
+    pending.write_text(json.dumps({"session_id": runner.session_id, "job_id": "eval", "attempt_id": 1}))
+    claimed = runner.q_claimed / "50_000001_eval.current.s0.json"
+    rename = os.rename
+    read = Path.read_text
+    calls = []
+    runner._corrupt_pending_tries[pending.name] = 2
+
+    def read_fault(path, *args, **kwargs):
+        if path == claimed:
+            calls.append(path)
+            if failure == "lost":
+                raise FileNotFoundError(errno.ENOENT, "not visible")
+            if failure == "persistent" or len(calls) == 1:
+                raise OSError(errno.EIO, "temporary read failure")
+        return read(path, *args, **kwargs)
+
+    def no_rollback(src, dst):
+        assert Path(src) != claimed
+        return rename(src, dst)
+
+    monkeypatch.setattr(os, "rename", no_rollback)
+    monkeypatch.setattr(Path, "read_text", read_fault)
+    result = runner._claim_next_pending_job(0, expected_session_id=runner.session_id)
+    assert claimed.is_file() and not list(runner.q_pending.iterdir())
+    if failure == "once":
+        assert len(calls) == 2 and result[0]["job_id"] == "eval"
+        assert result[1] == claimed and result[2].is_file()
+        assert not runner._corrupt_pending_tries
+    else:
+        assert result is None and len(calls) == (1 if failure == "lost" else 3)
+        assert runner._corrupt_pending_tries == {pending.name: 2}
+        assert not claimed.with_suffix(".hb").exists()
+
+
 def test_failed_heartbeat_replace_cleans_own_temp(runner, monkeypatch):
     heartbeat = runner.q_claimed / "job.hb"
     pipeline.atomic_write_json(heartbeat, {"sequence": 1})
