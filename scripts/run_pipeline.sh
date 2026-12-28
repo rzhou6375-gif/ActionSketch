@@ -406,9 +406,9 @@ if [ -n "${_FRESH_TAG}" ]; then
     if mkdir "${WORK_ROOT}" 2>/dev/null; then
         mkdir "${WORK_ROOT}/.fresh-layout"
     else
-        for _attempt in {1..20}; do
+        for _attempt in {1..30}; do
             [ -d "${WORK_ROOT}/.fresh-layout" ] && break
-            sleep 0.1
+            sleep 1
         done
     fi
     for _dest in "${WORK_ROOT}" "${WORK_ROOT}/.fresh-layout" "${WORK_ROOT}/logs" "${WORK_ROOT}/baselines_work" "${WORK_ROOT}/baselines_work/${RUN_TAG}"; do
@@ -1278,9 +1278,17 @@ run_baselines_phase() {
             fi
             mkdir -p "$(dirname "${BASE_PACKS_DST}")"
             log_msg "[FRESH] Reusing packs from ${_fresh_packs}"
-            ln -sT "${_fresh_packs}" "${BASE_PACKS_DST}" 2>/dev/null || {
-                [ -L "${BASE_PACKS_DST}" ] && [ "$(readlink -f "${BASE_PACKS_DST}")" = "${_fresh_packs}" ] || exit 1
-            }
+            if ! ln -sT "${_fresh_packs}" "${BASE_PACKS_DST}" 2>/dev/null; then
+                for _attempt in {1..30}; do
+                    [ -L "${BASE_PACKS_DST}" ] && break
+                    [ -e "${BASE_PACKS_DST}" ] && break
+                    sleep 1
+                done
+                if [ ! -L "${BASE_PACKS_DST}" ] || [ "$(readlink -f "${BASE_PACKS_DST}")" != "${_fresh_packs}" ]; then
+                    log_msg "[ERROR] Cannot use the requested packs at ${BASE_PACKS_DST}"
+                    exit 1
+                fi
+            fi
         elif ! _packs_all_ready "${BASE_PACKS_DST}"; then
             _FOUND_PACKS=""
             for _cand_pk in \

@@ -16,6 +16,19 @@ def test_fresh_starts_both_nodes_on_distinct_outputs_without_touching_history(tm
     shutil.copyfile(ROOT / "scripts/train_all.sh", scripts / "train_all.sh")
     real = (ROOT / "scripts/run_pipeline.sh").read_text()
     short = real[:real.index('mkdir -p "${WORK_ROOT}/logs"')]
+    short = r'''
+_tenths=0
+sleep() {
+    case "$1" in
+        1) _tenths=$((_tenths + 10)) ;;
+        0.1) _tenths=$((_tenths + 1)) ;;
+        *) command sleep "$1" ;;
+    esac
+    if [ "$_tenths" = 50 ] && [ "${RUN_TAG:-}" = "delayed" ]; then
+        mkdir "${WORK_ROOT}/.fresh-layout"
+    fi
+}
+''' + short
     short += r'''
 printf 'CHOSEN=%s|%s|%s|%s|%s|%s|%s|%s\n' "$WORK_ROOT" "$RUN_TAG" "$_BASE_DATA_DIR" "$BASELINE_PACKS_DIR" "$SWANLAB_MODE" "$AS_BASELINE_STAGE_CKPT" "$ACTIONSKETCH_STAGE_CKPT" "$STRICT_GIT_SHA"
 '''
@@ -52,6 +65,10 @@ printf 'CHOSEN=%s|%s|%s|%s|%s|%s|%s|%s\n' "$WORK_ROOT" "$RUN_TAG" "$_BASE_DATA_D
     assert slot.read_text() == '{"successful_steps":2000}'
     assert launch(0, "preview", "--plan").returncode == 0
     assert not (tmp_path / "work_h100_preview/.fresh-rank-0").exists()
+    (tmp_path / "work_h100_delayed").mkdir()
+    assert launch(1, "delayed").returncode == 0
+    assert (tmp_path / "work_h100_delayed/.fresh-rank-1").is_dir()
+    assert launch(1, "delayed").returncode != 0
     unrelated = tmp_path / "work_h100_used/baselines_work/used/results"
     unrelated.mkdir(parents=True)
     assert launch(0, "used").returncode != 0
