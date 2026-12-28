@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import threading
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Tuple, Union
 
@@ -106,6 +107,14 @@ FROZEN_PREDECESSOR_V31_SOURCE_SHAS_V8: Tuple[Dict[str, str], ...] = (
         "actionsketch/losses.py": "944a9abddb8274135601d9a732c7c5530b800f1c07e0d9e6dba47457e30f95bd",
         "scripts/train_af.py": "e89bd0dcda1e0139e76d05994ca15b260010472342b3b68629538dbfbfa6562f",
         "scripts/eval_calvin.py": "f5a4d6d52e2b0a9b7e9819f934e1bbdda04edb8220b1fbbcbc3ed5946d024123",
+    },
+    {
+        "actionsketch/schema.py": "5f0fa3963a650120b4abd4003c08b617c379dcd52cadf053cb6180503b16b2e4",
+        "actionsketch/ttok.py": "3d0524a41ad6a1253290d015bea8a4c4191ffdf0f09eb09ca292eb9a17c0fa94",
+        "actionsketch/model.py": "2850dc0f4020b6422f6b5ce63287ae58251a7ab333d6322b57c0a09d0550eb33",
+        "actionsketch/losses.py": "d06107bfe8adee9e3ada98db8a0e56c5f5ade861a3d93e9b3176e68a48684f18",
+        "actionsketch/calvin_dataset.py": "66cdb56d3da2f5b44681902a1474ffbc246fd7b05c49f661b7b4bf9a3e9439fe",
+        "scripts/train_af.py": "247c0e898139ab0ac24466c08e2085af7f7ef28a89ed4606815ebd0d44c9e055",
     },
 )
 
@@ -508,6 +517,9 @@ def encode_state22_fp64_to_fp32(
         return out.to(dtype=torch.float32).contiguous()
 
 
+_SWANLAB_INIT_LOCK = threading.Lock()
+
+
 class _DirectTracker:
 
     def __init__(
@@ -519,14 +531,20 @@ class _DirectTracker:
         group: str = "",
         config: Optional[Dict[str, Any]] = None,
         save_dir: Optional[Path] = None,
+        retry_online: bool = False,
     ) -> None:
         self._run = None
         self._backend = None
+        self._send_failed = False
         if not enabled:
             return
         import os as _os
+        import re as _re
         import socket as _socket
-        from urllib.parse import urlparse as _urlparse
+        import tempfile as _tempfile
+        import threading as _threading
+        import time as _time
+        import uuid as _uuid
 
         if (
             str(_os.environ.get("SWANLAB_DISABLED", "")).strip().lower() in ("1", "true", "yes")
@@ -548,104 +566,203 @@ class _DirectTracker:
             eff_mode = "online" if api_key else "offline"
         try:
             import swanlab
+        except Exception:
+            print("[SWANLAB] state=unavailable reason=sdk_import", flush=True)
+            return
 
-            sdir = (
-                str(_os.environ.get("SWANLAB_LOG_DIR", "")).strip()
-                or (str(save_dir) if save_dir is not None else "")
-            )
-            if sdir:
-                Path(sdir).mkdir(parents=True, exist_ok=True)
-            _os.environ.setdefault("SWANLAB_ON_ONLINE_ERROR", "offline")
+        base_sdir_raw = (
+            str(_os.environ.get("SWANLAB_LOG_DIR", "")).strip()
+            or (str(save_dir) if save_dir is not None else "")
+        )
+        safe_nm = _re.sub(r"[^A-Za-z0-9._-]+", "_", str(run_name or project)).strip("._")[:64] or "run"
+        sdir = ""
+        using_local_fallback_dir = False
 
-            if (
-                eff_mode == "online"
-                and str(_os.environ.get("SWANLAB_SKIP_NET_PROBE", "0")).strip() != "1"
-                and getattr(swanlab, "__file__", None)
-            ):
-                if not api_key and not (Path.home() / ".swanlab").exists():
-                    eff_mode = "offline"
-                else:
-                    proxy_u = (
-                        _os.environ.get("HTTPS_PROXY")
-                        or _os.environ.get("https_proxy")
-                        or _os.environ.get("HTTP_PROXY")
-                        or _os.environ.get("http_proxy")
-                        or ""
-                    ).strip()
-                    target_u = proxy_u if proxy_u else (_os.environ.get("SWANLAB_API_HOST", "").strip() or "https://api.swanlab.cn")
-                    parsed = _urlparse(target_u if "://" in target_u else f"https://{target_u}")
-                    host = parsed.hostname or "api.swanlab.cn"
-                    port = parsed.port or (443 if parsed.scheme != "http" else 80)
-                    try:
-                        with _socket.create_connection((host, int(port)), timeout=3.0):
-                            pass
-                    except OSError:
-                        eff_mode = "offline"
+        def _switch_to_local_sdir() -> bool:
+            nonlocal sdir, using_local_fallback_dir
+            if using_local_fallback_dir:
+                return False
+            uid = _os.getuid() if hasattr(_os, "getuid") else 0
+            fb_p = Path(_tempfile.gettempdir()) / f"swanlab_fallback_{uid}" / f"{safe_nm}_{_os.getpid()}_{_uuid.uuid4().hex[:6]}"
+            fb_p.mkdir(parents=True, exist_ok=True)
+            sdir = str(fb_p)
+            using_local_fallback_dir = True
+            print(f"[SWANLAB] state=log_dir_fallback dir={sdir}", flush=True)
+            return True
 
-            cfg_d = dict(config) if isinstance(config, dict) else {}
+        if base_sdir_raw:
+            sdir_p = Path(base_sdir_raw) / f"{safe_nm}_{_os.getpid()}"
+            try:
+                sdir_p.mkdir(parents=True, exist_ok=True)
+                sdir = str(sdir_p)
+            except OSError:
+                try:
+                    _switch_to_local_sdir()
+                except OSError:
+                    print("[SWANLAB] state=unavailable reason=log_dir", flush=True)
+                    return
+        _os.environ.setdefault("SWANLAB_ON_ONLINE_ERROR", "offline")
+
+        if (
+            eff_mode == "online"
+            and str(_os.environ.get("SWANLAB_SKIP_NET_PROBE", "0")).strip() != "1"
+            and getattr(swanlab, "__file__", None)
+            and not api_key
+            and not (Path.home() / ".swanlab").exists()
+        ):
+            print("[SWANLAB] state=fallback reason=no_credentials", flush=True)
+            eff_mode = "offline"
+
+        tracking_id = _uuid.uuid4().hex[:16] if retry_online and eff_mode == "online" else None
+
+        def _active_run():
+            try:
+                has_run = getattr(swanlab, "has_run", None)
+                if callable(has_run):
+                    return bool(has_run())
+                return swanlab.get_run() is not None
+            except RuntimeError as exc:
+                if str(exc).lower().startswith("no active run"):
+                    return False
+                return None
+            except Exception:
+                return None
+
+        def _is_transient(exc: Exception) -> bool:
+            for error in (exc, exc.__cause__, exc.__context__):
+                if error is None:
+                    continue
+                response = getattr(error, "response", None)
+                status = getattr(response, "status_code", None)
+                if isinstance(status, int):
+                    return status in (408, 429) or 500 <= status <= 599
+                if isinstance(error, (TimeoutError, ConnectionError, _socket.gaierror)) or type(error).__name__ in (
+                    "ConnectTimeout", "ReadTimeout", "ConnectionError", "ProxyError",
+                ):
+                    return True
+                if type(error) is RuntimeError:
+                    msg = str(error)
+                    m = _re.search(r"\b(?:http|status|status_code|status code)\s*[:=]?\s*([1-5][0-9]{2})\b", msg, _re.I)
+                    if m is not None:
+                        code = int(m.group(1))
+                        return code in (408, 429) or 500 <= code <= 599
+                    if _re.search(r"\b(?:522|timeout|timed out)\b", msg, _re.I):
+                        return True
+            return False
+
+        def _is_fs_log_dir_error(exc: Exception) -> bool:
+            if not isinstance(exc, OSError):
+                return False
+            if getattr(exc, "errno", None) is None:
+                return False
+            if getattr(exc, "request", None) is not None or getattr(exc, "response", None) is not None:
+                return False
+            if isinstance(exc, (ConnectionError, TimeoutError, _socket.gaierror, _socket.herror)):
+                return False
+            for cls in type(exc).__mro__:
+                mod = getattr(cls, "__module__", "") or ""
+                if mod.startswith(("requests", "urllib", "httpx", "http", "ssl")):
+                    return False
+            if _is_transient(exc):
+                return False
+            return True
+
+        cfg_d = dict(config) if isinstance(config, dict) else {}
+        if group:
+            cfg_d.setdefault("group", str(group))
+        proj_name = str(_os.environ.get("SWANLAB_PROJECT", project) or project)
+        legacy = False
+
+        def _try_init(m: str) -> Any:
+            nonlocal legacy
+            if m == "online" and api_key and hasattr(swanlab, "login"):
+                try:
+                    swanlab.login(api_key=api_key, save=False)
+                except TypeError:
+                    swanlab.login(api_key=api_key)
+            kw: Dict[str, Any] = {
+                "project": proj_name,
+                "mode": m,
+                "config": cfg_d,
+                "reinit": True,
+                "on_online_error": "raise" if m == "online" and retry_online else "offline",
+            }
+            if run_name:
+                kw["name"] = str(run_name)
             if group:
-                cfg_d.setdefault("group", str(group))
-
-            def _try_init(m: str) -> Any:
-                get_run = getattr(swanlab, "get_run", None)
-                if callable(get_run):
-                    try:
-                        prev = get_run()
-                        if prev is not None:
-                            fin_prev = getattr(prev, "finish", None) or getattr(swanlab, "finish", None)
-                            if callable(fin_prev):
-                                fin_prev()
-                    except Exception:
-                        pass
-                if m == "online" and api_key and hasattr(swanlab, "login"):
-                    try:
-                        swanlab.login(api_key=api_key, save=False)
-                    except TypeError:
-                        swanlab.login(api_key=api_key)
-                kw: Dict[str, Any] = {
-                    "project": str(_os.environ.get("SWANLAB_PROJECT", project) or project),
-                    "mode": m,
-                    "config": cfg_d,
-                    "reinit": True,
-                    "on_online_error": "offline",
+                kw["group"] = str(group)
+            if sdir:
+                kw["log_dir"] = sdir
+            if m == "online" and tracking_id:
+                kw.update(id=tracking_id, resume="allow")
+            try:
+                return swanlab.init(**kw)
+            except TypeError as exc:
+                if "unexpected keyword argument" not in str(exc) or _active_run():
+                    raise
+                legacy = True
+                kw_leg: Dict[str, Any] = {
+                    "project": kw["project"],
+                    "mode": kw["mode"],
+                    "config": kw["config"],
                 }
                 if run_name:
-                    kw["name"] = str(run_name)
-                if group:
-                    kw["group"] = str(group)
+                    kw_leg["experiment_name"] = str(run_name)
                 if sdir:
-                    kw["log_dir"] = sdir
+                    kw_leg["logdir"] = sdir
                 try:
-                    return swanlab.init(**kw)
-                except TypeError:
-                    kw_leg: Dict[str, Any] = {
-                        "project": kw["project"],
-                        "mode": kw["mode"],
-                        "config": kw["config"],
-                    }
-                    if run_name:
-                        kw_leg["experiment_name"] = str(run_name)
-                    if sdir:
-                        kw_leg["logdir"] = sdir
-                    try:
-                        return swanlab.init(**kw_leg)
-                    except TypeError:
-                        kw_leg.pop("logdir", None)
-                        return swanlab.init(**kw_leg)
+                    return swanlab.init(**kw_leg)
+                except TypeError as exc:
+                    if "unexpected keyword argument 'logdir'" not in str(exc) or _active_run():
+                        raise
+                    kw_leg.pop("logdir", None)
+                    return swanlab.init(**kw_leg)
 
-            try:
-                self._run = _try_init(eff_mode)
-                self._backend = swanlab
-            except Exception:
-                if eff_mode == "online":
-                    self._run = _try_init("offline")
+        if not _SWANLAB_INIT_LOCK.acquire(blocking=False):
+            print("[SWANLAB] state=unavailable reason=sdk_initializing", flush=True)
+            return
+        try:
+            if _active_run():
+                print("[SWANLAB] state=unavailable reason=sdk_run_active", flush=True)
+                return
+            modes = (eff_mode, "offline") if eff_mode == "online" else (eff_mode,)
+            for attempt_mode in modes:
+                delays = (1.0, 3.0) if attempt_mode == "online" and retry_online else ()
+                for attempt in range(len(delays) + 1):
+                    try:
+                        self._run = _try_init(attempt_mode)
+                        if self._run is None:
+                            raise RuntimeError("SDK init returned no run")
+                    except Exception as exc:
+                        active = _active_run()
+                        if active or (retry_online and attempt_mode == "online" and active is None):
+                            print("[SWANLAB] state=unavailable reason=sdk_run_state", flush=True)
+                            return
+                        if sdir and _is_fs_log_dir_error(exc):
+                            try:
+                                if _switch_to_local_sdir():
+                                    self._run = _try_init(attempt_mode)
+                                    if self._run is not None:
+                                        self._backend = swanlab
+                                        print(f"[SWANLAB] state=initialized requested_mode={attempt_mode}", flush=True)
+                                        return
+                            except Exception as retry_exc:
+                                exc = retry_exc
+                                active = _active_run()
+                                if active or (retry_online and attempt_mode == "online" and active is None):
+                                    print("[SWANLAB] state=unavailable reason=sdk_run_state", flush=True)
+                                    return
+                        if not legacy and attempt < len(delays) and _is_transient(exc):
+                            print(f"[SWANLAB] state=retrying phase=init attempt={attempt + 1}", flush=True)
+                            _time.sleep(delays[attempt])
+                            continue
+                        print(f"[SWANLAB] state=init_failed mode={attempt_mode}", flush=True)
+                        break
                     self._backend = swanlab
-                else:
-                    raise
-        except Exception as exc:
-            print(f"[SWANLAB] Optional logging skipped ({type(exc).__name__}: {exc}); local logs unaffected.", flush=True)
-            self._run = None
-            self._backend = None
+                    print(f"[SWANLAB] state=initialized requested_mode={attempt_mode}", flush=True)
+                    return
+        finally:
+            _SWANLAB_INIT_LOCK.release()
 
     def log(self, metrics: Dict[str, Any], *, step: Optional[int] = None) -> None:
         if self._run is None or not isinstance(metrics, dict):
@@ -662,13 +779,20 @@ class _DirectTracker:
             return
         try:
             log_fn = getattr(self._run, "log", None) or getattr(self._backend, "log", None)
-            if callable(log_fn):
-                if step is None:
-                    log_fn(payload)
-                else:
-                    log_fn(payload, step=int(step))
+            if not callable(log_fn):
+                raise RuntimeError("SDK log unavailable")
+            if step is None:
+                log_fn(payload)
+            else:
+                log_fn(payload, step=int(step))
         except Exception:
-            pass
+            if not self._send_failed:
+                print("[SWANLAB] state=send_failed", flush=True)
+            self._send_failed = True
+        else:
+            if self._send_failed:
+                print("[SWANLAB] state=send_recovered", flush=True)
+            self._send_failed = False
 
     def finish(self) -> None:
         if self._run is None:
@@ -683,14 +807,34 @@ class _DirectTracker:
         self._backend = None
 
 
+def _is_swanlab_online_mode() -> bool:
+    import os
+
+    if (
+        str(os.environ.get("SWANLAB_DISABLED", "")).strip().lower() in ("1", "true", "yes")
+        or str(os.environ.get("WANDB_DISABLED", "")).strip().lower() in ("1", "true", "yes")
+    ):
+        return False
+    raw_mode = str(
+        os.environ.get("SWANLAB_MODE", "")
+        or os.environ.get("ACTIONSKETCH_SWANLAB_MODE", "")
+    ).strip().lower()
+    if raw_mode == "disabled":
+        return False
+    if raw_mode in ("online", "cloud"):
+        return True
+    if raw_mode in ("offline", "local"):
+        return False
+    return bool(str(os.environ.get("SWANLAB_API_KEY", "")).strip())
+
+
 def OptionalWandbLogger(**options):
     import os
 
-    if (options.get("enabled", True) and os.environ.get("SWANLAB_ASYNC") == "1"
-            and os.environ.get("SWANLAB_MODE", "").strip().lower() in ("online", "cloud")):
+    if options.get("enabled", True) and os.environ.get("SWANLAB_ASYNC") == "1" and _is_swanlab_online_mode():
         from baselines.scripts.async_tracking import AsyncTracker
 
-        return AsyncTracker(_DirectTracker, options)
+        return AsyncTracker(_DirectTracker, dict(options, retry_online=True))
     return _DirectTracker(**options)
 
 

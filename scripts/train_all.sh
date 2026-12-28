@@ -4,6 +4,11 @@ export HDF5_USE_FILE_LOCKING="${HDF5_USE_FILE_LOCKING:-FALSE}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export _ACTIONSKETCH_TRAIN_ALL=1
+if [ -z "${RUN_TAG:-}" ]; then
+    export _ACTIONSKETCH_DEFAULT_RUN_TAG=1
+else
+    export _ACTIONSKETCH_DEFAULT_RUN_TAG=0
+fi
 export RUN_TAG="${RUN_TAG:-h100_v31_main}"
 export OFFLINE_CLUSTER="${OFFLINE_CLUSTER:-1}"
 export PIPELINE_ORDER="${PIPELINE_ORDER:-baselines_first}"

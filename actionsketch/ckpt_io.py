@@ -11,11 +11,15 @@ import subprocess
 import sys
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
+from threading import Event
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
 from baselines.ref_baselines.nastk import run_nastk_copy
+
+_BASE_RUN_NASTK_COPY = run_nastk_copy
 
 DEFAULT_NAS_PREFIXES: Tuple[str, ...] = ("/mnt/bn/",)
 DEFAULT_LOCAL_CKPT_DIR = "/tmp/actionsketch_ckpt_cache"
@@ -99,6 +103,43 @@ class CkptStageError(RuntimeError):
 
 class _CkptCapacityError(CkptStageError):
     pass
+
+
+class _NastkTransferError(CkptStageError):
+    pass
+
+
+def _check_stop(stop) -> None:
+    if stop is not None and stop.is_set():
+        raise InterruptedError("Checkpoint staging cancelled")
+
+
+class _CombinedStop:
+    def __init__(self, primary, secondary):
+        self._primary = primary
+        self._secondary = secondary
+
+    def is_set(self) -> bool:
+        return (self._primary is not None and self._primary.is_set()) or self._secondary.is_set()
+
+    def wait(self, timeout=None) -> bool:
+        if self.is_set():
+            return True
+        if self._primary is None:
+            return self._secondary.wait(timeout)
+        deadline = None if timeout is None else time.monotonic() + float(timeout)
+        while True:
+            if self.is_set():
+                return True
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                step = min(0.05, rem)
+            else:
+                step = 0.05
+            if self._secondary.wait(step):
+                return True
 
 
 def _nas_prefixes() -> Tuple[str, ...]:
@@ -479,8 +520,11 @@ def _copy_one_file(
     dst_file: Path,
     expected_sig: Tuple[int, int, int, int, int],
     nastk_bin: Optional[str],
+    *,
+    stop=None,
 ) -> str:
     expected_size = int(expected_sig[2])
+    require_nastk = os.environ.get("ACTIONSKETCH_REQUIRE_NASTK", "0").strip() == "1"
     dst_file.parent.mkdir(parents=True, exist_ok=True)
     tmp_dir = dst_file.parent / f".nastk_tmp_{os.getpid()}_{uuid.uuid4().hex[:8]}"
     tmp_dir.mkdir(parents=True, exist_ok=True)
@@ -492,7 +536,9 @@ def _copy_one_file(
     try:
         if nastk_bin is not None:
             last_err = ""
-            for attempt in range(1, 4):
+            attempts = 3 if require_nastk else 1
+            for attempt in range(1, attempts + 1):
+                _check_stop(stop)
                 if tmp_target.is_dir():
                     shutil.rmtree(tmp_target, ignore_errors=True)
                 elif tmp_target.exists():
@@ -500,45 +546,61 @@ def _copy_one_file(
                 if _stat_sig(src_real) != expected_sig:
                     raise CkptStageError(f"Source checkpoint file mutated before nastk cp: {src_real}")
                 try:
-                    returncode = run_nastk_copy(
-                        [nastk_bin, "cp", str(src_real), str(tmp_dir) + os.sep], timeout_s
-                    )
+                    cmd = [nastk_bin, "cp", str(src_real), str(tmp_dir) + os.sep]
+                    if stop is not None and run_nastk_copy is _BASE_RUN_NASTK_COPY:
+                        returncode = run_nastk_copy(cmd, timeout_s, stop)
+                    else:
+                        returncode = run_nastk_copy(cmd, timeout_s)
                 except (OSError, subprocess.TimeoutExpired) as exc:
                     if isinstance(exc, OSError) and exc.errno in _CACHE_CAPACITY_ERRNOS:
                         raise
+                    if stop is not None and isinstance(exc, InterruptedError):
+                        raise
                     last_err = f"{type(exc).__name__}: {exc}"
-                    if attempt < 3:
-                        time.sleep(float(attempt) * 1.5)
-                    continue
+                    returncode = None
+                _check_stop(stop)
                 if returncode == 0:
                     if tmp_target.is_file() and not tmp_target.is_symlink() and tmp_target.stat().st_size == expected_size:
                         if _stat_sig(src_real) != expected_sig:
                             raise CkptStageError(f"Source checkpoint file mutated during nastk cp: {src_real}")
+                        _check_stop(stop)
                         os.replace(str(tmp_target), str(dst_file))
                         return "nastk cp"
                     last_err = (
                         f"size mismatch or missing target after nastk cp: "
                         f"expected={expected_size}, target={tmp_target}"
                     )
-                else:
+                elif returncode is not None:
                     last_err = f"rc={returncode}"
-                if attempt < 3:
-                    time.sleep(float(attempt) * 1.5)
-            raise CkptStageError(
-                f"nastk cp failed after 3 attempts for {src_real} -> {tmp_target}: {last_err}"
+                if attempt < attempts:
+                    if stop is None:
+                        time.sleep(float(attempt) * 1.5)
+                    else:
+                        stop.wait(float(attempt) * 1.5)
+            if attempts == 1 and _stat_sig(src_real) != expected_sig:
+                raise CkptStageError(f"Source checkpoint file mutated during nastk cp: {src_real}")
+            err_cls = CkptStageError if require_nastk else _NastkTransferError
+            raise err_cls(
+                f"nastk cp failed after {attempts} attempts for {src_real} -> {tmp_target}: {last_err}"
             )
-        if os.environ.get("ACTIONSKETCH_REQUIRE_NASTK", "0").strip() == "1" and is_nas_path(src_real):
+        if require_nastk and is_nas_path(src_real):
             raise CkptStageError(f"ACTIONSKETCH_REQUIRE_NASTK=1 but nastk binary not found for {src_real}")
+        _check_stop(stop)
         if _stat_sig(src_real) != expected_sig:
             raise CkptStageError(f"Source checkpoint file mutated before local copy: {src_real}")
         for attempt in range(3):
+            _check_stop(stop)
             try:
                 shutil.copy2(str(src_real), str(tmp_target))
                 break
             except OSError as exc:
                 if attempt == 2 or exc.errno not in (errno.EIO, errno.ESTALE, errno.ETIMEDOUT, errno.EAGAIN):
                     raise
-                time.sleep(0.5 * (attempt + 1))
+                if stop is None:
+                    time.sleep(0.5 * (attempt + 1))
+                else:
+                    stop.wait(0.5 * (attempt + 1))
+        _check_stop(stop)
         if (not tmp_target.is_file()) or tmp_target.stat().st_size != expected_size:
             raise CkptStageError(f"Local copy size mismatch for {src_real} -> {tmp_target}")
         if _stat_sig(src_real) != expected_sig:
@@ -547,6 +609,9 @@ def _copy_one_file(
         return "local copy"
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+_BASE_COPY_ONE_FILE = _copy_one_file
 
 
 def _touch_last_used(meta_root: Path, key: str) -> None:
@@ -718,17 +783,81 @@ def _stage_into_cache(
         try:
             mounted = os.environ.get("ACTIONSKETCH_PREFER_MOUNT") == "1" and not require_nastk
             nastk_bin = None if mounted else resolve_nastk_bin()
-            methods: set[str] = set()
-            used_nastk = True
+            nastk_failed = Event()
+            abort = Event()
+            on_nas_any = any(is_nas_path(f_real) for _rel, f_real, _d, _i, _sz, _mt, _ct in files)
+            workers = 2 if (on_nas_any and sum(Path(f[0]).suffix == ".safetensors" for f in files) > 1) else 1
+            worker_stop = _CombinedStop(None, abort) if workers > 1 else None
+            pass_stop = (worker_stop is not None) and (_copy_one_file is _BASE_COPY_ONE_FILE)
             t0 = time.monotonic()
-            for rel, f_real, dev, ino, sz, mt, ct in files:
+
+            def _copy_entry(item):
+                rel, f_real, dev, ino, sz, mt, ct = item
                 dst_f = stage_tmp / rel
                 nas = is_nas_path(f_real)
-                use_nastk = nas and (require_nastk or dst_f.suffix not in {".json", ".txt", ".md", ".jinja"})
-                method = _copy_one_file(f_real, dst_f, (dev, ino, sz, mt, ct), nastk_bin if use_nastk else None)
-                methods.add(method)
-                if nas and method != "nastk cp":
-                    used_nastk = False
+                metadata = dst_f.suffix in {".json", ".txt", ".md", ".jinja"} or dst_f.name == ".gitattributes"
+                use_nastk = nas and (require_nastk or not metadata)
+                sig = (dev, ino, sz, mt, ct)
+                opts = {"stop": worker_stop} if pass_stop else {}
+                try:
+                    method = None
+                    if use_nastk and nastk_bin is not None and not nastk_failed.is_set():
+                        try:
+                            method = _copy_one_file(f_real, dst_f, sig, nastk_bin, **opts)
+                        except _NastkTransferError:
+                            _check_stop(worker_stop)
+                            nastk_failed.set()
+                            print(
+                                f"[WARN] [CKPT_STAGE] nastk failed for {dst_f.name}; continuing via mounted filesystem",
+                                flush=True,
+                            )
+                    if method is None:
+                        method = _copy_one_file(f_real, dst_f, sig, None, **opts)
+                    return method, nas
+                except BaseException:
+                    abort.set()
+                    raise
+
+            if workers == 1:
+                results = [_copy_entry(item) for item in files]
+            else:
+                pool = ThreadPoolExecutor(max_workers=workers)
+                futures = []
+                failed = False
+                try:
+                    futures = [pool.submit(_copy_entry, item) for item in files]
+                    results = []
+                    for f in as_completed(futures):
+                        try:
+                            results.append(f.result())
+                        except BaseException:
+                            failed = True
+                            abort.set()
+                            break
+                except BaseException:
+                    abort.set()
+                    raise
+                finally:
+                    pool.shutdown(wait=True, cancel_futures=True)
+                if failed:
+                    non_abort_errs = []
+                    abort_errs = []
+                    for f in futures:
+                        if f.cancelled():
+                            continue
+                        exc = f.exception()
+                        if exc is None:
+                            continue
+                        if isinstance(exc, InterruptedError):
+                            abort_errs.append(exc)
+                        else:
+                            non_abort_errs.append(exc)
+                    if non_abort_errs:
+                        raise non_abort_errs[0]
+                    if abort_errs:
+                        raise abort_errs[0]
+            methods: set[str] = {m for m, _nas in results}
+            used_nastk = all(m == "nastk cp" for m, nas in results if nas)
 
             ready_tmp = meta_root / f".nastk_tmp_ready_{key}_{os.getpid()}.json"
             pin_p = meta_root / f"{key}.in_use.{os.getpid()}"

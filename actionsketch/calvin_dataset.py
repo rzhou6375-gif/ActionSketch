@@ -732,7 +732,7 @@ class PrefetchedCalvinV8Loader:
         rank: int = 0,
         world_size: int = 1,
         seed: int = 2026,
-        prefetch: int = 3,
+        prefetch: Optional[int] = None,
         pin_memory: bool = False,
         cuda_device_idx: Optional[int] = None,
         drop_last: bool = True,
@@ -771,7 +771,11 @@ class PrefetchedCalvinV8Loader:
         self.rank = int(rank)
         self.world_size = int(world_size)
         self.seed = int(seed)
-        self.prefetch = int(prefetch)
+        if prefetch is None:
+            raw_pf = os.environ.get("ACTIONSKETCH_PREFETCH_FACTOR", "").strip() or "8"
+            self.prefetch = max(1, int(raw_pf))
+        else:
+            self.prefetch = max(1, int(prefetch))
         self.pin_memory = bool(pin_memory) and torch.cuda.is_available()
         self.cuda_device_idx = cuda_device_idx
         self.drop_last = bool(drop_last)

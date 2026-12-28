@@ -253,7 +253,7 @@ CLUSTER_SETUP_SOURCED="no"
 _restore_cluster_counts=0
 if [ -f "${CLUSTER_SETUP_ENV}" ]; then
     _gpu_allocation="${NPROC_PER_NODE:-}${ARNOLD_WORKER_GPU:-}${ARNOLD_WORKER_GPU_PER_NODE:-}${LOCAL_WORLD_SIZE:-}"
-    if [ -n "${_EXISTING_INPUTS_TAG}" ] && [ "${RUN_MODE}" = "global" ] && [ -z "${_gpu_allocation}${CUDA_VISIBLE_DEVICES:-}" ]; then
+    if [ "${RUN_MODE}" = "global" ] && [ -z "${_gpu_allocation}${CUDA_VISIBLE_DEVICES:-}" ]; then
         if [ -n "${NUM_GPUS:-}" ]; then
             NPROC_PER_NODE="${NUM_GPUS}"
         elif [ "${CLI_PLAN_ONLY}" != "1" ]; then
@@ -261,7 +261,7 @@ if [ -f "${CLUSTER_SETUP_ENV}" ]; then
             if [ -x "${REPO_DIR}/baselines/.venv_train/bin/python" ]; then
                 _count_python="${REPO_DIR}/baselines/.venv_train/bin/python"
             fi
-            if _cuda_count="$("${_count_python}" -c 'import torch; print(torch.cuda.device_count())' 2>/dev/null)" &&
+            if [ -x "${_count_python}" ] && _cuda_count="$("${_count_python}" -c 'import torch; print(torch.cuda.device_count())' 2>/dev/null)" &&
                [[ "${_cuda_count}" =~ ^[1-9][0-9]*$ ]]; then
                 NPROC_PER_NODE="${_cuda_count}"
             fi
@@ -276,7 +276,7 @@ if [ -f "${CLUSTER_SETUP_ENV}" ]; then
         exit "${_setup_env_rc}"
     fi
     CLUSTER_SETUP_SOURCED="${CLUSTER_SETUP_ENV}"
-    if [ -n "${_EXISTING_INPUTS_TAG}" ] && [ "${RUN_MODE}" = "global" ] && [ -z "${_gpu_allocation}${CUDA_VISIBLE_DEVICES:-}" ] &&
+    if [ "${RUN_MODE}" = "global" ] && [ -z "${_gpu_allocation}${CUDA_VISIBLE_DEVICES:-}" ] &&
        [ "${NPROC_PER_NODE:-}" = "1" ] && [ "${VISIBLE_GPU_COUNT-unset}" = "" ]; then
         unset NPROC_PER_NODE NUM_PROCESS
         _restore_cluster_counts=1
@@ -372,6 +372,12 @@ else
     FALLBACK_HF_PATH="${FALLBACK_HF_PATH:-}"
     ALLOW_FALLBACK_OUTSIDE_GATE="${ALLOW_FALLBACK_OUTSIDE_GATE:-0}"
 fi
+_RUN_TAG_USER_EXPLICIT=0
+if [ -n "${CLI_RUN_TAG:-}" ]; then
+    _RUN_TAG_USER_EXPLICIT=1
+elif [ -n "${RUN_TAG:-}" ] && [ "${_ACTIONSKETCH_DEFAULT_RUN_TAG:-0}" != "1" ]; then
+    _RUN_TAG_USER_EXPLICIT=1
+fi
 RUN_TAG="${RUN_TAG:-h100_main_run}"
 CLEANUP_RAW_PARTS="${CLEANUP_RAW_PARTS:-1}"
 if [ "${OFFLINE_CLUSTER}" = "1" ]; then
@@ -385,6 +391,10 @@ ALLOW_NON_8GPU="${ALLOW_NON_8GPU:-0}"
 CLUSTER_ROLE="${CLUSTER_ROLE:-auto}"
 AUTO_SETUP_UV="${AUTO_SETUP_UV:-0}"
 ALLOW_UNVERIFIED_VENV="${ALLOW_UNVERIFIED_VENV:-0}"
+_STRICT_GIT_SHA_EXPLICIT=0
+if [ -n "${STRICT_GIT_SHA+x}" ]; then
+    _STRICT_GIT_SHA_EXPLICIT=1
+fi
 STRICT_GIT_SHA="${STRICT_GIT_SHA:-1}"
 UPLOAD_PLANNER_WEIGHTS="${UPLOAD_PLANNER_WEIGHTS:-0}"
 _RUN_BASELINES_EXPLICIT=0
@@ -436,9 +446,9 @@ _NODE_RANK_TAG="${ARNOLD_ID:-${MLP_ROLE_INDEX:-${BYTED_NODE_RANK:-${PET_NODE_RAN
 if [ -n "${_NODE_RANK_TAG}" ]; then
     HOST_TAG="${HOST_TAG}_r${_NODE_RANK_TAG}"
 fi
-_BASE_DATA_DIR="${WORK_ROOT}/baselines_data"
+_BASE_DATA_DIR="${BASELINE_DATA_DIR:-${WORK_ROOT}/baselines_data}"
 if [ -n "${_EXISTING_INPUTS_TAG}" ]; then
-    _BASE_DATA_DIR="${_INPUT_ROOT}/baselines_data"
+    _BASE_DATA_DIR="${BASELINE_DATA_DIR:-${_INPUT_ROOT}/baselines_data}"
 fi
 if [ -n "${_RESUME_TAG}" ]; then
     _resume_baselines="${WORK_ROOT}/baselines_work/${RUN_TAG}"
@@ -507,6 +517,40 @@ elif [ -n "${_FRESH_TAG}" ]; then
             exit 2
         fi
         mkdir "${WORK_ROOT}/.fresh-rank-${_fresh_rank}" || { echo "[ERROR] Cannot reserve fresh destination for this rank. Use a new tag." >&2; exit 2; }
+    fi
+else
+    if [ "${_STRICT_GIT_SHA_EXPLICIT}" = "0" ] && [ -d "${WORK_ROOT}/.fresh-layout" ]; then
+        STRICT_GIT_SHA="0"
+    fi
+    _RESUME_BASE_TAG="${CLI_RUN_TAG:-${RUN_TAG:-h100_main_run}}"
+    _RESUME_CONTRACT_F="${WORK_ROOT}/baselines_work/${_RESUME_BASE_TAG}/contract.json"
+    if [ ! -f "${_RESUME_CONTRACT_F}" ] && [ "${_RUN_TAG_USER_EXPLICIT}" = "0" ] && [ -d "${WORK_ROOT}/.fresh-layout" ] && [ -d "${WORK_ROOT}/baselines_work" ]; then
+        _FOUND_CONTRACT_TAGS=()
+        for _cf in "${WORK_ROOT}/baselines_work"/*/contract.json; do
+            [ -f "${_cf}" ] && [ ! -L "${_cf}" ] || continue
+            _FOUND_CONTRACT_TAGS+=("$(basename "$(dirname "${_cf}")")")
+        done
+        if [ "${#_FOUND_CONTRACT_TAGS[@]}" -eq 1 ]; then
+            _RESUME_BASE_TAG="${_FOUND_CONTRACT_TAGS[0]}"
+            RUN_TAG="${_RESUME_BASE_TAG}"
+            export RUN_TAG
+            _RESUME_CONTRACT_F="${WORK_ROOT}/baselines_work/${_RESUME_BASE_TAG}/contract.json"
+        elif [ "${#_FOUND_CONTRACT_TAGS[@]}" -gt 1 ]; then
+            echo "[ERROR] Multiple baseline run tags found under ${WORK_ROOT}/baselines_work (${_FOUND_CONTRACT_TAGS[*]}). Specify RUN_TAG=<tag> to resume." >&2
+            exit 2
+        fi
+    fi
+    if [ -z "${BASELINE_DATA_DIR:-}" ] && [ -f "${_RESUME_CONTRACT_F}" ]; then
+        _RESUME_PY="${PYTHON_BIN:-}"
+        if [ ! -x "${_RESUME_PY}" ] && [ -x "${REPO_DIR}/baselines/.venv_train/bin/python" ]; then
+            _RESUME_PY="${REPO_DIR}/baselines/.venv_train/bin/python"
+        elif [ ! -x "${_RESUME_PY}" ]; then
+            _RESUME_PY="$(command -v python3 2>/dev/null || echo python3)"
+        fi
+        _SAVED_DATA_DIR="$("${_RESUME_PY}" -c "import json, pathlib, sys; d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')); print(d.get('data_dir', '') if isinstance(d, dict) else '')" "${_RESUME_CONTRACT_F}" 2>/dev/null || true)"
+        if [ -n "${_SAVED_DATA_DIR}" ] && [ -d "${_SAVED_DATA_DIR}" ]; then
+            _BASE_DATA_DIR="${_SAVED_DATA_DIR}"
+        fi
     fi
 fi
 mkdir -p "${WORK_ROOT}/logs"
@@ -822,6 +866,16 @@ elif [ -n "${_FRESH_TAG}${_RESUME_TAG:-}" ]; then
     fi
 elif command -v nvidia-smi >/dev/null 2>&1; then
     DETECTED_GPUS="$(nvidia-smi -L 2>/dev/null | wc -l | tr -d '[:space:]' || echo 0)"
+fi
+if [ "${DETECTED_GPUS:-0}" = "0" ] && [ "${_restore_cluster_counts:-0}" = "1" ] && [ "${CLI_PLAN_ONLY:-0}" != "1" ]; then
+    _count_python="${PYTHON_BIN}"
+    if [ -x "${REPO_DIR:-.}/baselines/.venv_train/bin/python" ]; then
+        _count_python="${REPO_DIR:-.}/baselines/.venv_train/bin/python"
+    fi
+    if [ -x "${_count_python}" ] && _cuda_count="$("${_count_python}" -c 'import torch; print(torch.cuda.device_count())' 2>/dev/null)" &&
+       [[ "${_cuda_count}" =~ ^[1-9][0-9]*$ ]]; then
+        DETECTED_GPUS="${_cuda_count}"
+    fi
 fi
 NUM_GPUS="${NUM_GPUS:-${NPROC_PER_NODE:-${DETECTED_GPUS}}}"
 if [ "${_restore_cluster_counts:-0}" = "1" ] && [ "${NUM_GPUS}" -gt 0 ]; then
