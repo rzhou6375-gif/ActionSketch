@@ -1680,9 +1680,26 @@ def _prepare_command_checkpoints(command, env, cancelled, stack):
 
     from ref_baselines import ckpt_io
 
-    stack.enter_context(ckpt_io.launch_checkpoint_pin())
-    prepared = {}
     fallback = []
+    if (command.module == "ref_baselines.train_stage1_slow" and env.get("AS_BASELINE_RELOAD_VLACT")
+            and not env.get("AS_BASELINE_VERIFIED_BACKBONE") and env.get("AS_BASELINE_SOURCE_VLACT")):
+        source = env["AS_BASELINE_SOURCE_VLACT"]
+        key = env["AS_BASELINE_RELOAD_VLACT"]
+        local = ckpt_io.stage_ckpt_for_load(source, allow_direct_fallback=not require_nastk,
+                                           stop=cancelled, expected_file_key=key)
+        if ckpt_io.wave_input_key(source, local) != key:
+            raise RuntimeError("VLAct source changed between Slow and CSDW")
+        if ckpt_io.is_nas_path(local):
+            fallback.append(str(local))
+        env = dict(env, AS_BASELINE_VLACT_CKPT=str(local))
+    temporary = env.get("AS_BASELINE_LOCAL_FAST_TRAIN") == "1" and command.module in (
+        "ref_baselines.cache_builder", "ref_baselines.train_stage2_fast", "ref_baselines.a2c2_adapter",
+        "scripts.diag_parity", "scripts.fit_qfixed",
+    )
+    stack.enter_context(ckpt_io.temporary_checkpoint_inputs() if temporary else ckpt_io.launch_checkpoint_pin())
+    if temporary and command.module == "ref_baselines.a2c2_adapter" and env.get("AS_BASELINE_RESNET18_CKPT"):
+        options += (("--ckpt_path", env["AS_BASELINE_RESNET18_CKPT"]),)
+    prepared = {}
     seen = set()
     for flag, value in options:
         if cancelled.is_set():
