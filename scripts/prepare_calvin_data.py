@@ -241,6 +241,14 @@ def _is_already_complete(out_dir: Path, validate_strict_stats: bool) -> bool:
             return False
         if int(bin_p.stat().st_size) != int(s3_man["n_unique_frames"]) * FRAME_BYTES:
             return False
+        if os.environ.get("ACTIONSKETCH_TRAIN_ONLY_NO_EGL") == "1" and os.environ.get("ACTIONSKETCH_FAST_VERIFY", "1") == "1":
+            slots = np.load(slots_p, mmap_mode="r", allow_pickle=False)
+            if slots.ndim != 1 or slots.size < int(s3_man["n_unique_frames"]):
+                return False
+            if pq.read_metadata(str(win_p)).num_rows != int(s3_man["n_total_windows"]):
+                return False
+            with pa.memory_map(str(par_p), "r") as source:
+                return ipc.open_file(source).num_record_batches > 0
         if s3_man.get("windows_parquet_sha256") != sha256_file(win_p):
             return False
         if s3_man.get("frame_slots_sha256") != sha256_file(slots_p):

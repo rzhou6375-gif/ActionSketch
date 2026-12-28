@@ -2576,7 +2576,12 @@ def main() -> None:
             ho_res["schema_sha256"] = SCHEMA_SHA256_V8
             ho_res["af_weights_sha256"] = af_weights_sha256
             ho_res["af_checkpoint_file_sha256"] = af_checkpoint_file_sha256
-            ho_res["trained_file_sha256"] = {cp.name: _sha256_file_stream(cp) for _, cp in saved_ckpts}
+            ho_res["trained_file_sha256"] = {}
+            ho_res["trained_file_stat"] = {}
+            for _, cp in saved_ckpts:
+                info = cp.stat()
+                ho_res["trained_file_sha256"][cp.name] = _sha256_file_stream(cp)
+                ho_res["trained_file_stat"][cp.name] = [info.st_size, info.st_mtime_ns]
             ho_res["af_ode_contract"] = af_ode_contract
             ho_res["use_proprio_width"] = bool(args.use_proprio_width)
             ho_res["alpha_aug_mode"] = str(args.alpha_aug_mode)

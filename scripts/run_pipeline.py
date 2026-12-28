@@ -2905,6 +2905,30 @@ def _copy_verified_atomically(source: Path, dest: Path, expected: str) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def _gripper_delivery_files(paths, summary, ancestor, *, just_trained):
+    digests, stats = {}, {}
+    if just_trained and os.environ.get("ACTIONSKETCH_FAST_VERIFY", "1") == "1":
+        try:
+            record = json.loads(summary.read_text(encoding="utf-8"))
+            if (isinstance(record, dict) and record.get("af_checkpoint_file_sha256") == ancestor
+                    and isinstance(record.get("trained_file_sha256"), dict)
+                    and isinstance(record.get("trained_file_stat"), dict)):
+                digests, stats = record["trained_file_sha256"], record["trained_file_stat"]
+        except (OSError, ValueError):
+            pass
+    files = []
+    for cp in paths:
+        digest = digests.get(cp.name)
+        if _is_valid_sha256(digest):
+            info = cp.stat()
+            if info.st_size <= 0 or stats.get(cp.name) != [info.st_size, info.st_mtime_ns]:
+                digest = None
+        else:
+            digest = None
+        files.append({"name": cp.name, "path": str(cp), "sha256": digest or sha256_file(cp)})
+    return files
+
+
 def _verified_g_files(paths: Sequence[Path], expected: dict) -> bool:
     if not paths or not isinstance(expected, dict) or len(paths) != len(expected):
         return False
@@ -10433,10 +10457,10 @@ class ActionSketchH100Pipeline:
                     "p0p5_cfg": dict(p_cfg),
                     "train_world_size": int(self.slot_size),
                     "expected_save_steps": list(expected_save_steps),
-                    "checkpoints": [
-                        {"name": cp.name, "path": str(cp), "sha256": sha256_file(cp)}
-                        for cp in exp_ckpts_c
-                    ],
+                    "checkpoints": _gripper_delivery_files(
+                        exp_ckpts_c, g_sum_c, str(cand["ckpt_sha256"]),
+                        just_trained=any(job["job_id"] == f"s5_train_gripper_{cname}" for job in grip_jobs),
+                    ),
                 }
             self.state["stage5_train_only_grippers"] = trained_grippers
             def _rel_to_work(path_str: str) -> str:
@@ -11794,7 +11818,7 @@ class ActionSketchH100Pipeline:
             pc_dir_s2 = Path(str(s2.get("planner_cache_dir", "")))
             ttok_p_s2 = Path(str(s2.get("ttok_path", "")))
             ttok_sha_s2 = str(s2.get("ttok_file_sha256", ""))
-            if (not pc_dir_s2.is_dir()) or (not ttok_p_s2.is_file()) or (not _is_valid_sha256(ttok_sha_s2)) or sha256_file(ttok_p_s2) != ttok_sha_s2:
+            if (not pc_dir_s2.is_dir()) or (not ttok_p_s2.is_file()) or not _is_valid_sha256(ttok_sha_s2):
                 raise RuntimeError(f"Cannot run stage {stage_num}: Stage 2 planner_cache_dir or ttok_frozen.pt missing/SHA mismatch!")
             exp_win_p = int(self.state.get("stage0", {}).get("n_total_windows", 0) or 0)
             has_any_s2_manifest = (
@@ -11803,9 +11827,17 @@ class ActionSketchH100Pipeline:
                 or (self.runs_dir / "stage2_ttok" / "uD_cache_calvin" / "uD_cache_manifest.json").is_file()
             )
             if exp_win_p > 0 and has_any_s2_manifest:
-                _, _, _, live_s2_fp = self._validate_stage2_artifacts_strict(exp_win_p, s0_fp, str(s1_sha or ""))
+                _, live_ttok, _, live_s2_fp = self._validate_stage2_artifacts_strict(exp_win_p, s0_fp, str(s1_sha or ""))
+                if ttok_p_s2.resolve() == (self.runs_dir / "stage2_ttok" / "ttok_frozen.pt").resolve():
+                    actual_ttok_sha = live_ttok["ttok_file_sha256"]
+                else:
+                    actual_ttok_sha = sha256_file(ttok_p_s2)
                 if live_s2_fp != s2.get("stage2_fingerprint"):
                     raise RuntimeError(f"Cannot run stage {stage_num}: Stage 2 artifacts on disk disagree with stage2_fingerprint!")
+            else:
+                actual_ttok_sha = sha256_file(ttok_p_s2)
+            if actual_ttok_sha != ttok_sha_s2:
+                raise RuntimeError(f"Cannot run stage {stage_num}: Stage 2 ttok_frozen.pt SHA mismatch!")
         if stage_num >= 4:
             s3 = self.state.get("stage3", {})
             if self._is_train_only_no_egl() and bool(s3.get("deferred_eval")):

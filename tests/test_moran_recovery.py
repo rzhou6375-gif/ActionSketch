@@ -237,6 +237,34 @@ def test_completed_g_child_survives_controller_interruption(tmp_path):
     assert not p._g_writer_record(summary, "a"*64, steps, 8, ode, files)
 
 
+def test_gripper_delivery_reuses_only_new_matching_files(tmp_path, monkeypatch):
+    path = tmp_path / "step.pt"
+    path.write_bytes(b"trained")
+    info = path.stat()
+    sha = p.sha256_file(path)
+    summary = tmp_path / "summary.json"
+    summary.write_text(json.dumps(dict(
+        trained_file_sha256={path.name: sha}, af_checkpoint_file_sha256="a" * 64,
+        trained_file_stat={path.name: [info.st_size, info.st_mtime_ns]},
+    )))
+    monkeypatch.setenv("ACTIONSKETCH_FAST_VERIFY", "1")
+    monkeypatch.setattr(p, "sha256_file", lambda _: "rechecked")
+
+    def delivery(parent="a", new=True):
+        return p._gripper_delivery_files([path], summary, parent * 64, just_trained=new)[0]["sha256"]
+
+    assert delivery() == sha
+    assert delivery("b") == delivery(new=False) == "rechecked"
+    monkeypatch.setenv("ACTIONSKETCH_FAST_VERIFY", "0")
+    assert delivery() == "rechecked"
+    monkeypatch.setenv("ACTIONSKETCH_FAST_VERIFY", "1")
+    path.write_bytes(b"different size")
+    assert delivery() == "rechecked"
+    for malformed in ("{", "[]", '{"trained_file_stat":null}'):
+        summary.write_text(malformed)
+        assert delivery() == "rechecked"
+
+
 def test_dual_training_selector_and_commands():
     source = (ROOT / "scripts/run_pipeline.py").read_text(encoding="utf-8")
     tree = ast.parse(source)
