@@ -30,17 +30,12 @@ import urllib.parse
 import urllib.request
 import uuid
 
-try:
-    import fcntl
-except ImportError:
-    fcntl = None
-
 import numpy as np
 
 _SOURCE_ROOT = str(Path(__file__).resolve().parents[1])
 if _SOURCE_ROOT not in sys.path:
     sys.path.insert(0, _SOURCE_ROOT)
-from as_shared_guard import shared_guard
+from as_shared_guard import shared_guard, sync_fd
 
 
 _T = TypeVar("_T")
@@ -2567,13 +2562,13 @@ def _verify_af_ckpt_integrity(
     eff_repo = repo_dir if repo_dir is not None else Path(__file__).resolve().parent.parent
     if (eff_repo / "actionsketch").is_dir() and str(eff_repo) not in sys.path:
         sys.path.insert(0, str(eff_repo))
-    from actionsketch.ckpt_io import CkptStageError, stage_ckpt_for_load
+    from actionsketch.ckpt_io import CkptStageError, checkpoint_mmap_enabled, stage_ckpt_for_load
 
     load_p = stage_ckpt_for_load(ckpt_path)
     try:
         import torch
 
-        ck = torch.load(str(load_p), map_location="cpu", weights_only=False)
+        ck = torch.load(str(load_p), map_location="cpu", weights_only=False, mmap=checkpoint_mmap_enabled(load_p))
         if not isinstance(ck, dict):
             return False
         for req_k in ("model", "ema", "optimizer", "rng_ranks", "cfg", "step"):
@@ -3287,7 +3282,6 @@ class ActionSketchH100Pipeline:
         self.q_workers = self.cluster_dir / "workers"
         self.state_path = self.work_dir / "pipeline_state.json"
         self.status_md_path = self.work_dir / "STATUS.md"
-        self._lock_fh: Optional[Any] = None
         self.host_tag = str(getattr(args, "host_tag_override", "") or "").strip() or _host_tag()
         self.worker_node_id = f"{self.host_tag}_p{os.getpid()}_{uuid.uuid4().hex[:6]}"
         self.is_helper: bool = False
@@ -3427,8 +3421,9 @@ class ActionSketchH100Pipeline:
         try:
             fd = os.open(str(tmp_p), os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o644)
             try:
-                os.write(fd, payload)
-                os.fsync(fd)
+                if os.write(fd, payload) != len(payload):
+                    raise OSError(errno.EIO, "Short primary claim write")
+                sync_fd(fd)
             finally:
                 os.close(fd)
             try:
@@ -3440,8 +3435,9 @@ class ActionSketchH100Pipeline:
                 try:
                     fd2 = os.open(str(claim_p), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
                     try:
-                        os.write(fd2, payload)
-                        os.fsync(fd2)
+                        if os.write(fd2, payload) != len(payload):
+                            raise OSError(errno.EIO, "Short primary claim write")
+                        sync_fd(fd2)
                     finally:
                         os.close(fd2)
                     return True
@@ -3451,13 +3447,13 @@ class ActionSketchH100Pipeline:
             tmp_p.unlink(missing_ok=True)
 
     @contextlib.contextmanager
-    def _primary_takeover_flock(self, *, exclusive: bool = True):
-        if fcntl is None or (not isinstance(self.cluster_dir, Path)) or (not hasattr(os, "open")):
+    def _primary_takeover_guard(self, *, exclusive: bool = True):
+        if not isinstance(self.cluster_dir, Path):
             yield
             return
-        flock_p = self.cluster_dir / "primary.takeover.flock"
+        guard_path = self.cluster_dir / "primary.takeover"
         self.cluster_dir.mkdir(parents=True, exist_ok=True)
-        with shared_guard(flock_p, shared=not exclusive, backend=fcntl):
+        with shared_guard(guard_path):
             yield
 
     def _max_primary_epoch(self, *, raise_on_io: bool = False) -> int:
@@ -3573,25 +3569,6 @@ class ActionSketchH100Pipeline:
         if self._attempt_uuid and not re.fullmatch(r"[0-9a-f]{32}", self._attempt_uuid):
             raise ValueError("ACTIONSKETCH_ATTEMPT_UUID must be a fresh 32-character lowercase hex UUID shared by this launch")
 
-        reserved = os.environ.get("ACTIONSKETCH_RESERVED_WORK_ROOT") == str(self.work_dir)
-        if cluster_role != "helper" and not reserved:
-            work_id = hashlib.sha256(str(self.work_dir).encode()).hexdigest()[:20]
-            host_lock_p = Path("/tmp" if os.name == "posix" else self.work_dir) / f".pipeline_host_{self.host_tag}_{work_id}.lock"
-            fh = host_lock_p.open("a+", encoding="utf-8")
-            if fcntl is not None:
-                try:
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                except OSError as exc:
-                    fh.close()
-                    raise RuntimeError(
-                        f"Another pipeline runner on host {self.host_tag} already holds {host_lock_p}! Refusing concurrent execution."
-                    ) from exc
-            fh.seek(0)
-            fh.truncate()
-            fh.write(f"pid={os.getpid()} host={self.host_tag} utc={_utc_now()}\n")
-            fh.flush()
-            self._lock_fh = fh
-
         if cluster_role == "helper":
             self.is_helper = True
             print(
@@ -3617,7 +3594,7 @@ class ActionSketchH100Pipeline:
                 claim_doc_init["attempt_uuid"] = self._attempt_uuid
             payload = json.dumps(claim_doc_init).encode("utf-8")
             init_won = False
-            with self._primary_takeover_flock(exclusive=True):
+            with self._primary_takeover_guard(exclusive=True):
                 if not claim_p.is_file():
                     next_ep = self._max_primary_epoch() + 1
                     claim_doc_ep = dict(claim_doc_init, epoch=next_ep)
@@ -3848,8 +3825,8 @@ class ActionSketchH100Pipeline:
         lock_acquired_ts = 0.0
         owner_recorded = False
         takeover_guard = None
-        if real_fs and globals().get("fcntl") is not None:
-            takeover_guard = self._primary_takeover_flock(exclusive=True)
+        if real_fs:
+            takeover_guard = self._primary_takeover_guard(exclusive=True)
             try:
                 takeover_guard.__enter__()
             except OSError:
@@ -4096,7 +4073,7 @@ class ActionSketchH100Pipeline:
                 takeover_guard.__exit__(None, None, None)
 
     def _init_primary_cluster_queue(self) -> None:
-        with self._primary_takeover_flock(exclusive=True):
+        with self._primary_takeover_guard(exclusive=True):
             self._assert_still_primary()
             for qd in (self.q_pending, self.q_claimed, self.q_done):
                 for p in qd.glob("*"):
@@ -4132,7 +4109,7 @@ class ActionSketchH100Pipeline:
         self._primary_hb_thread.start()
 
     def _write_primary_heartbeat(self) -> None:
-        with self._primary_takeover_flock(exclusive=False):
+        with self._primary_takeover_guard(exclusive=False):
             self._assert_still_primary()
             atomic_write_json(
                 self.cluster_dir / "primary_heartbeat.json",
@@ -4153,19 +4130,19 @@ class ActionSketchH100Pipeline:
                 pass
 
     @contextlib.contextmanager
-    def _job_commit_flock(self, job_id: str):
+    def _job_commit_guard(self, job_id: str):
         base_d = getattr(self, "cluster_dir", None)
         if not isinstance(base_d, Path):
             q_c = getattr(self, "q_claimed", None)
             base_d = q_c.parent if isinstance(q_c, Path) else None
-        if fcntl is None or (not isinstance(base_d, Path)):
+        if not isinstance(base_d, Path):
             yield
             return
         lock_dir = base_d / "commit_locks"
         safe_jid = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(job_id))[:80]
-        lock_p = lock_dir / f"commit_{safe_jid}.flock"
+        lock_p = lock_dir / f"commit_{safe_jid}"
         lock_dir.mkdir(parents=True, exist_ok=True)
-        with shared_guard(lock_p, backend=fcntl):
+        with shared_guard(lock_p):
             yield
 
     def _is_shared_train_job(self, job_doc: Dict[str, Any]) -> bool:
@@ -4255,7 +4232,7 @@ class ActionSketchH100Pipeline:
             claim_p = self.cluster_dir / "primary.claim"
             hb_p = self.cluster_dir / "primary_heartbeat.json"
             try:
-                with self._primary_takeover_flock(exclusive=True):
+                with self._primary_takeover_guard(exclusive=True):
                     cur_ep = int(getattr(self, "_primary_epoch", 0) or 0)
                     no_newer_ep = (cur_ep == 0) or (self._max_primary_epoch() <= cur_ep)
                     if no_newer_ep and claim_p.is_file():
@@ -4266,17 +4243,6 @@ class ActionSketchH100Pipeline:
             except Exception:
                 pass
             self._owns_primary_claim = False
-        if self._lock_fh is not None:
-            try:
-                if fcntl is not None:
-                    fcntl.flock(self._lock_fh.fileno(), fcntl.LOCK_UN)
-            except Exception:
-                pass
-            try:
-                self._lock_fh.close()
-            except Exception:
-                pass
-            self._lock_fh = None
 
     def _get_repo_git_sha(self) -> str:
         return _repo_git_sha(self.repo_dir)
@@ -5141,7 +5107,7 @@ class ActionSketchH100Pipeline:
                         proc_registry=(self._active_child_procs_lock, self._active_child_procs),
                     )
                     if staged_eval_dir is not None:
-                        with self._primary_takeover_flock(exclusive=False), self._job_commit_flock(job_id):
+                        with self._primary_takeover_guard(exclusive=False), self._job_commit_guard(job_id):
                             if not _can_continue():
                                 raise JobCancelledError(f"[{stage_label}] Claim revoked before committing staged eval output.")
                             ev_p = Path(cleanup_eval_dir)
@@ -5351,7 +5317,7 @@ class ActionSketchH100Pipeline:
         done_p = self.q_done / f"{sid_tag}.{job_id}.a{attempt_id}.json"
         published = False
         for pub_try in range(3):
-            with self._job_commit_flock(job_id):
+            with self._job_commit_guard(job_id):
                 if not _still_owns_claim():
                     break
                 try:
@@ -5364,7 +5330,7 @@ class ActionSketchH100Pipeline:
                     pass
             if pub_try < 2:
                 time.sleep(0.5)
-        with self._job_commit_flock(job_id):
+        with self._job_commit_guard(job_id):
             owned = _still_owns_claim()
             if published and owned:
                 try:
@@ -5436,7 +5402,7 @@ class ActionSketchH100Pipeline:
             return _matches(durable, sid, epoch, expected_job) and epoch == self._max_primary_epoch(raise_on_io=True)
 
         def _can_bind(sid, claim, heartbeat):
-            with self._primary_takeover_flock(exclusive=False):
+            with self._primary_takeover_guard(exclusive=False):
                 holder = json.loads(claim_p.read_text(encoding="utf-8"))
                 epoch = claim.get("epoch")
                 job = my_alloc_job or claim.get("job_id", "")
@@ -5460,7 +5426,7 @@ class ActionSketchH100Pipeline:
                 try:
                     if not sig_p.is_file():
                         continue
-                    with self._primary_takeover_flock(exclusive=False):
+                    with self._primary_takeover_guard(exclusive=False):
                         with sig_p.open(encoding="utf-8") as stream:
                             s_doc = json.load(stream)
                             sig_stat = os.fstat(stream.fileno())
@@ -6069,7 +6035,7 @@ class ActionSketchH100Pipeline:
                                 try:
                                     with contextlib.ExitStack() as _ulk_st:
                                         for _m_id in sorted(set(matched_aids)):
-                                            _ulk_st.enter_context(self._job_commit_flock(_m_id))
+                                            _ulk_st.enter_context(self._job_commit_guard(_m_id))
                                         if any(_has_current_done(m_aid) for m_aid in matched_aids):
                                             continue
                                         if any(self._is_shared_train_job(active_jobs[m_aid]) for m_aid in matched_aids):
@@ -6154,7 +6120,7 @@ class ActionSketchH100Pipeline:
                     if idle_s > float(self._stale_claim_timeout_s):
                         reclaims = int(active_jobs[cid].get("reclaims", 0))
                         try:
-                            with self._job_commit_flock(cid):
+                            with self._job_commit_guard(cid):
                                 if _has_current_done(cid):
                                     continue
                                 if self._is_shared_train_job(active_jobs[cid]):
@@ -8203,7 +8169,11 @@ class ActionSketchH100Pipeline:
             fp_pc = planner_cache_dir / req_fn
             if (not _is_valid_sha256(exp_fsha)) or (not fp_pc.is_file()):
                 raise ValueError(f"planner_cache missing/invalid file or SHA entry for {req_fn}: {fp_pc}")
-            actual_fsha = str(exp_fsha) if fast_cache and fp_pc.stat().st_size >= 64 << 20 else sha256_file(fp_pc)
+            size = fp_pc.stat().st_size
+            recorded_size = pc_doc.get("file_sizes", {}).get(req_fn)
+            if size <= 0 or (recorded_size is not None and recorded_size != size):
+                raise ValueError(f"Invalid planner cache size for {req_fn}")
+            actual_fsha = str(exp_fsha) if fast_cache and (recorded_size == size or size >= 64 << 20) else sha256_file(fp_pc)
             if actual_fsha != str(exp_fsha):
                 raise ValueError(f"planner_cache payload SHA mismatch for {req_fn}: {actual_fsha} != {exp_fsha}")
             pc_verified_shas[req_fn] = actual_fsha
@@ -11758,7 +11728,7 @@ class ActionSketchH100Pipeline:
             return
         if self.state.get("pending_uploads") or self.state.get("blocked_missing_uploads"):
             return
-        with self._primary_takeover_flock(exclusive=False):
+        with self._primary_takeover_guard(exclusive=False):
             self._assert_still_primary()
             if not win_g_ckpt.is_file():
                 return
@@ -11905,7 +11875,7 @@ class ActionSketchH100Pipeline:
         if self.is_helper:
             return
         fname = "PIPELINE_DONE.json" if ok else "PIPELINE_FAILED.json"
-        with self._primary_takeover_flock(exclusive=False):
+        with self._primary_takeover_guard(exclusive=False):
             self._assert_still_primary()
             payload = {
                 "session_id": self.session_id,

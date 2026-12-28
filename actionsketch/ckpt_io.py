@@ -8,16 +8,12 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
-
-try:
-    import fcntl
-except ImportError:
-    fcntl = None
 
 DEFAULT_NAS_PREFIXES: Tuple[str, ...] = ("/mnt/bn/",)
 DEFAULT_LOCAL_CKPT_DIR = "/tmp/actionsketch_ckpt_cache"
@@ -232,75 +228,38 @@ def _lock_timeout_s() -> float:
 @contextmanager
 def _key_lock(lock_path: Path, *, nonblocking: bool = False) -> Iterator[bool]:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    if fcntl is not None:
-        fh = lock_path.open("a+", encoding="utf-8")
-        acquired = False
-        try:
-            if nonblocking:
-                try:
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    acquired = True
-                except OSError:
-                    acquired = False
-                yield acquired
-                return
-            t0 = time.monotonic()
-            timeout_s = _lock_timeout_s()
-            while True:
-                try:
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    acquired = True
-                    break
-                except OSError:
-                    if time.monotonic() - t0 > timeout_s:
-                        raise CkptStageError(f"Timed out after {timeout_s:.0f}s waiting for local staging lock {lock_path}")
-                    time.sleep(0.05)
-            yield True
-        finally:
-            try:
-                if acquired:
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-            finally:
-                fh.close()
-        return
-
-    lock_dir = lock_path.with_suffix(".lockdir")
-    acquired = False
-    if nonblocking:
-        try:
-            os.mkdir(str(lock_dir))
-            acquired = True
-        except FileExistsError:
-            acquired = False
-        try:
-            yield acquired
-        finally:
-            if acquired:
-                try:
-                    os.rmdir(str(lock_dir))
-                except OSError:
-                    pass
-        return
-
-    t0 = time.monotonic()
     timeout_s = _lock_timeout_s()
-    while True:
-        try:
-            os.mkdir(str(lock_dir))
-            acquired = True
-            break
-        except FileExistsError:
-            if time.monotonic() - t0 > timeout_s:
-                raise CkptStageError(f"Timed out after {timeout_s:.0f}s waiting for local staging lock {lock_dir}")
-            time.sleep(0.05)
+    import socket
+
+    local = sys.platform.startswith("linux")
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) if local else None
+    marker = lock_path.with_suffix(".lockdir")
+    t0 = time.monotonic()
+    acquired = False
     try:
+        while True:
+            try:
+                if sock is None:
+                    marker.mkdir()
+                else:
+                    sock.bind(b"\0ckpt-" + hashlib.sha256(os.fsencode(lock_path.resolve())).hexdigest().encode())
+                acquired = True
+                break
+            except OSError as exc:
+                if exc.errno != (errno.EADDRINUSE if local else errno.EEXIST):
+                    raise
+                if nonblocking:
+                    yield False
+                    return
+                if time.monotonic() - t0 > timeout_s:
+                    raise CkptStageError(f"Timed out after {timeout_s:.0f}s waiting for local staging lock {lock_path}")
+                time.sleep(0.05)
         yield True
     finally:
-        if acquired:
-            try:
-                os.rmdir(str(lock_dir))
-            except OSError:
-                pass
+        if sock is not None:
+            sock.close()
+        elif acquired:
+            marker.rmdir()
 
 
 def _dir_size_bytes(p: Path) -> int:

@@ -38,7 +38,6 @@ os.makedirs(os.environ["TORCHINDUCTOR_CACHE_DIR"], exist_ok=True)
 
 import argparse
 import datetime
-import hashlib
 import io
 import json
 import math
@@ -79,15 +78,8 @@ from actionsketch.schema import (
     decode_b1_from_action_logits_fp64,
 )
 from actionsketch.ckpt_io import fast_verify_enabled
-from planner.calvin_common import load_calvin_abc_stats, verify_ft_export
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(8 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+from actionsketch.planner_cache_io import PLANNER_CACHE_FILES, verify_planner_cache
+from planner.calvin_common import load_calvin_abc_stats, sha256_file, verify_ft_export
 
 
 @torch.no_grad()
@@ -281,14 +273,6 @@ def main() -> None:
             )
             if live_manifest != frontend_manifest:
                 raise ValueError("Live frontend artifacts differ from rank-0 verification")
-        req_files = (
-            "filled_mask.npy",
-            "row_sig_u64.npy",
-            "arg_bins6.npy",
-            "g_D_hard.npy",
-            "p_open.npy",
-            "wte_weight.pt",
-        )
         store = CalvinStage3FlatStore(
             calvin_stats_path=args.calvin_stats_path,
             holdout_json_path=holdout_path,
@@ -297,19 +281,16 @@ def main() -> None:
 
         bsz_cfg = int(args.batch_size)
         use_compile = (not bool(args.no_compile)) and (not bool(args.deterministic))
-        calvin_stats_sha = _sha256_file(args.calvin_stats_path)
+        calvin_stats_sha = frontend_manifest["stats_file"]["sha256"]
         skip_flag = [False]
-        if rank == 0 and manifest_p.is_file() and all((out_dir / fn).is_file() for fn in req_files):
+        if rank == 0 and manifest_p.is_file():
             try:
                 existing = json.loads(manifest_p.read_text(encoding="utf-8"))
             except Exception:
                 existing = {}
-            ex_shas = existing.get("file_sha256")
-            files_sha_ok = isinstance(ex_shas, dict) and all(
-                ex_shas.get(fn) == _sha256_file(out_dir / fn) for fn in req_files
-            )
             if (
-                existing.get("parity_verified_exact_zero") is True
+                isinstance(existing, dict)
+                and existing.get("parity_verified_exact_zero") is True
                 and existing.get("n_windows") == n_rows
                 and existing.get("frontend_manifest") == frontend_manifest
                 and existing.get("calvin_stats_sha256") == calvin_stats_sha
@@ -320,10 +301,14 @@ def main() -> None:
                 and isinstance(existing.get("full_action_stats"), dict)
                 and existing["full_action_stats"].get("scope") == "full_100pct"
                 and existing["full_action_stats"].get("n_windows") == n_rows
-                and files_sha_ok
             ):
-                print(f"[PlannerCache] Found verified cache at {out_dir}, skipping.", flush=True)
-                skip_flag[0] = True
+                try:
+                    verify_planner_cache(out_dir, existing, n_rows)
+                except (EOFError, FileNotFoundError, ValueError) as exc:
+                    print(f"[PlannerCache] Rebuilding invalid cache: {exc}", flush=True)
+                else:
+                    print(f"[PlannerCache] Found verified cache at {out_dir}, skipping.", flush=True)
+                    skip_flag[0] = True
         dist.broadcast_object_list(skip_flag, src=0)
         if skip_flag[0]:
             dist.barrier()
@@ -487,7 +472,7 @@ def main() -> None:
             if any(v != 0.0 for v in max_diffs.values()):
                 raise RuntimeError(f"Planner cache failed exact 0.0 live parity check: max_diffs={max_diffs}")
 
-            file_shas = {fn: _sha256_file(out_dir / fn) for fn in req_files}
+            file_shas = {fn: sha256_file(out_dir / fn) for fn in PLANNER_CACHE_FILES}
             final_manifest = {
                 "n_windows": n_rows,
                 "batch_size": bsz_cfg,
@@ -503,6 +488,7 @@ def main() -> None:
                 "row_sig_sha256": file_shas["row_sig_u64.npy"],
                 "wte_weight_sha256": file_shas["wte_weight.pt"],
                 "file_sha256": file_shas,
+                "file_sizes": {fn: (out_dir / fn).stat().st_size for fn in PLANNER_CACHE_FILES},
                 "wall_s": round(time.perf_counter() - t0, 2),
             }
             tmp_man = out_dir / ".cache_manifest.json.tmp"

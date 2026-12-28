@@ -61,6 +61,7 @@ from actionsketch.eval_utils import DEFAULT_MAGVIT_DIR, load_local_magvit
 from actionsketch.frontends import enforce_no_tf32
 from mmadavla.data.utils import image_transform
 from mmadavla.image_layout import merge_multiview_rgb
+from as_shared_guard import sync_fd
 from planner.calvin_common import atomic_write_json, load_calvin_abc_stats, sha256_file
 
 
@@ -393,11 +394,11 @@ def main() -> None:
                             flush=True,
                         )
             if has_pwrite:
-                os.fsync(bin_fd)
+                sync_fd(bin_fd)
             else:
                 assert bin_fh is not None
                 bin_fh.flush()
-                os.fsync(bin_fh.fileno())
+                sync_fd(bin_fh.fileno())
         finally:
             if has_pwrite and bin_fd >= 0:
                 os.close(bin_fd)

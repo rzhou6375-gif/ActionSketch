@@ -136,28 +136,23 @@ def _compute_store_inputs_fingerprint(store: CalvinV8TripleStore, *, include_uD_
         fp["uD_manifest"] = json.loads(json.dumps(store.uD_manifest, sort_keys=True))
     if hasattr(store, "ref_manifest"):
         fp["ref_manifest"] = json.loads(json.dumps(store.ref_manifest, sort_keys=True))
+    from actionsketch.ckpt_io import fast_verify_enabled, is_sha256_digest
+    from actionsketch.planner_cache_io import verify_planner_cache
+
     ref_dir = getattr(store, "ref_cache_dir", None)
     if ref_dir is not None:
-        from actionsketch.ckpt_io import stage_ckpt_for_load
-
-        ref_p = Path(ref_dir)
-        ref_hashes: Dict[str, str] = {}
-        for fn in ("arg_bins6.npy", "g_D_hard.npy", "p_open.npy", "row_sig_u64.npy", "wte_weight.pt", "filled_mask.npy"):
-            p = ref_p / fn
-            if not p.is_file():
-                raise FileNotFoundError(f"Required Planner ref file missing: {p}")
-            read_p = stage_ckpt_for_load(p) if fn.endswith(".pt") else p
-            ref_hashes[fn] = _sha256_file_stream(read_p)
-        fp["ref_files_sha256"] = ref_hashes
+        fp["ref_files_sha256"] = verify_planner_cache(
+            Path(ref_dir), store.ref_manifest, len(store.base.win_cache_row_idx),
+            check_files=not fast_verify_enabled(),
+        )
     ud_dir = getattr(store, "uD_cache_dir", None)
     if ud_dir is not None:
         ud_p = Path(ud_dir) / "u_D.npy"
-        if not ud_p.is_file():
-            raise FileNotFoundError(f"Required u_D.npy missing: {ud_p}")
         sz = int(ud_p.stat().st_size)
         fp["u_D_size"] = sz
         if include_uD_full_sha:
-            fp["u_D_full_sha256"] = _sha256_file_stream(ud_p)
+            digest = fp["uD_manifest"].get("u_D_sha256")
+            fp["u_D_full_sha256"] = digest if fast_verify_enabled() and is_sha256_digest(digest) else _sha256_file_stream(ud_p)
     return fp
 
 

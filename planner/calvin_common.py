@@ -12,6 +12,8 @@ import uuid
 
 import numpy as np
 
+from as_shared_guard import sync_fd
+
 VISUAL_OFFSET = 126349
 VISION_BINS = 8192
 ACTION_OFFSET = 134541
@@ -70,7 +72,7 @@ def fsync_dir(path: Path) -> None:
         return
     fd = os.open(str(path), os.O_RDONLY)
     try:
-        os.fsync(fd)
+        sync_fd(fd, readonly=True)
     finally:
         os.close(fd)
 
@@ -82,7 +84,7 @@ def atomic_write_json(path: Path, payload: dict) -> None:
     with tmp.open("w", encoding="utf-8") as f:
         f.write(data)
         f.flush()
-        os.fsync(f.fileno())
+        sync_fd(f.fileno())
     os.replace(tmp, path)
     fsync_dir(path.parent)
 
@@ -282,7 +284,11 @@ def validate_calvin_cache(
     if require_shard_sha_verified and not bool(receipt.get("all_shard_sha256_verified", False)):
         raise ValueError("Refusing CALVIN cache built with --skip-shard-sha for formal training!")
     if expected_common_sha is not None and receipt.get("calvin_ft_common_sha256") != expected_common_sha:
-        raise ValueError("Cache was built with a different calvin_common.py version; rebuild cache!")
+        from actionsketch.planner_cache_io import compatible_calvin_cache_source
+
+        if not compatible_calvin_cache_source(receipt.get("calvin_ft_common_sha256"), expected_common_sha):
+            raise ValueError("Cache was built with a different calvin_common.py version; rebuild cache!")
+        print("[CACHE] Reusing CALVIN cache from the preceding I/O-only source version", flush=True)
     if expected_prompt_budget_sha is not None and receipt.get("prompt_budget_sha256") != expected_prompt_budget_sha:
         raise ValueError("Cache was built with a different or missing prompt_budget.py version; rebuild cache!")
 

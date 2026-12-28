@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export HDF5_USE_FILE_LOCKING="${HDF5_USE_FILE_LOCKING:-FALSE}"
 
 LAUNCH_PWD="$(pwd)"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -236,7 +237,9 @@ esac
 
 CLUSTER_SETUP_ENV="${CLUSTER_SETUP_ENV:-${REPO_DIR}/build/setup_env.sh}"
 CLUSTER_SETUP_SOURCED="no"
+_restore_cluster_counts=0
 if [ -f "${CLUSTER_SETUP_ENV}" ]; then
+    _gpu_allocation="${NPROC_PER_NODE:-}${ARNOLD_WORKER_GPU:-}${ARNOLD_WORKER_GPU_PER_NODE:-}${LOCAL_WORLD_SIZE:-}"
     _setup_env_rc=0
     set +u
     source "${CLUSTER_SETUP_ENV}" "${RUN_MODE}" || _setup_env_rc=$?
@@ -246,6 +249,11 @@ if [ -f "${CLUSTER_SETUP_ENV}" ]; then
         exit "${_setup_env_rc}"
     fi
     CLUSTER_SETUP_SOURCED="${CLUSTER_SETUP_ENV}"
+    if [ -n "${_FRESH_TAG}" ] && [ "${RUN_MODE}" = "global" ] && [ -z "${_gpu_allocation}${CUDA_VISIBLE_DEVICES:-}" ] &&
+       [ "${NPROC_PER_NODE:-}" = "1" ] && [ "${VISIBLE_GPU_COUNT-unset}" = "" ]; then
+        unset NPROC_PER_NODE NUM_PROCESS
+        _restore_cluster_counts=1
+    fi
 fi
 
 if [ -n "${_FRESH_TAG}" ]; then
@@ -440,18 +448,6 @@ MASTER_LOG="${WORK_ROOT}/logs/master_pipeline_${HOST_TAG}.log"
 _REPO_REAL="$(readlink -f "${REPO_DIR}" 2>/dev/null || printf '%s' "${REPO_DIR}")"
 _WORK_REAL="$(readlink -f "${WORK_ROOT}" 2>/dev/null || printf '%s' "${WORK_ROOT}")"
 
-unset ACTIONSKETCH_RESERVED_WORK_ROOT
-if [ -n "${_FRESH_TAG}" ] && [ "${CLI_PLAN_ONLY}" != "1" ]; then
-    export ACTIONSKETCH_RESERVED_WORK_ROOT="${_WORK_REAL}"
-elif command -v flock >/dev/null 2>&1; then
-    _LAUNCHER_LOCK="/tmp/actionsketch_launcher_$(id -u)_${HOST_TAG}.lock"
-    exec 9>"${_LAUNCHER_LOCK}"
-    if ! flock -n 9; then
-        echo "[ERROR] Another run_pipeline.sh instance on host ${HOST_TAG} already holds ${_LAUNCHER_LOCK}!" >&2
-        exit 1
-    fi
-fi
-
 log_msg() {
     echo "$*" | tee -a "${MASTER_LOG}"
 }
@@ -575,6 +571,7 @@ ensure_actionsketch_preflight() {
             fi
             ;;
     esac
+    if [ -n "${_FRESH_TAG}" ] && [ "${AUTO_SETUP_UV}" != "1" ] && [ -x "${PYTHON_BIN}" ]; then return 0; fi
     if ! venv_is_ready; then
         if [ "${AUTO_SETUP_UV}" = "1" ]; then
             acquire_bootstrap_lock
@@ -701,14 +698,15 @@ if [ "${_AS_TRAIN_ONLY_EXPLICIT}" = "0" ] && [ "${ACTIONSKETCH_EVAL_DEFERRED}" !
 fi
 
 baselines_venvs_ready() {
+    local args=(--check-env --data-dir "${_BASE_DATA_DIR}")
     if [ "${EFF_BASELINE_TRAIN_ONLY}" = "1" ]; then
-        bash "${REPO_DIR}/baselines/scripts/run_pipeline.sh" --check-env --train-only >/dev/null 2>&1
-    else
-        bash "${REPO_DIR}/baselines/scripts/run_pipeline.sh" --check-env >/dev/null 2>&1
+        args+=(--train-only)
     fi
+    bash "${REPO_DIR}/baselines/scripts/run_pipeline.sh" "${args[@]}" >/dev/null 2>&1
 }
 
-if [ "${CLI_PLAN_ONLY}" != "1" ] && [ "${SHOULD_CHAIN_BASELINES}" = "1" ] && [ -f "${REPO_DIR}/baselines/scripts/run_pipeline.sh" ]; then
+if [ "${CLI_PLAN_ONLY}" != "1" ] && [ "${SHOULD_CHAIN_BASELINES}" = "1" ] && [ -f "${REPO_DIR}/baselines/scripts/run_pipeline.sh" ] &&
+   { [ -z "${_FRESH_TAG}" ] || [ "${AUTO_SETUP_UV}" = "1" ]; }; then
     if ! baselines_venvs_ready; then
         if [ "${AUTO_SETUP_UV}" = "1" ]; then
             acquire_bootstrap_lock
@@ -755,6 +753,10 @@ elif command -v nvidia-smi >/dev/null 2>&1; then
     DETECTED_GPUS="$(nvidia-smi -L 2>/dev/null | wc -l | tr -d '[:space:]' || echo 0)"
 fi
 NUM_GPUS="${NUM_GPUS:-${NPROC_PER_NODE:-${DETECTED_GPUS}}}"
+if [ "${_restore_cluster_counts:-0}" = "1" ] && [ "${NUM_GPUS}" -gt 0 ]; then
+    _detected_nodes="${NNODES:-${ARNOLD_WORKER_NUM:-${MLP_WORKER_NUM:-${BYTED_NUM_NODES:-1}}}}"
+    export NPROC_PER_NODE="${NUM_GPUS}" NUM_PROCESS="$((NUM_GPUS * _detected_nodes))"
+fi
 
 RESOLVED_NASTK=""
 if [ -n "${NASTK_BIN:-}" ] && [ -x "${NASTK_BIN}" ]; then
@@ -846,15 +848,17 @@ if [ "${CLI_PLAN_ONLY}" != "1" ]; then
     done
 fi
 
-AVAIL_GB="$(df -P -BG "${WORK_ROOT}" 2>/dev/null | awk 'NR==2 {gsub(/G/,"",$4); print $4}' || true)"
-log_msg "[CHECK] Free disk space on ${WORK_ROOT}: ${AVAIL_GB:-unknown} GiB"
-if [ "${RUN_ACTIONSKETCH}" = "1" ] && [[ "${AVAIL_GB}" =~ ^[0-9]+$ ]] && [ "${AVAIL_GB}" -lt 1800 ] && [ ! -f "${REPO_DIR}/data/calvin/stage3/stage3_manifest.json" ]; then
-    log_msg "[WARN] Free disk (${AVAIL_GB} GiB) < 1800 GiB recommended for 518 GiB parts + unpacked CALVIN + caches."
-fi
+if [ -z "${_FRESH_TAG}" ]; then
+    AVAIL_GB="$(df -P -BG "${WORK_ROOT}" 2>/dev/null | awk 'NR==2 {gsub(/G/,"",$4); print $4}' || true)"
+    log_msg "[CHECK] Free disk space on ${WORK_ROOT}: ${AVAIL_GB:-unknown} GiB"
+    if [ "${RUN_ACTIONSKETCH}" = "1" ] && [[ "${AVAIL_GB}" =~ ^[0-9]+$ ]] && [ "${AVAIL_GB}" -lt 1800 ] && [ ! -f "${REPO_DIR}/data/calvin/stage3/stage3_manifest.json" ]; then
+        log_msg "[WARN] Free disk (${AVAIL_GB} GiB) < 1800 GiB recommended for 518 GiB parts + unpacked CALVIN + caches."
+    fi
 
-if [ -d "/dev/shm" ]; then
-    SHM_GB="$(df -P -BG /dev/shm 2>/dev/null | awk 'NR==2 {gsub(/G/,"",$2); print $2}' || true)"
-    log_msg "[CHECK] /dev/shm total size: ${SHM_GB:-unknown} GiB"
+    if [ -d "/dev/shm" ]; then
+        SHM_GB="$(df -P -BG /dev/shm 2>/dev/null | awk 'NR==2 {gsub(/G/,"",$2); print $2}' || true)"
+        log_msg "[CHECK] /dev/shm total size: ${SHM_GB:-unknown} GiB"
+    fi
 fi
 
 if [ -n "${EGL_VENDOR_JSON}" ]; then
@@ -873,7 +877,7 @@ else
     log_msg "[WARN] No explicit EGL vendor JSON found; relying on system libglvnd default discovery."
 fi
 
-if [ "${CLI_PLAN_ONLY}" != "1" ]; then
+if [ "${CLI_PLAN_ONLY}" != "1" ] && [ -z "${_FRESH_TAG}" ]; then
     if [ "${SHOULD_CHAIN_BASELINES}" = "1" ] && [ -x "${BASE_PY_BIN}" ]; then
         "${BASE_PY_BIN}" -c "
 import sys, torch, torchvision
@@ -1162,6 +1166,7 @@ run_actionsketch_phase() {
     export SWANLAB_LOG_DIR="${_USER_SWANLAB_DIR:-${EFF_CHAIN_WORK_ROOT}/swanlog}"
     log_msg "[LAUNCH ACTIONSKETCH] ${CMD[*]}"
     _AS_PRE_BASELINE_EPOCH="${_AS_EPOCH_FLOOR}" "${CMD[@]}" 2>&1 | tee -a "${MASTER_LOG}"
+    if [ "${ACTIONSKETCH_STAGE_CKPT:-0}" = "0" ] && [ "${ACTIONSKETCH_STAGE_RESUME:-0}" = "0" ]; then return 0; fi
     "${PYTHON_BIN}" -c "
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -1173,9 +1178,6 @@ print(f'[CLEANUP] Pruned {n} unpinned local ActionSketch staging entries ({b / (
 
 run_baselines_phase() {
     [ -f "${REPO_DIR}/baselines/scripts/run_pipeline.sh" ] || return 0
-    CHAIN_WORK_FREE_GB="$(df -P -BG "${EFF_CHAIN_WORK_ROOT}" 2>/dev/null | awk 'NR==2 {gsub(/G/,"",$4); print $4}' || true)"
-    CHAIN_TMP_FREE_GB="$(df -P -BG /tmp 2>/dev/null | awk 'NR==2 {gsub(/G/,"",$4); print $4}' || true)"
-    log_msg "[CHECK] Pre-baselines free disk: work=${CHAIN_WORK_FREE_GB:-unknown} GiB (${EFF_CHAIN_WORK_ROOT}), /tmp=${CHAIN_TMP_FREE_GB:-unknown} GiB"
     BASE_TAG="${EFF_RUN_TAG}"
     if [ -z "${BASE_TAG}" ] && [ -f "${EFF_CHAIN_WORK_ROOT}/pipeline_state.json" ]; then
         BASE_TAG="$("${BASE_PY_BIN}" -c "import json, pathlib, sys; print(json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')).get('run_tag', ''))" "${EFF_CHAIN_WORK_ROOT}/pipeline_state.json" 2>/dev/null || true)"
@@ -1222,7 +1224,7 @@ run_baselines_phase() {
         --run-tag "${BASE_TAG}"
     )
     _AS_FELL_BACK_NO_EGL="0"
-    if [ -f "${EFF_CHAIN_WORK_ROOT}/pipeline_state.json" ]; then
+    if [ "${BASELINE_TRAIN_ONLY}" = "auto" ] && [ -f "${EFF_CHAIN_WORK_ROOT}/pipeline_state.json" ]; then
         _AS_FELL_BACK_NO_EGL="$("${BASE_PY_BIN}" -c "import json, pathlib, sys; d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding='utf-8')); print('1' if d.get('train_only_no_egl') else '0')" "${EFF_CHAIN_WORK_ROOT}/pipeline_state.json" 2>/dev/null || echo 0)"
     fi
     _DO_BASE_TRAIN_ONLY="${EFF_BASELINE_TRAIN_ONLY}"
@@ -1481,6 +1483,7 @@ run_baselines_phase() {
         _BASE_ENV_ARGS+=("CUDA_VISIBLE_DEVICES=${_BASE_CUDA_VIS}")
     fi
     env "${_BASE_ENV_ARGS[@]}" "${BASE_CMD[@]}" 2>&1 | tee -a "${MASTER_LOG}"
+    if [ "${AS_BASELINE_STAGE_CKPT:-${ACTIONSKETCH_STAGE_CKPT:-0}}" = "0" ] && [ "${AS_BASELINE_STAGE_RESUME:-0}" = "0" ]; then return 0; fi
     "${REPO_DIR}/baselines/.venv_train/bin/python" -c "
 import sys
 sys.path.insert(0, sys.argv[1])

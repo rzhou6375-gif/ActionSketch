@@ -17,7 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from as_shared_guard import shared_guard
+from as_shared_guard import shared_guard, sync_fd
 from planner.calvin_common import (
     BODY_TOKENS,
     CACHE_KIND,
@@ -179,134 +179,141 @@ def main() -> None:
 
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     lock_path = output_dir.parent / f".{output_dir.name}.build.lock"
-    with shared_guard(lock_path):
-        if (output_dir / "CACHE-COMPLETED.json").is_file():
-            try:
-                validate_calvin_cache(
-                    output_dir,
-                    expected_manifest_sha=man_sha,
-                    expected_stats_sha=stats_sha,
-                    expected_include_source_hz=include_source_hz,
-                    expected_common_sha=common_sha,
-                    expected_prompt_budget_sha=prompt_budget_sha,
-                    require_shard_sha_verified=not args.skip_shard_sha,
-                    verify_npy_sha=True,
-                )
-                print(f"[CACHE] Existing cache passed full cryptographic validation: {output_dir}", flush=True)
-                return
-            except Exception as exc:
-                print(f"[CACHE] Existing cache failed validation ({exc}) -> rebuilding cleanly!", flush=True)
-
-        t0 = time.perf_counter()
-        man = json.loads(man_path.read_text(encoding="utf-8"))
-        if man.get("normalization_stats_sha256") != stats_sha:
-            raise ValueError(f"Unexpected manifest stats SHA: {man.get('normalization_stats_sha256')} != {stats_sha}")
-        total_rows = int(man["rows"])
-        shards = man["shards"]
-        if total_rows < 900000 or len(shards) < 1:
-            raise ValueError(f"Unexpected manifest rows/shards: {total_rows} / {len(shards)}")
-
-        tmp_dir = output_dir.parent / f".tmp-{output_dir.name}-{uuid.uuid4().hex}"
-        tmp_dir.mkdir(parents=True, exist_ok=False)
-
+    def reuse_existing():
+        if not (output_dir / "CACHE-COMPLETED.json").is_file():
+            return False
         try:
-            cur_mm = np.lib.format.open_memmap(str(tmp_dir / "cur_rgb.npy"), mode="w+", dtype=np.int16, shape=(total_rows, 256))
-            goal_mm = np.lib.format.open_memmap(str(tmp_dir / "goal_rgb.npy"), mode="w+", dtype=np.int16, shape=(total_rows, 256))
-            act_mm = np.lib.format.open_memmap(str(tmp_dir / "action.npy"), mode="w+", dtype=np.uint8, shape=(total_rows, 70))
-            txt_mm = np.lib.format.open_memmap(str(tmp_dir / "text_ids.npy"), mode="w+", dtype=np.int32, shape=(total_rows, TEXT_LEN))
-            txt_ns_mm = np.lib.format.open_memmap(str(tmp_dir / "text_ids_nostate.npy"), mode="w+", dtype=np.int32, shape=(total_rows, TEXT_LEN))
-
-            offsets = []
-            cursor = 0
-            for ref in shards:
-                offsets.append(cursor)
-                cursor += int(ref["rows"])
-            if cursor != total_rows:
-                raise ValueError(f"Shard row sum {cursor} != manifest rows {total_rows}")
-
-            tasks = []
-            for idx, ref in enumerate(shards):
-                raw_sp = Path(ref["path"])
-                if not raw_sp.is_absolute() and not raw_sp.is_file():
-                    cand = man_path.parent / raw_sp
-                    if cand.is_file():
-                        raw_sp = cand
-                tasks.append((idx, str(raw_sp), int(ref["rows"]), ref["sha256"], not args.skip_shard_sha))
-
-            golden_rows = []
-            max_body_global = 0
-            done = 0
-            with ProcessPoolExecutor(
-                max_workers=args.workers,
-                initializer=_init_worker,
-                initargs=(str(tok_path.resolve(strict=True)), include_source_hz),
-            ) as ex:
-                for res in ex.map(_process_one_shard, tasks):
-                    s_idx = res["shard_idx"]
-                    off = offsets[s_idx]
-                    n = res["rows"]
-                    cur_mm[off : off + n] = res["cur"]
-                    goal_mm[off : off + n] = res["goal"]
-                    act_mm[off : off + n] = res["act"]
-                    txt_mm[off : off + n] = res["txt"]
-                    txt_ns_mm[off : off + n] = res["txt_ns"]
-                    if res["max_body"] > max_body_global:
-                        max_body_global = res["max_body"]
-                    if res["golden"] is not None:
-                        g = dict(res["golden"], global_row=off)
-                        golden_rows.append(g)
-                    done += 1
-                    if done % 25 == 0 or done == len(shards):
-                        print(
-                            f"[CACHE] {done:3d}/{len(shards)} shards done ({time.perf_counter() - t0:.1f}s, max_body={max_body_global})",
-                            flush=True,
-                        )
-
-            cur_mm.flush()
-            goal_mm.flush()
-            act_mm.flush()
-            txt_mm.flush()
-            txt_ns_mm.flush()
-            del cur_mm, goal_mm, act_mm, txt_mm, txt_ns_mm
-
-            files_meta = {}
-            for fn in ("cur_rgb.npy", "goal_rgb.npy", "action.npy", "text_ids.npy", "text_ids_nostate.npy"):
-                fp = tmp_dir / fn
-                with fp.open("rb") as fh:
-                    os.fsync(fh.fileno())
-                files_meta[fn] = {"bytes": fp.stat().st_size, "sha256": sha256_file(fp)}
-
-            receipt = {
-                "kind": CACHE_KIND,
-                "rows": total_rows,
-                "shards": len(shards),
-                "manifest_name": man_path.name,
-                "manifest_sha256": man_sha,
-                "normalization_stats_sha256": stats_sha,
-                "calvin_ft_common_sha256": common_sha,
-                "prompt_budget_sha256": sha256_file(Path(__file__).resolve().parent / "prompt_budget.py"),
-                "all_shard_sha256_verified": not args.skip_shard_sha,
-                "all_rows_canonical_str_float64_verified": True,
-                "include_source_hz": bool(include_source_hz),
-                "max_body_tokens": int(max_body_global),
-                "body_token_cap": BODY_TOKENS,
-                "text_len": TEXT_LEN,
-                "files": files_meta,
-                "golden_rows": golden_rows,
-                "elapsed_s": round(time.perf_counter() - t0, 2),
-            }
-            atomic_write_json(tmp_dir / "CACHE-COMPLETED.json", receipt)
-            fsync_dir(tmp_dir)
-            atomic_dir_publish(tmp_dir, output_dir)
-            print(
-                f"[CACHE] Atomically published {output_dir} ({total_rows:,} rows, max_body={max_body_global}, canonical_str64=True) "
-                f"in {time.perf_counter() - t0:.1f}s",
-                flush=True,
+            validate_calvin_cache(
+                output_dir,
+                expected_manifest_sha=man_sha,
+                expected_stats_sha=stats_sha,
+                expected_include_source_hz=include_source_hz,
+                expected_common_sha=common_sha,
+                expected_prompt_budget_sha=prompt_budget_sha,
+                require_shard_sha_verified=not args.skip_shard_sha,
+                verify_npy_sha=os.environ.get("ACTIONSKETCH_FAST_VERIFY", "1") != "1",
             )
-        except BaseException:
-            if tmp_dir.exists():
-                shutil.rmtree(tmp_dir, ignore_errors=True)
-            raise
+            print(f"[CACHE] Existing cache is ready: {output_dir}", flush=True)
+            return True
+        except Exception as exc:
+            print(f"[CACHE] Existing cache failed validation ({exc}) -> rebuilding cleanly!", flush=True)
+            return False
+
+    if reuse_existing():
+        return
+
+    t0 = time.perf_counter()
+    man = json.loads(man_path.read_text(encoding="utf-8"))
+    if man.get("normalization_stats_sha256") != stats_sha:
+        raise ValueError(f"Unexpected manifest stats SHA: {man.get('normalization_stats_sha256')} != {stats_sha}")
+    total_rows = int(man["rows"])
+    shards = man["shards"]
+    if total_rows < 900000 or len(shards) < 1:
+        raise ValueError(f"Unexpected manifest rows/shards: {total_rows} / {len(shards)}")
+
+    tmp_dir = output_dir.parent / f".tmp-{output_dir.name}-{uuid.uuid4().hex}"
+    tmp_dir.mkdir(parents=True, exist_ok=False)
+
+    try:
+        cur_mm = np.lib.format.open_memmap(str(tmp_dir / "cur_rgb.npy"), mode="w+", dtype=np.int16, shape=(total_rows, 256))
+        goal_mm = np.lib.format.open_memmap(str(tmp_dir / "goal_rgb.npy"), mode="w+", dtype=np.int16, shape=(total_rows, 256))
+        act_mm = np.lib.format.open_memmap(str(tmp_dir / "action.npy"), mode="w+", dtype=np.uint8, shape=(total_rows, 70))
+        txt_mm = np.lib.format.open_memmap(str(tmp_dir / "text_ids.npy"), mode="w+", dtype=np.int32, shape=(total_rows, TEXT_LEN))
+        txt_ns_mm = np.lib.format.open_memmap(str(tmp_dir / "text_ids_nostate.npy"), mode="w+", dtype=np.int32, shape=(total_rows, TEXT_LEN))
+
+        offsets = []
+        cursor = 0
+        for ref in shards:
+            offsets.append(cursor)
+            cursor += int(ref["rows"])
+        if cursor != total_rows:
+            raise ValueError(f"Shard row sum {cursor} != manifest rows {total_rows}")
+
+        tasks = []
+        for idx, ref in enumerate(shards):
+            raw_sp = Path(ref["path"])
+            if not raw_sp.is_absolute() and not raw_sp.is_file():
+                cand = man_path.parent / raw_sp
+                if cand.is_file():
+                    raw_sp = cand
+            tasks.append((idx, str(raw_sp), int(ref["rows"]), ref["sha256"], not args.skip_shard_sha))
+
+        golden_rows = []
+        max_body_global = 0
+        done = 0
+        with ProcessPoolExecutor(
+            max_workers=args.workers,
+            initializer=_init_worker,
+            initargs=(str(tok_path.resolve(strict=True)), include_source_hz),
+        ) as ex:
+            for res in ex.map(_process_one_shard, tasks):
+                s_idx = res["shard_idx"]
+                off = offsets[s_idx]
+                n = res["rows"]
+                cur_mm[off : off + n] = res["cur"]
+                goal_mm[off : off + n] = res["goal"]
+                act_mm[off : off + n] = res["act"]
+                txt_mm[off : off + n] = res["txt"]
+                txt_ns_mm[off : off + n] = res["txt_ns"]
+                if res["max_body"] > max_body_global:
+                    max_body_global = res["max_body"]
+                if res["golden"] is not None:
+                    g = dict(res["golden"], global_row=off)
+                    golden_rows.append(g)
+                done += 1
+                if done % 25 == 0 or done == len(shards):
+                    print(
+                        f"[CACHE] {done:3d}/{len(shards)} shards done ({time.perf_counter() - t0:.1f}s, max_body={max_body_global})",
+                        flush=True,
+                    )
+
+        cur_mm.flush()
+        goal_mm.flush()
+        act_mm.flush()
+        txt_mm.flush()
+        txt_ns_mm.flush()
+        del cur_mm, goal_mm, act_mm, txt_mm, txt_ns_mm
+
+        files_meta = {}
+        for fn in ("cur_rgb.npy", "goal_rgb.npy", "action.npy", "text_ids.npy", "text_ids_nostate.npy"):
+            fp = tmp_dir / fn
+            with fp.open("rb") as fh:
+                sync_fd(fh.fileno(), readonly=True)
+            files_meta[fn] = {"bytes": fp.stat().st_size, "sha256": sha256_file(fp)}
+
+        receipt = {
+            "kind": CACHE_KIND,
+            "rows": total_rows,
+            "shards": len(shards),
+            "manifest_name": man_path.name,
+            "manifest_sha256": man_sha,
+            "normalization_stats_sha256": stats_sha,
+            "calvin_ft_common_sha256": common_sha,
+            "prompt_budget_sha256": sha256_file(Path(__file__).resolve().parent / "prompt_budget.py"),
+            "all_shard_sha256_verified": not args.skip_shard_sha,
+            "all_rows_canonical_str_float64_verified": True,
+            "include_source_hz": bool(include_source_hz),
+            "max_body_tokens": int(max_body_global),
+            "body_token_cap": BODY_TOKENS,
+            "text_len": TEXT_LEN,
+            "files": files_meta,
+            "golden_rows": golden_rows,
+            "elapsed_s": round(time.perf_counter() - t0, 2),
+        }
+        atomic_write_json(tmp_dir / "CACHE-COMPLETED.json", receipt)
+        fsync_dir(tmp_dir)
+        with shared_guard(lock_path):
+            if reuse_existing():
+                return
+            atomic_dir_publish(tmp_dir, output_dir)
+        print(
+            f"[CACHE] Atomically published {output_dir} ({total_rows:,} rows, max_body={max_body_global}, canonical_str64=True) "
+            f"in {time.perf_counter() - t0:.1f}s",
+            flush=True,
+        )
+    finally:
+        if tmp_dir.exists():
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

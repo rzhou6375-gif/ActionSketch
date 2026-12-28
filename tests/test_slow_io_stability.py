@@ -58,6 +58,7 @@ def slow(monkeypatch):
         "_sync_rank_error",
         "_sync_dir",
         "_sync_file",
+        "_sync_read_fd",
         "_slot_has_meta_or_unknown",
         "_transient_cleanup_error",
         "_verify_complete_resume_manifest",
@@ -313,10 +314,11 @@ def test_training_receipt_uses_cancel_fence_and_cleans_temp(slow, monkeypatch, t
     cluster = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, cluster)
     monkeypatch.syspath_prepend(str(source.parent.parent))
-    assets_spec = importlib.util.spec_from_file_location("scripts.download_assets", source.with_name("download_assets.py"))
-    assets = importlib.util.module_from_spec(assets_spec)
-    monkeypatch.setitem(sys.modules, assets_spec.name, assets)
-    assets_spec.loader.exec_module(assets)
+    for module in ("download_assets", "shared_guard"):
+        sub_spec = importlib.util.spec_from_file_location(f"scripts.{module}", source.with_name(f"{module}.py"))
+        dep = importlib.util.module_from_spec(sub_spec)
+        monkeypatch.setitem(sys.modules, sub_spec.name, dep)
+        sub_spec.loader.exec_module(dep)
     spec.loader.exec_module(cluster)
     monkeypatch.setitem(sys.modules, "scripts.cluster", cluster)
     # The module runs the real guards on a local synthetic cancellation path.

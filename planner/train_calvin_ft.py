@@ -47,7 +47,7 @@ REPO_ROOT = SCRIPT_DIR.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from as_shared_guard import shared_guard
+from as_shared_guard import shared_guard, sync_fd
 from planner.calvin_common import (
     ACTION_BINS,
     ACTION_OFFSET,
@@ -386,7 +386,7 @@ def _export_hf_291(model, config, tokenizer, export_dir: Path, meta: dict, names
             for fp in sorted(tmp_dir.rglob("*")):
                 if fp.is_file():
                     with fp.open("rb") as fh:
-                        os.fsync(fh.fileno())
+                        sync_fd(fh.fileno(), readonly=True)
                     files_manifest[str(fp.relative_to(tmp_dir))] = {
                         "bytes": fp.stat().st_size,
                         "sha256": sha256_file(fp),
@@ -733,7 +733,10 @@ def _train(locks: ExitStack) -> None:
     export_root = args.output / "exports"
     ckpt_root.mkdir(parents=True, exist_ok=True)
 
-    if rank == 0:
+    managed_root = os.environ.get("WORK_ROOT")
+    managed = (os.environ.get("_ACTIONSKETCH_TRAIN_ALL") == "1" and managed_root
+               and args.output.resolve().is_relative_to(Path(managed_root).resolve()))
+    if rank == 0 and not managed:
         try:
             locks.enter_context(shared_guard(args.output / ".calvin_ft_writer.lock", blocking=False))
         except BlockingIOError as exc:
@@ -1068,11 +1071,11 @@ def _train(locks: ExitStack) -> None:
                         expected_step=start_step,
                         expected_contract_sha=contract_sha,
                         allow_diagnostic_ckpt=(prior_skipped_steps > 0),
-                        verify_weights_sha=True,
+                        verify_weights_sha=not fast_verify_enabled(),
                     )
                     exp_valid[0] = 1
                 except Exception as exc:
-                    print(f"[CALVIN-FT-BACKFILL] Existing {exp_name} failed full export verification ({exc}) -> re-exporting!", flush=True)
+                    print(f"[CALVIN-FT-BACKFILL] Existing {exp_name} failed export verification ({exc}) -> re-exporting!", flush=True)
             dist.broadcast_object_list(exp_valid, src=0)
             if not exp_valid[0]:
                 _export_hf_291(
@@ -1092,7 +1095,7 @@ def _train(locks: ExitStack) -> None:
                 expected_step=primary_export_epoch * steps_per_epoch,
                 expected_contract_sha=contract_sha,
                 allow_diagnostic_ckpt=False,
-                verify_weights_sha=True,
+                verify_weights_sha=not fast_verify_enabled(),
             )
             if not (args.output / "TRAINING-COMPLETE.json").is_file():
                 atomic_write_json(
@@ -1162,14 +1165,14 @@ def _train(locks: ExitStack) -> None:
         rng_path = tmp_dir / f"rng_rank{rank}.pt"
         torch.save(_capture_rank_rng(device, mask_gen, torch), rng_path)
         with rng_path.open("rb") as rfh:
-            os.fsync(rfh.fileno())
+            sync_fd(rfh.fileno(), readonly=True)
         dist.barrier()
 
         if rank == 0:
             for dcp_f in sorted((tmp_dir / "dcp").rglob("*")):
                 if dcp_f.is_file():
                     with dcp_f.open("rb") as dfh:
-                        os.fsync(dfh.fileno())
+                        sync_fd(dfh.fileno(), readonly=True)
             fsync_dir(tmp_dir / "dcp")
             meta = {
                 "step": step_num,

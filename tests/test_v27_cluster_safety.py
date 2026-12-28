@@ -522,12 +522,10 @@ def test_r32_orphan_epoch_enolck_staged_eval_retry_and_deferred_commit_eio(tmp_p
     os.utime(p_hb, (1.0, 1.0))
     assert r_rec._atomic_takeover_stale_primary(p_claim, p_hb, pay3, doc3) is False
 
-    fake_fcntl = SimpleNamespace(
-        LOCK_EX=2,
-        LOCK_UN=8,
-        flock=lambda fd, op: (_ for _ in ()).throw(OSError(errno.ENOLCK, "no locks")),
-    )
-    monkeypatch.setattr(as_pipe, "fcntl", fake_fcntl)
+    def deny_guard(path, **kwargs):
+        raise OSError(errno.EACCES, "cannot create guard")
+
+    monkeypatch.setattr(as_pipe, "shared_guard", deny_guard)
     assert r_rec._atomic_takeover_stale_primary(p_claim, p_hb, pay3, doc3) is False
     monkeypatch.undo()
 
@@ -537,6 +535,7 @@ def test_r32_orphan_epoch_enolck_staged_eval_retry_and_deferred_commit_eio(tmp_p
     wd_ev.mkdir()
     r_ev = object.__new__(as_pipe.ActionSketchH100Pipeline)
     r_ev.work_dir = wd_ev
+    r_ev.cluster_dir = wd_ev / "cluster"
     r_ev.repo_dir = REPO
     r_ev.archive_dir = wd_ev / "archive"
     r_ev.archive_dir.mkdir()
@@ -753,8 +752,8 @@ def test_r34_shared_train_fail_closed_takeover_eval_lock_and_stage5_freeze(tmp_p
         lock_events.append(("commit", job_id))
         yield
 
-    r_ev._primary_takeover_flock = _spy_takeover
-    r_ev._job_commit_flock = _spy_commit
+    r_ev._primary_takeover_guard = _spy_takeover
+    r_ev._job_commit_guard = _spy_commit
     orig_rs = as_pipe.run_streaming
 
     def _ok_stream(cmd, **kw):

@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+export HDF5_USE_FILE_LOCKING="${HDF5_USE_FILE_LOCKING:-FALSE}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export _ACTIONSKETCH_TRAIN_ALL=1

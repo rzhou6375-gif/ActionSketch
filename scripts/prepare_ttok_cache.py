@@ -82,6 +82,7 @@ from actionsketch.frontends import (
     _small_file_fingerprint,
 )
 from actionsketch.ckpt_io import fast_verify_enabled, is_sha256_digest
+from actionsketch.planner_cache_io import verify_planner_cache
 from actionsketch.calvin_dataset import (
     DEFAULT_CALVIN_STATS_PATH,
     DEFAULT_HOLDOUT_JSON_PATH,
@@ -601,28 +602,8 @@ def extract_uD_cache_ddp(
         raise ValueError("Reference planner cache frontend_manifest disagrees with live Planner/DINO/stats!")
     if ref_manifest.get("parity_verified_exact_zero") is not True:
         raise ValueError("Reference planner cache lacks verified exact-zero parity!")
-    req_ref_files = (
-        "filled_mask.npy",
-        "row_sig_u64.npy",
-        "arg_bins6.npy",
-        "g_D_hard.npy",
-        "p_open.npy",
-        "wte_weight.pt",
-    )
-    ref_file_shas = ref_manifest.get("file_sha256")
-    if not isinstance(ref_file_shas, dict) or any(
-        not isinstance(ref_file_shas.get(fn), str) or not ref_file_shas[fn] for fn in req_ref_files
-    ):
-        raise ValueError("Reference planner cache manifest missing complete file_sha256 entries!")
-    if rank == 0:
-        from actionsketch.ckpt_io import stage_ckpt_for_load
-
-        for fn in req_ref_files:
-            exp_sha = ref_file_shas[fn]
-            fp = ref_cache_dir / fn
-            read_fp = stage_ckpt_for_load(fp) if (fp.is_file() and fn.endswith(".pt")) else fp
-            if not read_fp.is_file() or _sha256_file_chunked(read_fp) != exp_sha:
-                raise ValueError(f"Reference planner cache file {fn} failed SHA-256 verification!")
+    n_rows = int(len(store.win_cache_row_idx))
+    verify_planner_cache(ref_cache_dir, ref_manifest, n_rows, check_files=rank == 0)
     dist.barrier()
     if ref_manifest.get("grip_hard_decode") != "p64_ge_0p5":
         raise ValueError(f"Reference planner cache grip_hard_decode={ref_manifest.get('grip_hard_decode')!r} != 'p64_ge_0p5'")
@@ -639,7 +620,6 @@ def extract_uD_cache_ddp(
         or ref_bsz < 1
     ):
         raise ValueError("Reference planner cache manifest missing or invalid contract fields!")
-    n_rows = int(len(store.win_cache_row_idx))
     n_cal_eff = n_rows if (int(sigma_f_cal_windows) <= 0 or int(sigma_f_cal_windows) >= n_rows) else int(sigma_f_cal_windows)
     uD_contract = {
         "frontend_manifest": actual_frontend_manifest,

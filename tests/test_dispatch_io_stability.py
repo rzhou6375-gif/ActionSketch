@@ -393,13 +393,13 @@ def test_reaper_consumes_done_published_while_waiting_for_lock(runner, monkeypat
     def worker_finishes_first(job_id):
         nonlocal worker_finished
         worker_finished = True
-        runner._job_commit_flock = job_lock
+        runner._job_commit_guard = job_lock
         result = {"job_id": job_id, "session_id": runner.session_id, "attempt_id": 1, "ok": True, "producer": "first"}
         assert runner._publish_done_and_release_claim(job_id, paths["claim"], paths["heartbeat"], result)
         with job_lock(job_id):
             yield
 
-    runner._job_commit_flock = worker_finishes_first
+    runner._job_commit_guard = worker_finishes_first
     monkeypatch.setattr(pipeline, "atomic_write_json", queue_for_remote_worker)
     monkeypatch.setattr(Path, "read_text", read_claim)
     job = {"job_id": "eval", "cmd": [stale_job], "reclaims": reclaims}
@@ -616,10 +616,7 @@ def test_explicit_attempt_roundtrip_without_precursor(runner, monkeypatch, helpe
     runner.state["run_tag"] = "trial"
     runner.is_helper = False
     runner._acquire_pipeline_lock()
-    try:
-        runner._signal_cluster_exit(ok=True)
-    finally:
-        runner._lock_fh.close()
+    runner._signal_cluster_exit(ok=True)
     done = runner.cluster_dir / "PIPELINE_DONE.json"
     assert json.loads(done.read_text())["attempt_uuid"] == "a" * 32
     os.utime(done, (helper_clock.wall - 3600,) * 2)
@@ -853,7 +850,7 @@ def test_helper_rechecks_terminal_under_takeover_lock(runner, monkeypatch, helpe
             bound.append(payload["session_id"])
             _write_helper_terminal(runner, "DONE", runner.session_id, 2, pipeline.time.time())
 
-    monkeypatch.setattr(runner, "_primary_takeover_flock", takeover_lock)
+    monkeypatch.setattr(runner, "_primary_takeover_guard", takeover_lock)
     monkeypatch.setattr(runner, "_max_primary_epoch", max_epoch_during_takeover)
     monkeypatch.setattr(pipeline, "atomic_write_json", signal_after_bind)
     runner._run_helper_worker_loop()

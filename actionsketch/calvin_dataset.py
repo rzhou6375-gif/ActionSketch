@@ -17,6 +17,7 @@ import pyarrow.parquet as pq
 import torch
 
 from actionsketch.ckpt_io import fast_verify_enabled, is_sha256_digest
+from actionsketch.planner_cache_io import verify_planner_cache
 from actionsketch.schema import compute_planner_row_sig_u64, extract_pure_instruction_ids
 from planner.calvin_common import load_calvin_abc_stats
 
@@ -454,34 +455,9 @@ class CalvinV8TripleStore:
         self.ref_manifest: Dict[str, Any] = json.loads(ref_man_p.read_text(encoding="utf-8"))
         if self.ref_manifest.get("parity_verified_exact_zero") is not True:
             raise ValueError("Reference planner cache lacks parity_verified_exact_zero == True!")
-        req_ref_files = (
-            "filled_mask.npy",
-            "row_sig_u64.npy",
-            "arg_bins6.npy",
-            "g_D_hard.npy",
-            "p_open.npy",
-            "wte_weight.pt",
+        verify_planner_cache(
+            self.ref_cache_dir, self.ref_manifest, n_rows, check_files=int(os.environ.get("RANK", "0")) == 0,
         )
-        ref_file_shas = self.ref_manifest.get("file_sha256")
-        if not isinstance(ref_file_shas, dict) or any(
-            not isinstance(ref_file_shas.get(fn), str) or not ref_file_shas[fn] for fn in req_ref_files
-        ):
-            raise ValueError("Reference planner cache manifest missing complete file_sha256 entries!")
-        if int(os.environ.get("RANK", "0")) == 0:
-            from actionsketch.ckpt_io import stage_ckpt_for_load
-
-            for fn in req_ref_files:
-                exp_sha = ref_file_shas[fn]
-                fp = self.ref_cache_dir / fn
-                if not fp.is_file():
-                    raise FileNotFoundError(f"Missing reference cache file: {fp}")
-                read_fp = stage_ckpt_for_load(fp) if fn.endswith(".pt") else fp
-                h_f = hashlib.sha256()
-                with read_fp.open("rb") as fh:
-                    for chunk in iter(lambda: fh.read(8 << 20), b""):
-                        h_f.update(chunk)
-                if h_f.hexdigest() != exp_sha:
-                    raise ValueError(f"Reference cache {fn} SHA-256 mismatch: {h_f.hexdigest()} != {exp_sha}")
         if self.ref_manifest.get("grip_hard_decode") != "p64_ge_0p5":
             raise ValueError(
                 f"Reference planner cache grip_hard_decode={self.ref_manifest.get('grip_hard_decode')!r} != 'p64_ge_0p5'"
