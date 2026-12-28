@@ -406,7 +406,14 @@ def _gather_resume_values(value):
     return gathered
 
 
-def _validate_resume_for_load(path, source, identity, *, world_size, no_deepspeed, rank_filter, stop_at_step, verify_source=False):
+class _ResumeContractMismatch(ValueError):
+    pass
+
+
+def _validate_resume_for_load(
+    path, source, identity, *, world_size, no_deepspeed, rank_filter, stop_at_step,
+    verify_source=False, prelaunch=False, contract_error=ValueError,
+):
     meta_path = path / "resume_meta.json"
     if _retry_resume_read(meta_path.is_symlink):
         raise ValueError("Unexpected resume_meta.json symlink")
@@ -420,7 +427,7 @@ def _validate_resume_for_load(path, source, identity, *, world_size, no_deepspee
         raise ValueError("resume_meta.json must be a JSON object")
     for key, value in identity.items():
         if key not in meta or type(meta[key]) is not type(value) or meta[key] != value:
-            raise ValueError(f"Resume identity mismatch: {key}")
+            raise contract_error(f"Resume identity mismatch: {key}")
     fmt_ver = int(meta.get("slot_format_version", 1)) if type(meta.get("slot_format_version", 1)) is int else 1
     if verify_source and fmt_ver < 2:
         raise ValueError("Source resume requires a full SHA-256 manifest")
@@ -435,12 +442,13 @@ def _validate_resume_for_load(path, source, identity, *, world_size, no_deepspee
         require_latest=(not no_deepspeed) and fmt_ver >= 2,
         expected_slot_name=source.name,
         rank_filter=rank_filter,
+        prelaunch=prelaunch,
     )
     succeeded, attempted, skipped = (meta[key] for key in ("successful_steps", "attempted_steps", "skipped_steps"))
     if any(type(steps) is not int for steps in (succeeded, attempted, skipped)) or not (
         0 < succeeded <= stop_at_step and skipped >= 0 and attempted == succeeded + skipped
     ):
-        raise ValueError("Invalid resume progress")
+        raise contract_error("Invalid resume progress")
     return meta
 
 
@@ -462,7 +470,7 @@ def _verify_complete_resume_manifest(path, meta):
         raise ValueError("Resume slot files differ from the SHA-256 manifest")
 
 
-def _select_validated_resume(source, staged, identity, *, world_size, rank, no_deepspeed, stop_at_step):
+def _select_validated_resume(source, staged, identity, *, world_size, rank, no_deepspeed, stop_at_step, allow_direct_source=True):
     locations = _gather_resume_values((str(source), socket.gethostname(), str(staged)))
     if any(item[0] != str(source) for item in locations):
         raise RuntimeError("Resume ranks resolved different source slots")
@@ -470,9 +478,10 @@ def _select_validated_resume(source, staged, identity, *, world_size, rank, no_d
     rank_filter = rank if len(locations) > 1 and shared_payloads else None
 
     def validate(path, owner, *, verify_source=False):
+        options = {} if allow_direct_source else {"contract_error": _ResumeContractMismatch}
         return _validate_resume_for_load(
             path, source, identity, world_size=world_size, no_deepspeed=no_deepspeed,
-            rank_filter=owner, stop_at_step=stop_at_step, verify_source=verify_source,
+            rank_filter=owner, stop_at_step=stop_at_step, verify_source=verify_source, **options,
         )
 
     meta = None
@@ -485,6 +494,7 @@ def _select_validated_resume(source, staged, identity, *, world_size, rank, no_d
         bad_stage = (
             staged != source
             and isinstance(exc, (ValueError, RuntimeError, FileNotFoundError, EOFError, KeyError, pickle.UnpicklingError))
+            and (allow_direct_source or not isinstance(exc, _ResumeContractMismatch))
         )
     reports = _gather_resume_values((error, bad_stage, meta))
     failures = [f"rank={i}: {msg}" for i, (msg, _, _) in enumerate(reports) if msg]
@@ -492,6 +502,19 @@ def _select_validated_resume(source, staged, identity, *, world_size, rank, no_d
         if any(rmeta != meta for _, _, rmeta in reports):
             raise RuntimeError("Resume ranks validated different checkpoint metadata")
         return staged, meta
+
+    def reject_bad_stage():
+        if bad_stage:
+            try:
+                _retry_resume_io(reject_staged_resume, staged, source)
+            except BaseException as exc:
+                return f"Could not isolate invalid checkpoint cache entry: {type(exc).__name__}: {exc}"
+        return None
+
+    if not allow_direct_source:
+        _sync_rank_error(reject_bad_stage())
+        raise RuntimeError("Prepared local resume failed verification: " + " | ".join(failures[:4]))
+
     nas_source = is_nas_path(source)
     nas_sources = _gather_resume_values(nas_source)
     if (
@@ -510,12 +533,7 @@ def _select_validated_resume(source, staged, identity, *, world_size, rank, no_d
     if any(rmeta != meta for rmeta in _gather_resume_values(meta)):
         raise RuntimeError("Resume ranks validated different source metadata")
 
-    reject_error = None
-    if bad_stage:
-        try:
-            _retry_resume_io(reject_staged_resume, staged, source)
-        except BaseException as exc:
-            reject_error = f"Could not isolate invalid checkpoint cache entry: {type(exc).__name__}: {exc}"
+    reject_error = reject_bad_stage()
     if reject_error is None and os.environ.get("AS_BASELINE_REQUIRE_NASTK", "0").strip() == "1":
         reject_error = "AS_BASELINE_REQUIRE_NASTK=1 prohibits loading the validated source resume directly: " + " | ".join(failures[:4])
     _sync_rank_error(reject_error)
@@ -689,7 +707,7 @@ def _load_resume_payload(path: Path):
     return torch.load(io.BytesIO(payload), map_location="cpu", weights_only=False)
 
 
-def _verify_rng_pkl(path: Path, *, require_cuda: bool = False) -> None:
+def _verify_rng_pkl(path: Path, *, require_cuda: bool = False, prelaunch_cuda_devices: Optional[int] = None) -> None:
     obj = _load_resume_payload(path)
     if not isinstance(obj, dict) or not all(k in obj for k in ("random_state", "numpy_random_seed", "torch_manual_seed")):
         raise ValueError(f"Invalid RNG state payload in {path.name}")
@@ -713,18 +731,19 @@ def _verify_rng_pkl(path: Path, *, require_cuda: bool = False) -> None:
         if isinstance(cuda_s, list):
             if not cuda_s or not all(torch.is_tensor(t) and t.dtype == torch.uint8 and t.ndim == 1 and t.numel() >= 16 for t in cuda_s):
                 raise ValueError(f"Invalid or empty torch_cuda_manual_seed list in {path.name}")
-            if torch.cuda.is_available():
-                if len(cuda_s) != torch.cuda.device_count():
-                    raise ValueError(
-                        f"torch_cuda_manual_seed count {len(cuda_s)} != device_count {torch.cuda.device_count()} in {path.name}"
-                    )
+            device_count = prelaunch_cuda_devices
+            if device_count is None and torch.cuda.is_available():
+                device_count = torch.cuda.device_count()
+            if device_count is not None and len(cuda_s) != device_count:
+                raise ValueError(f"torch_cuda_manual_seed count {len(cuda_s)} != device_count {device_count} in {path.name}")
+            if prelaunch_cuda_devices is None and torch.cuda.is_available():
                 for dev_i, t_c in enumerate(cuda_s):
                     try:
                         torch.Generator(device=f"cuda:{dev_i}").set_state(t_c)
                     except Exception as exc:
                         raise ValueError(f"Unusable CUDA RNG state for device {dev_i} in {path.name}: {exc}") from exc
         elif torch.is_tensor(cuda_s) and cuda_s.dtype == torch.uint8 and cuda_s.ndim == 1 and cuda_s.numel() >= 16:
-            if torch.cuda.is_available():
+            if prelaunch_cuda_devices is None and torch.cuda.is_available():
                 try:
                     torch.Generator(device="cuda:0").set_state(cuda_s)
                 except Exception as exc:
@@ -785,6 +804,7 @@ def _validate_resume_slot_files(
     expected_slot_name: Optional[str] = None,
     rank_filter: Optional[int] = None,
     preverified_shas: Optional[Dict[str, str]] = None,
+    prelaunch: bool = False,
 ) -> None:
     if not isinstance(rmeta, dict):
         raise ValueError("resume_meta.json must be a JSON object")
@@ -872,6 +892,7 @@ def _validate_resume_slot_files(
                 raise ValueError(f"Resume artifact SHA-256 mismatch for {rel_s}")
     if expected_world_size is not None:
         ws = int(expected_world_size)
+        rng_options = {"prelaunch_cuda_devices": ws} if prelaunch else {}
         check_files = set(norm_files)
         if not require_in_manifest:
             for dp in _retry_resume_read(lambda: list(slot_res.rglob("*"))):
@@ -942,7 +963,7 @@ def _validate_resume_slot_files(
                 for r_idx in range(ws):
                     if rank_filter is not None and int(rank_filter) != r_idx:
                         continue
-                    _verify_rng_pkl(slot / f"random_states_{r_idx}.pkl", require_cuda=req_cuda)
+                    _verify_rng_pkl(slot / f"random_states_{r_idx}.pkl", require_cuda=req_cuda, **rng_options)
                     opt_rel = f"pytorch_model/bf16_zero_pp_rank_{r_idx}_mp_rank_00_optim_states.pt"
                     if preverified_shas is None or opt_rel not in preverified_shas:
                         _verify_zip_pt_archive(slot / opt_rel, check_crc=True)
@@ -971,7 +992,7 @@ def _validate_resume_slot_files(
                 for r_idx in range(ws):
                     if rank_filter is not None and int(rank_filter) != r_idx:
                         continue
-                    _verify_rng_pkl(slot / f"random_states_{r_idx}.pkl", require_cuda=req_cuda)
+                    _verify_rng_pkl(slot / f"random_states_{r_idx}.pkl", require_cuda=req_cuda, **rng_options)
 
 
 def _append_jsonl_resilient(path: Path, rec: dict, pending: List[str], *, max_pending: int = 200) -> None:
@@ -1057,6 +1078,7 @@ def discover_resume_state(
     out_dir,
     *,
     resume_save_every_steps: Optional[int] = None,
+    resume_first_save_steps: Optional[int] = None,
     retries: int = 3,
     expected_world_size: Optional[int] = None,
     no_deepspeed: Optional[bool] = None,
@@ -1101,14 +1123,46 @@ def discover_resume_state(
             f".resume-* slot(s) exist ({', '.join(protected[:6])}); refusing to delete candidates, guess by mtime, "
             "or silently restart from step 0"
         )
-    if resume_save_every_steps is not None and int(resume_save_every_steps) > 0:
+    first_save = resume_first_save_steps if resume_first_save_steps is not None else resume_save_every_steps
+    if first_save is not None and int(first_save) > 0:
         max_step = _max_logged_step(out_dir)
-        if max_step >= int(resume_save_every_steps):
+        if max_step >= int(first_save):
             raise RuntimeError(
-                f"Prior train_log.jsonl in {out_dir} reached step={max_step} (>= resume_save_every_steps="
-                f"{int(resume_save_every_steps)}), but no resume_state symlink exists; refusing to silently restart from step 0"
+                f"Prior train_log.jsonl in {out_dir} reached step={max_step} (>= first resume save step {int(first_save)}), "
+                "but no resume_state symlink exists; refusing to silently restart from step 0"
             )
     return None
+
+
+def _prepared_resume_args(args):
+    source = args.prepared_resume_source
+    staged = args.prepared_resume_local
+    owner_pid = args.prepared_resume_parent
+    if args.expect_no_resume and any(value is not None for value in (source, staged, owner_pid, args.resume_from_state_dir)):
+        raise ValueError("expect_no_resume cannot be combined with prepared or explicit resume")
+    if source is None and staged is None and owner_pid is None:
+        return None
+    if source is None or staged is None or owner_pid is None or owner_pid <= 0:
+        raise ValueError("Prepared resume requires source, local checkpoint and a positive parent PID")
+    if not source.is_absolute() or not staged.is_absolute() or source == staged:
+        raise ValueError("Prepared resume requires distinct absolute source and local paths")
+    if args.resume_from_state_dir is not None:
+        raise ValueError("Prepared resume cannot override an explicit resume_from_state_dir")
+    return source, staged, owner_pid
+
+
+def _require_prepared_resume_source(out_dir, source):
+    if _managed_resume_target(out_dir / "resume_state") != source:
+        raise RuntimeError(f"Prepared resume source is no longer the active checkpoint in {out_dir}")
+
+
+def _require_no_resume(out_dir, source):
+    if source is not None:
+        raise RuntimeError(f"A resume checkpoint appeared after launch preparation in {out_dir}; retry pre-launch preparation")
+
+
+def _should_save_resume(step, stop_at_step, max_steps, first_save, interval):
+    return step < max_steps and (step == stop_at_step or (step >= first_save and (step - first_save) % interval == 0))
 
 
 def _snapshot_rng_state() -> dict:
@@ -1726,11 +1780,20 @@ def main() -> None:
     parser.add_argument("--task_override", type=str, default=None)
     parser.add_argument("--logging_frequency_override", type=int, default=None)
     parser.add_argument("--resume_save_every_steps", type=int, default=2000)
+    parser.add_argument("--resume_first_save_steps", type=int, default=None)
     parser.add_argument("--resume_from_state_dir", type=str, default=None)
+    parser.add_argument("--prepared_resume_source", type=Path, default=None)
+    parser.add_argument("--prepared_resume_local", type=Path, default=None)
+    parser.add_argument("--prepared_resume_parent", type=int, default=None)
+    parser.add_argument("--expect_no_resume", action="store_true")
     parser.add_argument(
         "--starvla_root", type=str, default=os.environ.get("STARVLA_ROOT", "third_party/starVLA")
     )
     args = parser.parse_args()
+    prepared_resume = _prepared_resume_args(args)
+    first_resume_save_step = args.resume_save_every_steps if args.resume_first_save_steps is None else args.resume_first_save_steps
+    if args.resume_save_every_steps <= 0 or first_resume_save_step <= 0:
+        raise ValueError("Resume interval and first save step must be positive")
     if args.starvla_root not in sys.path:
         sys.path.insert(0, args.starvla_root)
     from accelerate import Accelerator, DataLoaderConfiguration, DeepSpeedPlugin
@@ -1748,8 +1811,6 @@ def main() -> None:
     cfg.framework.qwenvl.base_vlm = str(stage_ckpt_for_load(cfg.framework.qwenvl.base_vlm))
     if cfg.eval.get("allow_tf32", False) is not False or cfg.framework.qwenvl.attn_implementation != "sdpa":
         raise ValueError("Unsupported precision or attention configuration")
-    if args.resume_save_every_steps <= 0:
-        raise ValueError("Resume interval must be positive")
     assert "CoT_prompt" not in cfg.datasets.vla_data, "Forbidden CoT_prompt detected in YAML!"
     assert list(cfg.datasets.vla_data.obs_image_size) == [256, 256], "Hard contract: 256x256 only!"
     action_horizon = int(cfg.framework.action_model.action_horizon)
@@ -1949,14 +2010,20 @@ def main() -> None:
             else:
                 ckpt_dir.mkdir(parents=True, exist_ok=True)
                 if args.resume_from_state_dir is None:
-                    with host_save_lock(), job_fence():
+                    resume_lock = host_save_lock() if prepared_resume is None and not args.expect_no_resume else nullcontext()
+                    with resume_lock, job_fence():
                         found_slot = discover_resume_state(
                             out_dir,
                             resume_save_every_steps=args.resume_save_every_steps,
+                            resume_first_save_steps=args.resume_first_save_steps,
                             expected_world_size=world_size,
                             no_deepspeed=bool(args.no_deepspeed),
-                            verify_payloads=True,
+                            verify_payloads=prepared_resume is None and not args.expect_no_resume,
                         )
+                        if args.expect_no_resume:
+                            _require_no_resume(out_dir, found_slot)
+                        if prepared_resume is not None and found_slot != prepared_resume[0]:
+                            raise RuntimeError(f"Prepared resume source is no longer the active checkpoint in {out_dir}")
                         retire_interrupted_saves(out_dir, protected_slot=found_slot)
                     if found_slot is not None:
                         discovery_payload[0] = str(found_slot)
@@ -2198,13 +2265,20 @@ def main() -> None:
     }
     attempted_steps = successful_steps = skipped_steps = 0
     post_resume_rng_snapshot = None
+    if args.expect_no_resume:
+        unexpected_resume_error = None
+        try:
+            _require_no_resume(out_dir, args.resume_from_state_dir or _managed_resume_target(out_dir / "resume_state"))
+        except BaseException as exc:
+            unexpected_resume_error = f"{type(exc).__name__}: {exc}"
+        _sync_rank_error(unexpected_resume_error)
     if args.resume_from_state_dir:
         import shutil
-        from ref_baselines.ckpt_io import _dir_size_bytes, _local_cache_root, prune_unpinned_cache, unpin_ckpt_for_pid
+        from ref_baselines.ckpt_io import _dir_size_bytes, _local_cache_root, pin_prepared_resume, prune_unpinned_cache, unpin_ckpt_for_pid
 
         resume_lock_cm = None
         resume_lock_err = None
-        if accelerator.is_main_process:
+        if accelerator.is_main_process and prepared_resume is None:
             try:
                 resume_lock_cm = host_save_lock()
                 resume_lock_cm.__enter__()
@@ -2217,7 +2291,7 @@ def main() -> None:
             res_src = Path(args.resume_from_state_dir)
             req_nastk = os.environ.get("AS_BASELINE_REQUIRE_NASTK", "0").strip() == "1"
             use_direct_flag = [False]
-            if accelerator.is_main_process and not req_nastk:
+            if accelerator.is_main_process and prepared_resume is None and not req_nastk:
                 try:
                     if _retry_resume_read(res_src.exists):
                         cache_root = _local_cache_root()
@@ -2240,7 +2314,14 @@ def main() -> None:
             source_slot = None
             try:
                 source_slot = _retry_resume_read(res_src.resolve, strict=True)
-                res_p = source_slot if use_direct_resume else stage_ckpt_for_load(source_slot)
+                if prepared_resume is not None:
+                    prepared_source, prepared_local, prepared_parent = prepared_resume
+                    _require_prepared_resume_source(out_dir, prepared_source)
+                    if source_slot != prepared_source:
+                        raise RuntimeError(f"Resume source no longer matches the prepared checkpoint in {out_dir}")
+                    res_p = pin_prepared_resume(prepared_source, prepared_local, owner_pid=prepared_parent)
+                else:
+                    res_p = source_slot if use_direct_resume else stage_ckpt_for_load(source_slot)
             except BaseException as exc:
                 stage_err = f"staging resume_state failed: {type(exc).__name__}: {exc}"
             try:
@@ -2248,11 +2329,18 @@ def main() -> None:
                 load_path, rmeta = _select_validated_resume(
                     source_slot, res_p, resume_identity, world_size=world_size, rank=rank,
                     no_deepspeed=bool(args.no_deepspeed), stop_at_step=stop_at_step,
+                    allow_direct_source=prepared_resume is None,
                 )
                 successful_steps = rmeta["successful_steps"]
                 attempted_steps = rmeta["attempted_steps"]
                 skipped_steps = rmeta["skipped_steps"]
+                load_start = time.perf_counter()
+                if accelerator.is_main_process:
+                    print(f"[PERF] phase=resume_load_start step={successful_steps}", flush=True)
                 accelerator.load_state(str(load_path))
+                postcheck_start = time.perf_counter()
+                if accelerator.is_main_process:
+                    print(f"[PERF] phase=resume_load_done step={successful_steps} load_s={postcheck_start - load_start:.2f}", flush=True)
                 post_err = None
                 try:
                     _verify_restored_training_state(
@@ -2273,6 +2361,8 @@ def main() -> None:
                 except BaseException as exc:
                     post_err = f"post-load verification failed: {type(exc).__name__}: {exc}"
                 _sync_rank_error(post_err)
+                if accelerator.is_main_process:
+                    print(f"[PERF] phase=resume_postcheck_done step={successful_steps} verify_s={time.perf_counter() - postcheck_start:.2f}", flush=True)
                 accelerator.wait_for_everyone()
             finally:
                 if (not use_direct_resume) and res_p is not None:
@@ -2360,6 +2450,8 @@ def main() -> None:
             "csdw_weights_path": args.csdw_weights_path,
             "slow_lowdim_cache": bool(dataset._enable_lowdim_cache),
         }
+        if args.resume_first_save_steps is not None:
+            run_manifest["resume_first_save_steps"] = args.resume_first_save_steps
         (out_dir / "run_manifest.json").write_text(json.dumps(run_manifest, indent=2), encoding="utf-8")
     from scripts.cluster import OptionalWandbRun
 
@@ -2522,9 +2614,7 @@ def main() -> None:
                     data_wait = save_time = 0.0
                     running_loss = 0.0
                     n_loss = 0
-                if successful_steps < max_steps and (
-                    successful_steps % args.resume_save_every_steps == 0 or successful_steps == stop_at_step
-                ):
+                if _should_save_resume(successful_steps, stop_at_step, max_steps, first_resume_save_step, args.resume_save_every_steps):
                     save_start = time.perf_counter()
                     if accelerator.is_main_process:
                         print(f"[PERF] phase=resume_save_start step={successful_steps}", flush=True)

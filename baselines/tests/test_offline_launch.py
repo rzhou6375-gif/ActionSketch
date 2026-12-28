@@ -1,0 +1,267 @@
+import hashlib
+import json
+import os
+from pathlib import Path
+import threading
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from ref_baselines import ckpt_io, train_stage1_slow as slow
+from scripts import cluster, download_assets as assets, run_pipeline as pipeline
+
+
+def _assets(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    model = data / assets.QWEN
+    model.mkdir(parents=True)
+    weights = data / assets.VLACT
+    weights.parent.mkdir(parents=True)
+    weights.write_bytes(b"weights")
+    (data / assets.RESNET).write_bytes(b"resnet")
+    (model / "config.json").write_text("{}")
+    (model / "model.safetensors").write_bytes(b"test weights")
+    monkeypatch.setattr(assets, "VLACT_SHA256", assets.sha256_file(weights))
+    monkeypatch.setattr(assets, "RESNET_SHA256", assets.sha256_file(data / assets.RESNET))
+    files = {name: assets.sha256_file(model / name) for name in ("model.safetensors", "config.json")}
+    receipt = model / "verified_model_sha256.json"
+    receipt.write_text(json.dumps(dict(files=files, revision="rev_1", repo="Qwen/" + assets.QWEN)))
+    return data, receipt
+
+
+def test_offline_primary_one_pass_keeps_provenance_and_cancel(tmp_path, monkeypatch):
+    data, receipt = _assets(tmp_path, monkeypatch)
+    expected = assets.build_assets_provenance(data, data, skip_raw=True)
+    def forbidden(*args, **kwargs):
+        pytest.fail("unused raw data was scanned, or a redundant child was started")
+    monkeypatch.setattr(assets, "resolve_raw_dir", forbidden)
+    monkeypatch.setattr(assets, "verify_raw", forbidden)
+    monkeypatch.setattr(cluster, "_run_attempt", forbidden)
+    monkeypatch.setattr(cluster, "slot_env", lambda *a: {})
+    queue = cluster.Queue(tmp_path, list("01234567"), {})
+    queue.run_uuid = "test"
+    contract = tmp_path / "contract.json"
+    contract.write_text("{}")
+    counts = []
+    old = assets.sha256_file
+
+    def observed(p, **kwargs):
+        counts.append(Path(p).name)
+        return old(p, **kwargs)
+
+    monkeypatch.setattr(assets, "sha256_file", observed)
+    result = pipeline._verify_local_training_assets(queue, data, contract)
+    assert result == expected
+    assert counts.count(Path(assets.VLACT).name) == counts.count("model.safetensors") == 1
+    assert (queue.control / "assets/download.done").is_file()
+    (data / assets.VLACT).write_bytes(b"badfile")
+    with pytest.raises(ValueError, match="VLAct"):
+        assets.verified_training_assets(data, prepare_links=False, stop=queue.stop)
+    (data / assets.VLACT).write_bytes(b"weights")
+    (receipt.parent / "model.safetensors").write_bytes(b"test weightX")
+    with pytest.raises(ValueError, match="receipt"):
+        assets.verified_training_assets(data, prepare_links=False, stop=queue.stop)
+    receipt.rename(receipt.with_suffix(".saved"))
+    monkeypatch.setenv("STRICT_MODEL_RECEIPT", "0")
+    with pytest.raises(ValueError, match="header"):
+        assets.verified_training_assets(data, prepare_links=False, stop=queue.stop)
+    monkeypatch.setenv("STRICT_MODEL_RECEIPT", "1")
+    with pytest.raises(FileNotFoundError, match="receipt"):
+        assets.verified_training_assets(data, prepare_links=False, stop=queue.stop)
+    queue.stop.set()
+    with pytest.raises(InterruptedError):
+        assets.sha256_file(data / assets.VLACT, stop=queue.stop)
+
+
+def test_prefetch_runs_alongside_handshake_but_rechecks_changed_files(tmp_path, monkeypatch):
+    data, receipt = _assets(tmp_path, monkeypatch)
+    queue = SimpleNamespace(stop=threading.Event())
+    warm = threading.Event()
+    release = threading.Event()
+    original = pipeline.verified_training_assets
+    monkeypatch.setattr(assets, "_SHA256_MEMO_MIN_BYTES", 1)
+    monkeypatch.setattr(assets, "_SHA256_CACHE", {})
+
+    def warm_files(*args, **kwargs):
+        result = original(*args, **kwargs)
+        warm.set()
+        assert release.wait(8)
+        return result
+
+    def barrier(q, rank, nodes, **kw):
+        assert warm.wait(8)
+        (receipt.parent / "model.safetensors").write_bytes(b"test weightX")
+        release.set()
+        return "current"
+
+    monkeypatch.setattr(pipeline, "generation_barrier", barrier)
+    monkeypatch.setattr(pipeline, "verified_training_assets", warm_files)
+    assert pipeline._join_with_asset_prefetch(queue, data, 1, 2, prefetch=True) == "current"
+    with pytest.raises(ValueError, match="receipt"):
+        original(data, prepare_links=False, stop=queue.stop)
+
+
+def test_barrier_failure_cancels_reader_without_new_launch(tmp_path, monkeypatch):
+    started = threading.Event()
+    ended = threading.Event()
+    queue = SimpleNamespace(stop=threading.Event())
+
+    def prefetch(data, *, prepare_links, stop):
+        started.set()
+        if stop.wait(4):
+            ended.set()
+
+    def cancelled(*args, **kwargs):
+        assert started.wait(4)
+        raise InterruptedError("remote cancelled")
+
+    monkeypatch.setattr(pipeline, "verified_training_assets", prefetch)
+    monkeypatch.setattr(pipeline, "generation_barrier", cancelled)
+    with pytest.raises(InterruptedError, match="remote cancelled"):
+        pipeline._join_with_asset_prefetch(queue, tmp_path, 1, 2, prefetch=True)
+    assert ended.is_set()
+
+
+def _job(tmp_path, monkeypatch, kind, modern):
+    recipe = pipeline.Recipe(tmp_path / "nas", tmp_path, "rc24", 75000, "12d", 8, "PandaOmron")
+    folder = recipe.slow_dir(kind, 42)
+    source = folder / ".resume-batch2000"
+    model = source / "pytorch_model"
+    model.mkdir(parents=True)
+    (source / "latest").write_text("pytorch_model")
+    torch.save({"last_epoch": 2000, "base_lrs": [1e-4]}, source / "custom_checkpoint_0.pkl")
+    torch.save({"module": {"w": torch.ones(2)}}, model / "mp_rank_00_model_states.pt")
+    for i in range(8):
+        torch.save(slow._snapshot_rng_state(), source / f"random_states_{i}.pkl")
+        torch.save({"step": 2000, "exp_avg": torch.ones(16)}, model / f"bf16_zero_pp_rank_{i}_mp_rank_00_optim_states.pt")
+    files = sorted(p.relative_to(source).as_posix() for p in source.rglob("*") if p.is_file())
+    meta = dict(world_size=8, max_steps=75000, target_type=kind, seed=42, slot_files=files,
+                successful_steps=2000, attempted_steps=2000, skipped_steps=0)
+    if modern:
+        shas = {k: hashlib.sha256((source / k).read_bytes()).hexdigest() for k in files}
+        meta.update(slot_format_version=2, slot_write_token="batch2000", slot_file_sha256=shas,
+                    slot_file_sizes={k: (source / k).stat().st_size for k in files})
+    (source / "resume_meta.json").write_text(json.dumps(meta))
+    monkeypatch.setenv("AS_BASELINE_LOCAL_CKPT_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("AS_BASELINE_STAGE_CKPT", "auto")
+    monkeypatch.setenv("AS_BASELINE_NAS_PREFIXES", str(tmp_path / "nas"))
+    monkeypatch.delenv("AS_BASELINE_REQUIRE_NASTK", raising=False)
+    monkeypatch.setattr(ckpt_io, "resolve_nastk_bin", lambda: None)
+    monkeypatch.setattr(slow, "_managed_resume_target", lambda *a, **k: source.resolve())
+    return recipe.slow(kind, 42), folder, source.resolve()
+
+
+@pytest.mark.parametrize("kind", ["motion", "cmd"])
+@pytest.mark.parametrize("modern", [False, True])
+def test_prelaunch_one_stage_eight_readers_and_owner_cleanup(tmp_path, monkeypatch, kind, modern):
+    cmd, folder, source = _job(tmp_path, monkeypatch, kind, modern)
+    real_stage = ckpt_io.stage_ckpt_for_load
+    calls = []
+
+    def count(path, **kwargs):
+        calls.append((path, kwargs))
+        return real_stage(path, **kwargs)
+
+    monkeypatch.setattr(ckpt_io, "stage_ckpt_for_load", count)
+    with pipeline._prepare_slow_launch(cmd, folder, 8) as launch:
+        opt = lambda name: launch.args[launch.args.index("--" + name) + 1]
+        assert launch.ranks == 8 and opt("resume_first_save_steps") == "2000" and opt("resume_save_every_steps") == "3000"
+        assert int(opt("prepared_resume_parent")) == os.getpid()
+        assert Path(opt("prepared_resume_source")) == source
+        local = Path(opt("prepared_resume_local"))
+        assert not ckpt_io.is_nas_path(local)
+        for rank in range(8):
+            assert ckpt_io.pin_prepared_resume(source, local, owner_pid=os.getpid()) == local
+            meta = slow._validate_resume_for_load(local, source, {"target_type": kind}, world_size=8,
+                                                   rank_filter=rank, no_deepspeed=False, stop_at_step=75000)
+            assert meta["successful_steps"] == 2000
+    assert calls == [(source, {"allow_direct_fallback": False})]
+    assert not list((tmp_path / "cache/meta").glob("*.pid.*"))
+    assert (source / "resume_meta.json").is_file()
+
+
+def test_post_copy_slot_swap_does_not_start_or_unpin_early(tmp_path, monkeypatch):
+    cmd, folder, source = _job(tmp_path, monkeypatch, "cmd", False)
+    real_stage = ckpt_io.stage_ckpt_for_load
+    current = [source]
+    monkeypatch.setattr(slow, "_managed_resume_target", lambda *a, **k: current[0])
+
+    def swap(*args, **kwargs):
+        result = real_stage(*args, **kwargs)
+        current[0] = source.with_name(".resume-next")
+        return result
+
+    monkeypatch.setattr(ckpt_io, "stage_ckpt_for_load", swap)
+    with pytest.raises(RuntimeError, match="changed"):
+        with pipeline._prepare_slow_launch(cmd, folder, 8):
+            pytest.fail("slot changed before launch")
+    assert not list((tmp_path / "cache/meta").glob("*.pid.*"))
+
+
+def test_corrupt_source_must_not_launch_or_replace_slot(tmp_path, monkeypatch):
+    cmd, folder, source = _job(tmp_path, monkeypatch, "motion", True)
+    shard = source / "pytorch_model/mp_rank_00_model_states.pt"
+    shard.write_bytes(bytes(shard.stat().st_size))
+    with pytest.raises(ValueError, match="SHA-256"):
+        with pipeline._prepare_slow_launch(cmd, folder, 8):
+            pytest.fail("corrupt resume")
+    assert not list((tmp_path / "cache/meta").glob("*.pid.*"))
+    assert not list((tmp_path / "cache/meta").glob("*.rejected.json"))
+
+
+def test_legacy_source_changed_during_copy_refused_even_when_meta_matches(tmp_path, monkeypatch):
+    cmd, folder, source = _job(tmp_path, monkeypatch, "motion", False)
+    real_stage = ckpt_io.stage_ckpt_for_load
+
+    def replace_earlier_file(*args, **kwargs):
+        staged = real_stage(*args, **kwargs)
+        shard = source / "pytorch_model/mp_rank_00_model_states.pt"
+        replaced = source / "swap"
+        replaced.write_bytes(bytes(shard.stat().st_size))
+        os.replace(replaced, shard)
+        return staged
+
+    monkeypatch.setattr(ckpt_io, "stage_ckpt_for_load", replace_earlier_file)
+    with pytest.raises(ckpt_io.CkptStageError, match="source changed"):
+        with pipeline._prepare_slow_launch(cmd, folder, 8):
+            pytest.fail("changed source")
+    assert not list((tmp_path / "cache/meta").glob("*.pid.*"))
+
+
+def test_fresh_launch_pins_absence(tmp_path):
+    recipe = pipeline.Recipe(tmp_path, tmp_path, "rc24", 75000, "12d", 8, "PandaOmron")
+    with pipeline._prepare_slow_launch(recipe.slow("cmd", 42), recipe.slow_dir("cmd", 42), 8) as cmd:
+        assert "--expect_no_resume" in cmd.args
+        assert "--prepared_resume_source" not in cmd.args
+
+
+def test_model_pins_exist_before_ranks_and_unwind_on_launch_failure(tmp_path, monkeypatch):
+    data, _ = _assets(tmp_path, monkeypatch)
+    monkeypatch.setenv("AS_BASELINE_LOCAL_CKPT_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("AS_BASELINE_NAS_PREFIXES", str(data))
+    monkeypatch.setenv("AS_BASELINE_STAGE_CKPT", "auto")
+    monkeypatch.setattr(ckpt_io, "resolve_nastk_bin", lambda: None)
+    queue = cluster.Queue(tmp_path, ["0"], dict(AS_BASELINE_BASE_VLM=str(data / assets.QWEN),
+                                                AS_BASELINE_VLACT_CKPT=str(data / assets.VLACT)))
+    recipe = pipeline.Recipe(tmp_path, tmp_path, "rc24", 75000, "12d", 8, "PandaOmron")
+    with pytest.raises(RuntimeError, match="child failed"):
+        with pipeline._warm_slow_models(queue, {"rc24": recipe}, True):
+            assert len(list((tmp_path / "cache/meta").glob("*.pid.*"))) == 2
+            def no_copy(*args, **kwargs):
+                pytest.fail("model was copied twice")
+            monkeypatch.setattr(ckpt_io, "_copy_one_file", no_copy)
+            for p in queue.env.values():
+                assert ckpt_io.stage_ckpt_for_load(p).exists()
+            raise RuntimeError("child failed")
+    assert not list((tmp_path / "cache/meta").glob("*.pid.*"))
+
+
+def test_asset_stop_checks_current_generation_only(tmp_path):
+    queue = cluster.Queue(tmp_path, ["0"], {})
+    queue.run_uuid = "current"
+    queue.control.mkdir(exist_ok=True, parents=True)
+    (queue.control / "cancel_previous.json").write_text("{}")
+    assert not pipeline._AssetStop(queue).is_set()
+    (queue.control / "cancel_current.json").write_text("{}")
+    assert pipeline._AssetStop(queue).is_set()

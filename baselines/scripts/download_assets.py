@@ -7,6 +7,7 @@ import json
 import os
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 from zipfile import ZipFile
@@ -27,9 +28,11 @@ def _asset_identity(st):
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
-def sha256_file(path):
+def sha256_file(path, *, stop=None):
     p = Path(path)
     st = p.stat()
+    if stop is not None and stop.is_set():
+        raise InterruptedError("Asset verification cancelled")
     cache_key = None
     cached = None
     digest = hashlib.sha256()
@@ -44,6 +47,8 @@ def sha256_file(path):
         if cached is None:
             buf = memoryview(bytearray(min(8 << 20, max(4096, st.st_size))))
             while n := stream.readinto(buf):
+                if stop is not None and stop.is_set():
+                    raise InterruptedError("Asset verification cancelled")
                 digest.update(buf[:n])
         if cache_key is not None and (
             _asset_identity(os.fstat(stream.fileno())) != cache_key[1]
@@ -672,7 +677,9 @@ def resolve_raw_dir(data_dir):
     return local_raw
 
 
-def build_assets_provenance(data_dir, raw_dir, *, skip_rua=True, strict=True, skip_raw=False, allow_missing_receipt=False):
+def build_assets_provenance(data_dir, raw_dir, *, skip_rua=True, strict=True, skip_raw=False, allow_missing_receipt=False,
+                            file_digest=None, check_headers=False):
+    file_digest = file_digest or sha256_file
     data = Path(data_dir)
     raw = Path(raw_dir)
     if skip_raw:
@@ -691,12 +698,12 @@ def build_assets_provenance(data_dir, raw_dir, *, skip_rua=True, strict=True, sk
         weights = []
         for path in (data / VLACT, data / RESNET):
             if path.is_file():
-                weights.append(pool.submit(sha256_file, path))
+                weights.append(pool.submit(file_digest, path))
             elif strict:
                 raise FileNotFoundError(path)
             else:
                 weights.append(None)
-        models_prov = _model_provenance(data, skip_rua, strict, allow_missing_receipt, pool)
+        models_prov = _model_provenance(data, skip_rua, strict, allow_missing_receipt, pool, file_digest, check_headers)
         vlact_sha, resnet_sha = (job.result() if job is not None else "" for job in weights)
     return {
         "raw_manifest_sha256": raw_manifest_sha,
@@ -706,7 +713,7 @@ def build_assets_provenance(data_dir, raw_dir, *, skip_rua=True, strict=True, sk
     }
 
 
-def _model_provenance(data, skip_rua, strict, allow_missing_receipt, pool):
+def _model_provenance(data, skip_rua, strict, allow_missing_receipt, pool, file_digest, check_headers):
     models_spec = [("Qwen/" + QWEN, data / QWEN)]
     if not skip_rua:
         models_spec.append(("Haodong082399/" + RUA, data / RUA))
@@ -716,12 +723,28 @@ def _model_provenance(data, skip_rua, strict, allow_missing_receipt, pool):
         receipt = _find_model_receipt(folder)
         if (folder / "config.json").is_file():
             shards = check_model(folder)
+            if check_headers and receipt is None and allow_missing_receipt:
+                for name in sorted(shards):
+                    if not _is_valid_safetensors_file(folder / name):
+                        raise ValueError(f"Corrupted safetensors header in {folder / name}")
             names = shards | {
                 p.name for p in folder.iterdir()
                 if p.is_file() and p.suffix in {".json", ".txt", ".model", ".jinja"} and p != in_dir_receipt
             }
             sorted_names = sorted(names)
-            files = dict(zip(sorted_names, pool.map(sha256_file, (folder / n for n in sorted_names))))
+            if check_headers and receipt is None and strict and not allow_missing_receipt:
+                raise FileNotFoundError(f"Missing verified model SHA-256 receipt for {repo}: {in_dir_receipt}")
+            if check_headers and receipt is not None:
+                before = json.loads(receipt.read_text(encoding="utf-8"))
+                if (
+                    not isinstance(before, dict)
+                    or before.get("repo") != repo
+                    or not _is_valid_revision(before.get("revision"))
+                    or not isinstance(before.get("files"), dict)
+                    or set(before["files"]) != names
+                ):
+                    raise ValueError(f"Model inventory mismatch for {repo}")
+            files = dict(zip(sorted_names, pool.map(file_digest, (folder / n for n in sorted_names))))
             revision = ""
             if receipt is not None:
                 saved = json.loads(receipt.read_text(encoding="utf-8"))
@@ -784,7 +807,7 @@ def _model_ready_local(folder, repo, revision):
         return False
 
 
-def download_assets(data_dir, include_sam3=False, skip_rua=False, offline=False, kitchen=None, skip_raw=False):
+def _prepare_data_links(data_dir):
     data = Path(data_dir)
     data.mkdir(parents=True, exist_ok=True)
     parent_data = Path(__file__).resolve().parents[2] / "DATA"
@@ -826,10 +849,41 @@ def download_assets(data_dir, include_sam3=False, skip_rua=False, offline=False,
                 dst_link.symlink_to(src_shared.resolve(), target_is_directory=src_shared.is_dir())
             except OSError:
                 pass
+    return data
+
+
+def verified_training_assets(data_dir, *, prepare_links, stop):
+    from scripts.cluster import _retry_control_io
+
+    data = _prepare_data_links(data_dir) if prepare_links else Path(data_dir)
+
+    def digest(path):
+        start = time.monotonic()
+        if _retry_control_io(lambda: path.stat().st_size, stop=stop) >= _SHA256_MEMO_MIN_BYTES:
+            print(f"[PERF] phase=asset_digest_start file={path.name}", flush=True)
+        result = _retry_control_io(lambda: sha256_file(path, stop=stop), stop=stop)
+        if time.monotonic() - start >= 0.5:
+            print(f"[PERF] phase=asset_digest file={path.name} duration_s={time.monotonic() - start:.2f}", flush=True)
+        return result
+
+    prov = build_assets_provenance(
+        data, data, skip_rua=True, strict=True, skip_raw=True, check_headers=True,
+        allow_missing_receipt=os.environ.get("STRICT_MODEL_RECEIPT", "0").strip() != "1",
+        file_digest=digest,
+    )
+    if prov["vlact_sha256"] != VLACT_SHA256:
+        raise ValueError("VLAct SHA-256 mismatch")
+    if prov["resnet_sha256"] != RESNET_SHA256:
+        raise ValueError("ResNet-18 checksum mismatch")
+    return prov
+
+
+def download_assets(data_dir, include_sam3=False, skip_rua=False, offline=False, kitchen=None, skip_raw=False):
+    data = _prepare_data_links(data_dir)
     dataset = dataset_root(data)
     pre_mount_man = dataset / "benchmarks/robocasa_mimicgen/manifest_sha256.json"
-    pre_mount_sha = sha256_file(pre_mount_man) if pre_mount_man.is_file() else ""
-    raw = resolve_raw_dir(data)
+    pre_mount_sha = sha256_file(pre_mount_man) if not skip_raw and pre_mount_man.is_file() else ""
+    raw = resolve_raw_dir(data) if not skip_raw or kitchen else dataset / "benchmarks/robocasa_mimicgen"
     os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
     models = [("Qwen/" + QWEN, data / QWEN)]
     if not skip_rua:

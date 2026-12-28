@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
@@ -182,8 +183,9 @@ def _lock_timeout_s() -> float:
 
 
 @contextmanager
-def _key_lock(lock_path: Path, *, nonblocking: bool = False) -> Iterator[bool]:
+def _key_lock(lock_path: Path, *, nonblocking: bool = False, timeout_s: Optional[float] = None) -> Iterator[bool]:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
+    timeout_s = _lock_timeout_s() if timeout_s is None else timeout_s
     if fcntl is not None:
         fh = lock_path.open("a+", encoding="utf-8")
         acquired = False
@@ -197,7 +199,6 @@ def _key_lock(lock_path: Path, *, nonblocking: bool = False) -> Iterator[bool]:
                 yield acquired
                 return
             t0 = time.monotonic()
-            timeout_s = _lock_timeout_s()
             while True:
                 try:
                     fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -237,7 +238,6 @@ def _key_lock(lock_path: Path, *, nonblocking: bool = False) -> Iterator[bool]:
         return
 
     t0 = time.monotonic()
-    timeout_s = _lock_timeout_s()
     while True:
         try:
             os.mkdir(str(lock_dir))
@@ -546,7 +546,46 @@ def _checkpoint_file_sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _stage(path: Union[str, Path], *, force: bool = False) -> Path:
+def _source_manifest(files):
+    return [
+        {"rel": rel, "src": str(f_real), "dev": dev, "ino": ino, "size": sz, "mtime_ns": mt, "ctime_ns": ct}
+        for rel, f_real, dev, ino, sz, mt, ct in files
+    ]
+
+
+def _source_cache_key(source: Path, is_dir: bool, files: list) -> str:
+    payload = json.dumps(
+        {"src": str(source), "is_dir": is_dir, "files": files}, sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:20]
+
+
+def _snapshot_staged_resume(path: Path, files: list) -> dict:
+    snapshot = {}
+    for row in files:
+        relative = row["rel"]
+        name = Path(relative)
+        if not name.parts or name.anchor or ".." in name.parts or name.as_posix() != relative:
+            raise CkptStageError("Invalid prepared resume file name")
+        local = path / name
+        if local.resolve(strict=True) != local or not local.is_file():
+            raise CkptStageError("Invalid file in prepared resume snapshot")
+        signature = _stat_sig(local)
+        if signature[2] != row["size"]:
+            raise CkptStageError("Prepared resume snapshot size changed")
+        snapshot[relative] = list(signature)
+    if not snapshot or len(snapshot) != len(files):
+        raise CkptStageError("Invalid prepared resume file manifest")
+    return snapshot
+
+
+def _write_ready(ready_path: Path, key: str, record: dict) -> None:
+    temp = ready_path.parent / f".nastk_tmp_ready_{key}_{os.getpid()}.json"
+    temp.write_text(json.dumps(record, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(temp, ready_path)
+
+
+def _stage(path: Union[str, Path], *, force: bool = False, prepare_resume: bool = False) -> Path:
     src_in = Path(path).expanduser()
     if src_in.is_symlink() and not src_in.exists():
         raise CkptStageError(f"Broken checkpoint link: {src_in}")
@@ -555,6 +594,7 @@ def _stage(path: Union[str, Path], *, force: bool = False) -> Path:
     src_real = Path(os.path.realpath(str(src_in)))
 
     is_dir, files = _collect_files(src_in)
+    prepare_resume = prepare_resume and is_dir and src_real.name.startswith(".resume-")
     on_nas = (
         is_nas_path(src_in)
         or is_nas_path(src_real)
@@ -602,26 +642,26 @@ def _stage(path: Union[str, Path], *, force: bool = False) -> Path:
     meta_root = cache_root / "meta"
     cache_root.mkdir(parents=True, exist_ok=True)
     meta_root.mkdir(parents=True, exist_ok=True)
-    manifest_rows = [
-        {"rel": rel, "src": str(f_real), "dev": dev, "ino": ino, "size": sz, "mtime_ns": mt, "ctime_ns": ct}
-        for rel, f_real, dev, ino, sz, mt, ct in files
-    ]
-    key_payload = json.dumps(
-        {"src": str(src_real), "is_dir": is_dir, "files": manifest_rows},
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
-    key = hashlib.sha256(key_payload).hexdigest()[:20]
+    manifest_rows = _source_manifest(files)
+    key = _source_cache_key(src_real, is_dir, manifest_rows)
     safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", src_real.name)[:48] or "ckpt"
     target_dir = cache_root / "entries" / f"{safe_name}_{key}"
     result_path = target_dir if is_dir else (target_dir / src_in.name)
     ready_p = meta_root / f"{key}.ready.json"
     rejected_p = meta_root / f"{key}.rejected.json"
     lock_p = cache_root / ".locks" / f"{key}.lock"
+    report_copy = is_dir and on_nas
+    lock_start = time.monotonic()
+    if report_copy:
+        print(f"[CKPT_STAGE][PROGRESS] key={key} phase=key_lock_wait", flush=True)
 
     with _key_lock(lock_p):
+        if report_copy:
+            print(f"[CKPT_STAGE][PROGRESS] key={key} phase=key_lock elapsed_s={time.monotonic() - lock_start:.2f}", flush=True)
         if rejected_p.is_symlink():
             raise CkptStageError(f"Unexpected local resume entry metadata link: {rejected_p}")
+        if prepare_resume and ready_p.is_symlink():
+            raise CkptStageError("Unexpected ready record symlink for prepared resume")
         rebuild_rejected = rejected_p.exists()
         if not rebuild_rejected and ready_p.is_file() and not target_dir.is_symlink():
             try:
@@ -639,7 +679,10 @@ def _stage(path: Union[str, Path], *, force: bool = False) -> Path:
                         for r in manifest_rows
                     )
                 )
-            except (OSError, ValueError, TypeError, AttributeError):
+                if files_ok and prepare_resume:
+                    snapshot = ready_doc.get("staged_files")
+                    files_ok = isinstance(snapshot, dict) and snapshot == _snapshot_staged_resume(target_dir, manifest_rows)
+            except (CkptStageError, OSError, ValueError, TypeError, AttributeError):
                 files_ok = False
             if files_ok:
                 _pin_cache_hit(cache_root, key)
@@ -659,7 +702,16 @@ def _stage(path: Union[str, Path], *, force: bool = False) -> Path:
         ready_p.unlink(missing_ok=True)
 
         total_bytes = sum(sz for _rel, _f_real, _d, _i, sz, _mt, _ct in files)
+        workers = 1
+        if prepare_resume and on_nas and not rebuild_rejected:
+            workers_value = os.environ.get("AS_BASELINE_RESUME_STAGE_COPY_WORKERS", "").strip()
+            if workers_value not in ("", "1", "2"):
+                raise CkptStageError("AS_BASELINE_RESUME_STAGE_COPY_WORKERS must be 1 or 2")
+            workers = int(workers_value) if workers_value else (2 if total_bytes >= 32 << 30 else 1)
+        allocation_start = time.monotonic()
         with _key_lock(cache_root / ".locks" / "allocation.lock"):
+            if report_copy:
+                print(f"[CKPT_STAGE][PROGRESS] key={key} phase=allocation_lock elapsed_s={time.monotonic() - allocation_start:.2f} files={len(files)} workers={workers}", flush=True)
             if rebuild_rejected and (
                 target_dir.is_symlink()
                 or (target_dir.exists() and (not target_dir.is_dir() or target_dir.resolve(strict=True) != target_dir))
@@ -672,40 +724,63 @@ def _stage(path: Union[str, Path], *, force: bool = False) -> Path:
             _evict_lru_if_needed(cache_root, total_bytes, active_key=key)
             target_dir.mkdir(parents=True, exist_ok=False)
             nastk_bin = resolve_nastk_bin()
-            methods: set[str] = set()
             t0 = time.monotonic()
-            for rel, f_real, dev, ino, sz, mt, ct in files:
+
+            def copy_file(item):
+                index, (rel, f_real, dev, ino, sz, mt, ct) = item
                 dst_f = target_dir / rel
                 file_bin = nastk_bin if is_nas_path(f_real) else None
                 expected_sig = (dev, ino, sz, mt, ct)
-                methods.add(_copy_one_file(f_real, dst_f, expected_sig, file_bin))
-                if rebuild_rejected and (
-                    _checkpoint_file_sha256(dst_f) != _checkpoint_file_sha256(f_real)
-                    or _stat_sig(f_real) != expected_sig
-                ):
-                    raise CkptStageError(f"Rebuilt checkpoint differs from its source: {f_real}")
+                tag = f"[CKPT_STAGE][PROGRESS] key={key} file={index}/{len(files)} bytes={sz}"
+                copy_start = time.monotonic()
+                if report_copy:
+                    print(f"{tag} phase=copy_start", flush=True)
+                try:
+                    method = _copy_one_file(f_real, dst_f, expected_sig, file_bin)
+                except (CkptStageError, OSError, ValueError, subprocess.SubprocessError) as exc:
+                    if report_copy:
+                        print(f"{tag} phase=copy_failed elapsed_s={time.monotonic() - copy_start:.2f} error={type(exc).__name__}", flush=True)
+                    raise
+                if report_copy:
+                    print(f"{tag} phase=copy_done elapsed_s={time.monotonic() - copy_start:.2f}", flush=True)
+                if rebuild_rejected:
+                    verify_start = time.monotonic()
+                    if report_copy:
+                        print(f"{tag} phase=rebuild_verify_start", flush=True)
+                    if (
+                        _checkpoint_file_sha256(dst_f) != _checkpoint_file_sha256(f_real)
+                        or _stat_sig(f_real) != expected_sig
+                    ):
+                        raise CkptStageError(f"Rebuilt checkpoint differs from its source: {f_real}")
+                    if report_copy:
+                        print(f"{tag} phase=rebuild_verify_done elapsed_s={time.monotonic() - verify_start:.2f}", flush=True)
+                return method
+
+            if workers == 1:
+                methods = set(map(copy_file, enumerate(files, 1)))
+            else:
+                pool = ThreadPoolExecutor(max_workers=workers)
+                try:
+                    copies = [pool.submit(copy_file, item) for item in enumerate(files, 1)]
+                    methods = {copy.result() for copy in as_completed(copies)}
+                finally:
+                    pool.shutdown(wait=True, cancel_futures=True)
 
             nas_files = [f_real for _rel, f_real, _d, _i, _sz, _mt, _ct in files if is_nas_path(f_real)]
             used_nastk = (len(nas_files) == 0) or (
                 "nastk cp" in methods and (not any(is_nas_path(f) and nastk_bin is None for f in nas_files))
             )
-            ready_tmp = meta_root / f".nastk_tmp_ready_{key}_{os.getpid()}.json"
-            ready_tmp.write_text(
-                json.dumps(
-                    {
-                        "key": key,
-                        "src": str(src_real),
-                        "is_dir": is_dir,
-                        "used_nastk": bool(used_nastk),
-                        "files": manifest_rows,
-                        "staged_ts": time.time(),
-                    },
-                    sort_keys=True,
-                )
-                + "\n",
-                encoding="utf-8",
-            )
-            os.replace(str(ready_tmp), str(ready_p))
+            ready_doc = {
+                "key": key,
+                "src": str(src_real),
+                "is_dir": is_dir,
+                "used_nastk": bool(used_nastk),
+                "files": manifest_rows,
+                "staged_ts": time.time(),
+            }
+            if prepare_resume:
+                ready_doc["staged_files"] = _snapshot_staged_resume(target_dir, manifest_rows)
+            _write_ready(ready_p, key, ready_doc)
             if rebuild_rejected:
                 rejected_p.unlink()
             _pin_entry_for_pid(meta_root, key)
@@ -720,9 +795,11 @@ def _stage(path: Union[str, Path], *, force: bool = False) -> Path:
         return result_path
 
 
-def stage_ckpt_for_load(path: Union[str, Path], *, force: bool = False) -> Path:
+def stage_ckpt_for_load(
+    path: Union[str, Path], *, force: bool = False, allow_direct_fallback: bool = True
+) -> Path:
     def _direct_nas_fallback(reason: object) -> Optional[Path]:
-        if force or os.environ.get("AS_BASELINE_REQUIRE_NASTK", "0").strip() == "1":
+        if force or not allow_direct_fallback or os.environ.get("AS_BASELINE_REQUIRE_NASTK", "0").strip() == "1":
             return None
         src_in = Path(path).expanduser()
         if (not src_in.exists()) or (src_in.is_symlink() and not src_in.exists()):
@@ -738,7 +815,10 @@ def stage_ckpt_for_load(path: Union[str, Path], *, force: bool = False) -> Path:
         return src_real
 
     try:
-        return _stage(path, force=force)
+        result = _stage(path, force=force, prepare_resume=not allow_direct_fallback)
+        if not allow_direct_fallback and is_nas_path(result):
+            raise CkptStageError("Refusing direct NAS checkpoint loading when local staging is required")
+        return result
     except CkptStageError as exc:
         fb = _direct_nas_fallback(exc)
         if fb is not None:
@@ -749,6 +829,64 @@ def stage_ckpt_for_load(path: Union[str, Path], *, force: bool = False) -> Path:
         if fb is not None:
             return fb
         raise CkptStageError(f"Checkpoint staging failed for {path}: {type(exc).__name__}") from exc
+
+
+def confirm_prepared_source(source: Path, staged: Path) -> None:
+    is_dir, files = _collect_files(source)
+    if not is_dir or _source_cache_key(source, True, _source_manifest(files)) != staged.name.rsplit("_", 1)[-1]:
+        raise CkptStageError("NAS resume source changed during preparation")
+
+
+def pin_prepared_resume(source: Path, staged: Path, *, owner_pid: int) -> Path:
+    cache_root = _local_cache_root()
+    entries = cache_root / "entries"
+    meta = cache_root / "meta"
+    locks = cache_root / ".locks"
+    if (
+        not source.is_absolute()
+        or not source.name.startswith(".resume-")
+        or staged.parent != entries
+        or not re.fullmatch(r".+_[0-9a-f]{20}", staged.name)
+        or type(owner_pid) is not int
+        or owner_pid <= 0
+        or any(folder.is_symlink() for folder in (entries, meta, locks))
+    ):
+        raise CkptStageError("Invalid prepared resume location or owner")
+    key = staged.name.rsplit("_", 1)[1]
+    ready_file = meta / f"{key}.ready.json"
+    rejected_file = meta / f"{key}.rejected.json"
+    owner_pin = meta / f"{key}.pid.{owner_pid}"
+    with _key_lock(locks / f"{key}.lock", timeout_s=30.0):
+        if staged.is_symlink() or not staged.is_dir() or rejected_file.exists() or rejected_file.is_symlink():
+            raise CkptStageError("Prepared resume directory is missing or rejected")
+        if owner_pin.is_symlink() or not owner_pin.is_file():
+            raise CkptStageError("Prepared resume owner pin is missing")
+        try:
+            owner = json.loads(owner_pin.read_text(encoding="utf-8"))
+            if owner["pid"] != owner_pid or not _pid_is_alive(
+                owner_pid, start_ticks=owner["start_ticks"], boot_id=owner["boot_id"]
+            ):
+                raise CkptStageError("Prepared resume owner pin is stale")
+            if ready_file.is_symlink():
+                raise CkptStageError("Prepared resume ready record is a symlink")
+            ready = json.loads(ready_file.read_text(encoding="utf-8"))
+            files = ready["files"]
+            if (
+                ready["key"] != key
+                or ready["src"] != str(source)
+                or ready["is_dir"] is not True
+                or not isinstance(files, list)
+                or _source_cache_key(source, True, files) != key
+            ):
+                raise CkptStageError("Prepared resume ready record does not match the source")
+            if os.environ.get("AS_BASELINE_REQUIRE_NASTK", "0").strip() == "1" and ready["used_nastk"] is not True:
+                raise CkptStageError("Prepared resume was not copied with required nastk")
+            if ready["staged_files"] != _snapshot_staged_resume(staged, files):
+                raise CkptStageError("Prepared resume snapshot changed since staging")
+        except (OSError, KeyError, TypeError, ValueError, AttributeError) as exc:
+            raise CkptStageError(f"Cannot verify prepared resume snapshot: {type(exc).__name__}") from exc
+        _pin_entry_for_pid(meta, key)
+    return staged
 
 
 def reject_staged_resume(path: Path, source: Path) -> None:

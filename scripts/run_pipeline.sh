@@ -247,6 +247,9 @@ if [ -n "${SWANLAB_API_KEY:-}" ]; then
     export SWANLAB_API_KEY
     _DEFAULT_SWANLAB_MODE="online"
 fi
+if [ "${_ACTIONSKETCH_TRAIN_ALL:-0}" = "1" ]; then
+    _DEFAULT_SWANLAB_MODE="disabled"
+fi
 export SWANLAB_MODE="${SWANLAB_MODE:-${ACTIONSKETCH_SWANLAB_MODE:-${_DEFAULT_SWANLAB_MODE}}}"
 export SWANLAB_ON_ONLINE_ERROR="${SWANLAB_ON_ONLINE_ERROR:-offline}"
 if [ "${OFFLINE_CLUSTER}" = "1" ]; then
@@ -790,13 +793,15 @@ else
     log_msg "[WARN] No explicit EGL vendor JSON found; relying on system libglvnd default discovery."
 fi
 
-if [ "${RUN_ACTIONSKETCH}" = "1" ] && [ "${CLI_PLAN_ONLY}" != "1" ]; then
-    _sl_as_ver="$("${PYTHON_BIN}" -c "import swanlab; print(getattr(swanlab, '__version__', 'ok'))" 2>/dev/null || echo missing)"
-    log_msg "[CHECK] ActionSketch swanlab=${_sl_as_ver} (SWANLAB_MODE=${SWANLAB_MODE:-offline})"
-fi
-if [ "${SHOULD_CHAIN_BASELINES}" = "1" ] && [ -x "${REPO_DIR}/baselines/.venv_train/bin/python" ]; then
-    _sl_bl_ver="$("${REPO_DIR}/baselines/.venv_train/bin/python" -c "import swanlab; print(getattr(swanlab, '__version__', 'ok'))" 2>/dev/null || echo missing)"
-    log_msg "[CHECK] Baselines swanlab=${_sl_bl_ver} (SWANLAB_MODE=${SWANLAB_MODE:-offline})"
+if [[ ! "${SWANLAB_MODE}" =~ ^[[:space:]]*[dD][iI][sS][aA][bB][lL][eE][dD][[:space:]]*$ ]]; then
+    if [ "${RUN_ACTIONSKETCH}" = "1" ] && [ "${CLI_PLAN_ONLY}" != "1" ]; then
+        _sl_as_ver="$("${PYTHON_BIN}" -c "import swanlab; print(getattr(swanlab, '__version__', 'ok'))" 2>/dev/null || echo missing)"
+        log_msg "[CHECK] ActionSketch swanlab=${_sl_as_ver} (SWANLAB_MODE=${SWANLAB_MODE:-offline})"
+    fi
+    if [ "${SHOULD_CHAIN_BASELINES}" = "1" ] && [ -x "${REPO_DIR}/baselines/.venv_train/bin/python" ]; then
+        _sl_bl_ver="$("${REPO_DIR}/baselines/.venv_train/bin/python" -c "import swanlab; print(getattr(swanlab, '__version__', 'ok'))" 2>/dev/null || echo missing)"
+        log_msg "[CHECK] Baselines swanlab=${_sl_bl_ver} (SWANLAB_MODE=${SWANLAB_MODE:-offline})"
+    fi
 fi
 
 if [ "${CLI_PLAN_ONLY}" != "1" ]; then
