@@ -75,7 +75,7 @@ printf 'CHOSEN=%s|%s|%s|%s|%s|%s|%s|%s\n' "$WORK_ROOT" "$RUN_TAG" "$_BASE_DATA_D
         result = launch(rank, "clean01")
         assert result.returncode == 0, result.stderr
         fields = result.stdout.split("CHOSEN=")[-1].strip().split("|")
-        assert fields == [new.as_posix(), "clean01", data.as_posix(), packs.as_posix(), "online", "0", "0", "0"]
+        assert fields == [new.as_posix(), "clean01", data.as_posix(), packs.as_posix(), "online", "auto", "auto", "0"]
     assert launch(0, "clean01").returncode != 0
     assert launch(0, "../bad").returncode != 0
     assert launch(0, "other", "--work-dir", old.as_posix()).returncode != 0

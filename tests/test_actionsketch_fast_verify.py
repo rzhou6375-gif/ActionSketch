@@ -150,6 +150,13 @@ def test_empty_ud_rebuild_and_shared_staging(tmp_path, monkeypatch):
         assert ckpt_io.stage_resume_for_load(empty) == tmp_path / "local"
     assert calls == [(empty, True)]
 
+    # The same global job may span nodes with separate /tmp mounts.
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    monkeypatch.setenv("ACTIONSKETCH_STAGE_CKPT", "auto")
+    monkeypatch.setattr(dist, "broadcast_object_list", lambda *a, **kw: pytest.fail("cross-node local path"))
+    assert ckpt_io.stage_shared_for_load(empty) == tmp_path / "local"
+    assert calls[-1] == (empty, False)
+
 
 def test_shared_direct_respects_explicit_transport_policy(tmp_path, monkeypatch):
     monkeypatch.setenv("ACTIONSKETCH_NAS_PREFIXES", str(tmp_path))

@@ -517,7 +517,7 @@ def _copy_one_file(
                     raise CkptStageError(f"Source checkpoint file mutated before nastk cp: {src_real}")
                 try:
                     proc = subprocess.run(
-                        [nastk_bin, "cp", str(src_real), str(tmp_target)],
+                        [nastk_bin, "cp", str(src_real), str(tmp_dir) + os.sep],
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         text=True,
@@ -529,19 +529,14 @@ def _copy_one_file(
                         time.sleep(float(attempt) * 1.5)
                     continue
                 if proc.returncode == 0:
-                    copied: Optional[Path] = None
-                    if tmp_target.is_file() and (not tmp_target.is_symlink()):
-                        copied = tmp_target
-                    elif tmp_target.is_dir() and (tmp_target / src_real.name).is_file() and (not (tmp_target / src_real.name).is_symlink()):
-                        copied = tmp_target / src_real.name
-                    if copied is not None and copied.stat().st_size == expected_size:
+                    if tmp_target.is_file() and not tmp_target.is_symlink() and tmp_target.stat().st_size == expected_size:
                         if _stat_sig(src_real) != expected_sig:
                             raise CkptStageError(f"Source checkpoint file mutated during nastk cp: {src_real}")
-                        os.replace(str(copied), str(dst_file))
+                        os.replace(str(tmp_target), str(dst_file))
                         return "nastk cp"
                     last_err = (
                         f"size mismatch or missing target after nastk cp: "
-                        f"expected={expected_size}, copied={copied}"
+                        f"expected={expected_size}, target={tmp_target}"
                     )
                 else:
                     last_err = (
@@ -721,14 +716,17 @@ def _stage_ckpt_for_load_impl(path: Union[str, Path], *, force: bool = False) ->
             mounted = os.environ.get("ACTIONSKETCH_PREFER_MOUNT") == "1" and not require_nastk
             nastk_bin = None if mounted else resolve_nastk_bin()
             methods: set[str] = set()
+            used_nastk = True
             t0 = time.monotonic()
             for rel, f_real, dev, ino, sz, mt, ct in files:
                 dst_f = stage_tmp / rel
-                file_bin = nastk_bin if is_nas_path(f_real) else None
-                methods.add(_copy_one_file(f_real, dst_f, (dev, ino, sz, mt, ct), file_bin))
+                nas = is_nas_path(f_real)
+                use_nastk = nas and (require_nastk or dst_f.suffix not in {".json", ".txt", ".md", ".jinja"})
+                method = _copy_one_file(f_real, dst_f, (dev, ino, sz, mt, ct), nastk_bin if use_nastk else None)
+                methods.add(method)
+                if nas and method != "nastk cp":
+                    used_nastk = False
 
-            nas_files = [f_real for _rel, f_real, _d, _i, _sz, _mt, _ct in files if is_nas_path(f_real)]
-            used_nastk = (len(nas_files) == 0) or ("nastk cp" in methods and (not any(is_nas_path(f) and nastk_bin is None for f in nas_files)))
             ready_tmp = meta_root / f".nastk_tmp_ready_{key}_{os.getpid()}.json"
             ready_tmp.write_text(
                 json.dumps(
@@ -841,7 +839,8 @@ def stage_shared_for_load(path: Union[str, Path], *, resume: bool = False) -> Pa
     if not dist.is_initialized() or dist.get_world_size() == 1:
         return stage_ckpt_for_load(path, force=resume)
     if int(os.environ.get("LOCAL_WORLD_SIZE", "0")) != dist.get_world_size():
-        raise CkptStageError("Shared local staging requires a single-node torchrun group")
+        # Each node has an independent cache. Its per-entry lock elects a single copier.
+        return stage_ckpt_for_load(path, force=resume)
     message = [None, None]
     if dist.get_rank() == 0:
         try:

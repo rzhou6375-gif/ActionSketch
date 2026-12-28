@@ -2291,7 +2291,7 @@ def heartbeat(queue, sync, event, prune):
 @contextlib.contextmanager
 def _local_slow_models(queue, provenance, *, tmp_dir="/tmp"):
     from concurrent.futures import ThreadPoolExecutor, as_completed
-    from ref_baselines.ckpt_io import copy_model_input
+    from ref_baselines.ckpt_io import copy_model_input, stage_ckpt_for_load
 
     original = queue.env
     with tempfile.TemporaryDirectory(prefix="slow-models-", dir=tmp_dir, ignore_cleanup_errors=True) as folder:
@@ -2300,8 +2300,14 @@ def _local_slow_models(queue, provenance, *, tmp_dir="/tmp"):
             "AS_BASELINE_BASE_VLM": root / QWEN,
             "AS_BASELINE_VLACT_CKPT": root / VLACT,
         }
+        def prepare(key, dst):
+            source = Path(original[key])
+            if os.environ.get("AS_BASELINE_STAGE_CKPT", "0").strip().lower() in ("0", "off", "false", "no"):
+                return copy_model_input(source, dst, queue.stop)
+            return stage_ckpt_for_load(source, allow_direct_fallback=False, stop=queue.stop)
+
         with ThreadPoolExecutor(max_workers=2) as pool:
-            pending = {pool.submit(copy_model_input, Path(original[key]), dst, queue.stop): key
+            pending = {pool.submit(prepare, key, dst): key
                        for key, dst in paths.items()}
             try:
                 local = {pending[f]: str(f.result()) for f in as_completed(pending)}
@@ -2310,10 +2316,10 @@ def _local_slow_models(queue, provenance, *, tmp_dir="/tmp"):
                 raise
         sizes = provenance.get("models", {}).get("Qwen/" + QWEN, {}).get("file_sizes", {})
         for name, size in sizes.items():
-            if (root / QWEN / name).stat().st_size != size:
+            if (Path(local["AS_BASELINE_BASE_VLM"]) / name).stat().st_size != size:
                 raise ValueError(f"Local Qwen size differs from primary: {name}")
         vlact_size = provenance.get("weight_file_sizes", {}).get(VLACT)
-        if vlact_size is not None and (root / VLACT).stat().st_size != vlact_size:
+        if vlact_size is not None and Path(local["AS_BASELINE_VLACT_CKPT"]).stat().st_size != vlact_size:
             raise ValueError("Local VLAct size differs from primary")
         queue.env = dict(
             original, **local, AS_BASELINE_NODE_MODELS=str(root),
@@ -2321,7 +2327,7 @@ def _local_slow_models(queue, provenance, *, tmp_dir="/tmp"):
             AS_BASELINE_SOURCE_VLACT=original["AS_BASELINE_VLACT_CKPT"],
         )
         try:
-            print(f"[PERF] phase=local_models_ready root={root}", flush=True)
+            print(f"[PERF] phase=local_models_ready qwen={local['AS_BASELINE_BASE_VLM']} vlact={local['AS_BASELINE_VLACT_CKPT']}", flush=True)
             yield
         finally:
             queue.env = original

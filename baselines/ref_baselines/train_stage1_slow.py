@@ -2595,10 +2595,10 @@ def main() -> None:
             except OSError as prune_exc:
                 print(f"[WARN] Non-fatal prune_unpinned_cache error: {prune_exc}", flush=True)
         accelerator.wait_for_everyone()
-    num_workers = 0 if args.smoke else int(os.environ.get("AS_BASELINE_NUM_WORKERS", "4"))
-    if not 0 <= num_workers <= 4:
-        raise ValueError("AS_BASELINE_NUM_WORKERS must be between zero and four")
-    prefetch_factor = int(os.environ.get("AS_BASELINE_PREFETCH_FACTOR", "4")) if num_workers > 0 else None
+    num_workers = 0 if args.smoke else int(os.environ.get("AS_BASELINE_NUM_WORKERS", "8"))
+    if not 0 <= num_workers <= 8:
+        raise ValueError("AS_BASELINE_NUM_WORKERS must be between zero and eight")
+    prefetch_factor = int(os.environ.get("AS_BASELINE_PREFETCH_FACTOR", "8")) if num_workers > 0 else None
     if prefetch_factor is not None and prefetch_factor <= 0:
         raise ValueError("AS_BASELINE_PREFETCH_FACTOR must be positive")
     cfg.datasets.vla_data.num_workers = num_workers

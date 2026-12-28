@@ -502,7 +502,7 @@ def _copy_one_file(
                 if _stat_sig(src_real) != expected_sig:
                     raise CkptStageError(f"Source checkpoint file mutated before nastk cp: {src_real}")
                 try:
-                    returncode = _run_nastk_copy([nastk_bin, "cp", str(src_real), str(tmp_target)], timeout_s, stop)
+                    returncode = _run_nastk_copy([nastk_bin, "cp", str(src_real), str(tmp_dir) + os.sep], timeout_s, stop)
                 except (OSError, subprocess.TimeoutExpired) as exc:
                     if stop is not None and isinstance(exc, InterruptedError):
                         raise
@@ -510,27 +510,17 @@ def _copy_one_file(
                     returncode = None
                 _check_stop(stop)
                 if returncode == 0:
-                    copied: Optional[Path] = None
-                    if tmp_target.is_file() and (not tmp_target.is_symlink()):
-                        copied = tmp_target
-                    elif (
-                        tmp_target.is_dir()
-                        and not tmp_target.is_symlink()
-                        and (tmp_target / src_real.name).is_file()
-                        and (not (tmp_target / src_real.name).is_symlink())
-                    ):
-                        copied = tmp_target / src_real.name
-                    if copied is not None and copied.stat().st_size == expected_size:
+                    if tmp_target.is_file() and not tmp_target.is_symlink() and tmp_target.stat().st_size == expected_size:
                         if _stat_sig(src_real) != expected_sig:
                             raise CkptStageError(
                                 f"Source checkpoint file mutated during nastk cp: {src_real}"
                             )
                         _check_stop(stop)
-                        os.replace(str(copied), str(dst_file))
+                        os.replace(str(tmp_target), str(dst_file))
                         return "nastk cp"
                     last_err = (
                         f"size mismatch or missing target after nastk cp: "
-                        f"expected={expected_size}, copied={copied}"
+                        f"expected={expected_size}, target={tmp_target}"
                     )
                 elif returncode is not None:
                     last_err = f"rc={returncode}"
@@ -823,6 +813,8 @@ def _stage(path: Union[str, Path], *, force: bool = False, prepare_resume: bool 
                 index, (rel, f_real, dev, ino, sz, mt, ct) = item
                 dst_f = target_dir / rel
                 nas = is_nas_path(f_real)
+                # Startup of the transfer tool costs more than reading model metadata.
+                use_nastk = nas and (require_nastk or dst_f.suffix not in {".json", ".txt", ".md", ".jinja"})
                 expected_sig = (dev, ino, sz, mt, ct)
                 tag = f"[CKPT_STAGE][PROGRESS] key={key} file={index}/{len(files)} bytes={sz}"
                 copy_start = time.monotonic()
@@ -831,7 +823,7 @@ def _stage(path: Union[str, Path], *, force: bool = False, prepare_resume: bool 
                 try:
                     options = {"stop": stop} if stop is not None else {}
                     method = None
-                    if optional_nastk and nas:
+                    if optional_nastk and use_nastk:
                         with nastk_lock:
                             if nastk_bin is not None:
                                 try:
@@ -841,7 +833,7 @@ def _stage(path: Union[str, Path], *, force: bool = False, prepare_resume: bool 
                                     nastk_bin = None
                                     print(f"[WARN] {tag} nastk failed, continuing via mounted filesystem", flush=True)
                     if method is None:
-                        file_bin = nastk_bin if nas and not optional_nastk else None
+                        file_bin = nastk_bin if use_nastk and not optional_nastk else None
                         method = _copy_one_file(f_real, dst_f, expected_sig, file_bin, **options)
                     _check_stop(stop)
                 except (CkptStageError, OSError, ValueError, subprocess.SubprocessError) as exc:
