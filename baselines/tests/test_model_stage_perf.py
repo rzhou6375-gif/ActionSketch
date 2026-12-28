@@ -424,3 +424,61 @@ def test_fresh_backbone_identity_avoids_vlm_scan_and_preserves_resume(tmp_path, 
     meta.write_text(json.dumps(dict(result, **legacy)))
     with pytest.raises(ValueError, match="ambiguous"):
         train._backbone_identity(model, audit, tmp_path, tmp_path, True)
+
+
+def test_independent_stages_share_capacity_without_waiting(resume, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    source, cache = resume
+    first, second = source / "first.pt", source / "second.pt"
+    copying, release = Event(), Event()
+    original = ckpt_io._copy_one_file
+
+    def delayed_copy(*args, **kwargs):
+        if not copying.is_set():
+            copying.set()
+            assert release.wait(10)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(ckpt_io, "_copy_one_file", delayed_copy)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(ckpt_io.stage_ckpt_for_load, first, force=True)
+        try:
+            assert copying.wait(5)
+            monkeypatch.setenv("AS_BASELINE_LOCAL_CKPT_MAX_GB", str(second.stat().st_size / 1024**3))
+            with pytest.raises(ckpt_io.CkptStageError, match="cache space"):
+                ckpt_io.stage_ckpt_for_load(second, force=True)
+            monkeypatch.setenv("AS_BASELINE_LOCAL_CKPT_MAX_GB", "1")
+            staged = ckpt_io.stage_ckpt_for_load(second, force=True)
+            assert staged.read_bytes() == second.read_bytes()
+            assert ckpt_io.stage_ckpt_for_load(second, force=True) == staged
+        finally:
+            release.set()
+        assert pending.result().read_bytes() == first.read_bytes()
+    assert not list((cache / "meta").glob("*.reserved"))
+
+
+def test_launch_prepares_checkpoint_for_overlapping_jobs(resume, monkeypatch):
+    from contextlib import ExitStack
+    from scripts import cluster
+
+    source_dir, cache = resume
+    source = source_dir / "first.pt"
+    command = cluster.Command("train", "ref_baselines.eval_parallel", ("--slow_ckpt", str(source)))
+    env = {"AS_BASELINE_STAGE_CKPT": "auto"}
+    stop = Event()
+    with ExitStack() as second:
+        with ExitStack() as first:
+            child = cluster._prepare_command_checkpoints(command, env, stop, first)
+            other = cluster._prepare_command_checkpoints(command, env, stop, second)
+            assert other == child and "AS_BASELINE_PREPARED_INPUTS" not in env
+            local = Path(json.loads(child["AS_BASELINE_PREPARED_INPUTS"])[str(source)])
+            assert local.is_relative_to(cache) and local.read_bytes() == source.read_bytes()
+        assert ckpt_io.prune_unpinned_cache()[0] == 0
+        monkeypatch.setenv("AS_BASELINE_PREPARED_INPUTS", child["AS_BASELINE_PREPARED_INPUTS"])
+        monkeypatch.setattr(ckpt_io, "_collect_files", lambda *a: pytest.fail("worker scanned the NAS"))
+        assert ckpt_io.stage_ckpt_for_load(source) == local
+    assert ckpt_io.prune_unpinned_cache()[0] == 1
+    with ExitStack() as stack:
+        disabled = {"AS_BASELINE_STAGE_CKPT": "0"}
+        assert cluster._prepare_command_checkpoints(command, disabled, stop, stack) is disabled

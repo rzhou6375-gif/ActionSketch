@@ -348,13 +348,28 @@ def _evict_lru_if_needed(cache_root: Path, needed_bytes: int, active_key: str) -
         for d in entries_root.iterdir():
             if d.is_symlink() or not d.is_dir() or not re.fullmatch(r".+_[0-9a-f]{20}", d.name):
                 continue
-            sz = _dir_size_bytes(d)
-            total_cache += sz
             key = d.name.rsplit("_", 1)[-1]
             if key == active_key:
+                sz = _dir_size_bytes(d)
                 active_bytes += sz
+                total_cache += sz
                 continue
             with _key_lock(locks_root / f"{key}.lock", nonblocking=True) as got_lock:
+                if not d.is_dir():
+                    continue
+                reservation = meta_root / f"{key}.reserved"
+                reserved = 0
+                if got_lock:
+                    # A crashed writer may have left its reservation behind.
+                    reservation.unlink(missing_ok=True)
+                else:
+                    try:
+                        reserved = int(reservation.read_text(encoding="ascii"))
+                    except FileNotFoundError:
+                        pass
+                sz = _dir_size_bytes(d)
+                total_cache += max(sz, reserved)
+                min_free_bytes += max(0, reserved - sz)
                 if not got_lock or _has_live_pin(meta_root, key):
                     continue
                 lu = meta_root / f"{key}.last_used"
@@ -608,9 +623,8 @@ def _touch_last_used(meta_root: Path, key: str) -> None:
 
 
 def _pin_cache_hit(cache_root: Path, key: str) -> None:
-    with _key_lock(cache_root / ".locks" / "allocation.lock"):
-        _evict_lru_if_needed(cache_root, 0, active_key=key)
-        _pin_entry_for_pid(cache_root / "meta", key)
+    _evict_lru_if_needed(cache_root, 0, active_key=key)
+    _pin_entry_for_pid(cache_root / "meta", key)
     _touch_last_used(cache_root / "meta", key)
 
 
@@ -788,21 +802,24 @@ def _stage(path: Union[str, Path], *, force: bool = False, prepare_resume: bool 
             if workers_value not in ("", "1", "2"):
                 raise CkptStageError("AS_BASELINE_RESUME_STAGE_COPY_WORKERS must be 1 or 2")
             workers = int(workers_value) if workers_value else (2 if total_bytes >= 32 << 30 else 1)
-        allocation_start = time.monotonic()
-        with _key_lock(cache_root / ".locks" / "allocation.lock", stop=stop):
-            if report_copy:
-                print(f"[CKPT_STAGE][PROGRESS] key={key} phase=allocation_lock elapsed_s={time.monotonic() - allocation_start:.2f} files={len(files)} workers={workers}", flush=True)
-            if rebuild_rejected and (
-                target_dir.is_symlink()
-                or (target_dir.exists() and (not target_dir.is_dir() or target_dir.resolve(strict=True) != target_dir))
-            ):
-                raise CkptStageError(f"Unsafe rejected cache entry: {target_dir}")
-            if target_dir.is_symlink():
-                target_dir.unlink(missing_ok=True)
-            elif target_dir.exists():
-                shutil.rmtree(target_dir, ignore_errors=not rebuild_rejected)
-            _evict_lru_if_needed(cache_root, total_bytes, active_key=key)
+        if rebuild_rejected and (
+            target_dir.is_symlink()
+            or (target_dir.exists() and (not target_dir.is_dir() or target_dir.resolve(strict=True) != target_dir))
+        ):
+            raise CkptStageError(f"Unsafe rejected cache entry: {target_dir}")
+        if target_dir.is_symlink():
+            target_dir.unlink(missing_ok=True)
+        elif target_dir.exists():
+            shutil.rmtree(target_dir, ignore_errors=not rebuild_rejected)
+        # Publish the expected size before other processes can see the directory.
+        reservation = meta_root / f"{key}.reserved"
+        _check_stop(stop)
+        with tempfile.NamedTemporaryFile(dir=meta_root, delete=False) as tmp:
+            tmp.write(str(total_bytes).encode("ascii"))
+        os.replace(tmp.name, reservation)
+        try:
             target_dir.mkdir(parents=True, exist_ok=False)
+            _evict_lru_if_needed(cache_root, total_bytes, active_key=key)
             nastk_bin = resolve_nastk_bin()
             optional_nastk = stop is not None and not require_nastk and nastk_bin is not None
             nastk_lock = Lock()
@@ -883,6 +900,8 @@ def _stage(path: Union[str, Path], *, force: bool = False, prepare_resume: bool 
             if rebuild_rejected:
                 rejected_p.unlink()
             _pin_entry_for_pid(meta_root, key)
+        finally:
+            reservation.unlink(missing_ok=True)
         _touch_last_used(meta_root, key)
         dt = time.monotonic() - t0
         m_str = "+".join(sorted(methods)) if methods else "cached"
@@ -897,6 +916,12 @@ def _stage(path: Union[str, Path], *, force: bool = False, prepare_resume: bool 
 def stage_ckpt_for_load(
     path: Union[str, Path], *, force: bool = False, allow_direct_fallback: bool = True, stop=None
 ) -> Path:
+    prepared = os.environ.get("AS_BASELINE_PREPARED_INPUTS")
+    if prepared and not force:
+        local = json.loads(prepared).get(str(Path(path).expanduser().resolve()))
+        if local:
+            return _stage(local, stop=stop)
+
     def _direct_nas_fallback(reason: object) -> Optional[Path]:
         _check_stop(stop)
         if force or not allow_direct_fallback or os.environ.get("AS_BASELINE_REQUIRE_NASTK", "0").strip() == "1":

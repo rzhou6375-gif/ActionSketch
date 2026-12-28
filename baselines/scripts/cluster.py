@@ -1658,6 +1658,54 @@ def _subprocess_stall_limit_s():
     return 0.0 if os.environ.get("ACTIONSKETCH_DISABLE_STALL_KILL", "").strip() == "1" else 3600.0
 
 
+# Queue threads share a PID, so the last user of a source releases its cache pins.
+_launch_users = collections.Counter()
+_launch_paths = collections.defaultdict(set)
+_launch_guard = threading.Lock()
+
+
+@contextlib.contextmanager
+def _launch_checkpoint(source, cancelled):
+    from ref_baselines import ckpt_io
+
+    with _launch_guard:
+        _launch_users[source] += 1
+    try:
+        local = ckpt_io.stage_ckpt_for_load(source, allow_direct_fallback=False, stop=cancelled)
+        with _launch_guard:
+            _launch_paths[source].add(local)
+        yield local
+    finally:
+        with _launch_guard:
+            _launch_users[source] -= 1
+            if not _launch_users[source]:
+                del _launch_users[source]
+                for path in _launch_paths.pop(source, ()):
+                    ckpt_io.unpin_ckpt_for_pid(path)
+
+
+def _prepare_command_checkpoints(command, env, cancelled, stack):
+    from ref_baselines import ckpt_io
+
+    if env.get("AS_BASELINE_STAGE_CKPT", "0").strip().lower() in ("0", "off", "false", "no"):
+        return env
+    # Keep the original CLI paths for provenance and adjacent metadata lookups.
+    inputs = {"--slow_ckpt", "--fast_ckpt", "--ckpt_path", "--reference_fast", "--rua_ckpt", "--sam3_ckpt"}
+    prepared = {}
+    for flag, value in zip(command.args, command.args[1:]):
+        if flag not in inputs:
+            continue
+        source = (ROOT / value).resolve()
+        if str(source) in prepared or not ckpt_io.is_nas_path(source):
+            continue
+        local = stack.enter_context(_launch_checkpoint(source, cancelled))
+        prepared[str(source)] = str(local)
+        print(f"[CKPT_STAGE] prelaunch {flag} {source} -> {local}", flush=True)
+    if prepared:
+        return dict(env, AS_BASELINE_PREPARED_INPUTS=json.dumps(prepared))
+    return env
+
+
 def run_streaming(command, env, log, cancelled):
     if env.get("AS_BASELINE_LOCAL_FAST_TRAIN") != "1":
         check_cli(command)
@@ -1690,7 +1738,9 @@ def run_streaming(command, env, log, cancelled):
         return log.open("a", encoding="utf-8", newline="\n")
 
     out = _retry_control_io(open_log, stop=cancelled)
+    staging = contextlib.ExitStack()
     try:
+        env = _prepare_command_checkpoints(command, env, cancelled, staging)
         if cancelled.is_set():
             raise InterruptedError(command.module)
         slow = command.module == "ref_baselines.train_stage1_slow"
@@ -1784,6 +1834,7 @@ def run_streaming(command, env, log, cancelled):
                 with contextlib.suppress(OSError, ValueError):
                     proc.stdout.close()
     finally:
+        staging.close()
         with contextlib.suppress(OSError):
             out.close()
 

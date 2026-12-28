@@ -5501,7 +5501,8 @@ def main(argv=None):
                     list(pool.map(probe, queue.ids))
             if offline_packs and not shared_inputs:
                 check_training_asset_snapshot(asset_snapshot, stop=_AssetStop(queue))
-            with _local_slow_models(queue, saved_prov) if local_fast else contextlib.nullcontext():
+            stage_models = os.environ.get("AS_BASELINE_STAGE_CKPT", "0").strip().lower() not in ("0", "off", "false", "no")
+            with _local_slow_models(queue, saved_prov) if local_fast or stage_models else contextlib.nullcontext():
                 run_experiment(args, recipes, queue, sync, data, recipes_ready=recipes_ready, verified_launch=verified_launch)
             post_cancel_st = _check_cancel_with_grace(unknown_grace_s)
             if post_cancel_st == "unknown":
