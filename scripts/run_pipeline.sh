@@ -1481,6 +1481,7 @@ run_baselines_phase() {
     log_msg "[LAUNCH BASELINES] ${BASE_CMD[*]}"
     _BASE_ENV_ARGS=(
         "AS_BASELINE_FRESH_INPUTS=${_FRESH_TAG:+1}"
+        "NASTK_BIN=${RESOLVED_NASTK}"
         "SWANLAB_MODE=${SWANLAB_MODE:-offline}"
         "SWANLAB_ON_ONLINE_ERROR=${SWANLAB_ON_ONLINE_ERROR:-offline}"
         "SWANLAB_LOG_DIR=${_USER_SWANLAB_DIR:-${EFF_CHAIN_WORK_ROOT}/baselines_work/swanlog}"
