@@ -412,7 +412,7 @@ class _ResumeContractMismatch(ValueError):
 
 def _validate_resume_for_load(
     path, source, identity, *, world_size, no_deepspeed, rank_filter, stop_at_step,
-    verify_source=False, prelaunch=False, contract_error=ValueError,
+    verify_source=False, prelaunch=False, contract_error=ValueError, parent_verified=False,
 ):
     meta_path = path / "resume_meta.json"
     if _retry_resume_read(meta_path.is_symlink):
@@ -439,6 +439,8 @@ def _validate_resume_for_load(
         expected_world_size=world_size,
         no_deepspeed=no_deepspeed,
         verify_payloads=True,
+        require_in_manifest=fmt_ver >= 2,
+        parent_verified=parent_verified,
         require_latest=(not no_deepspeed) and fmt_ver >= 2,
         expected_slot_name=source.name,
         rank_filter=rank_filter,
@@ -470,7 +472,10 @@ def _verify_complete_resume_manifest(path, meta):
         raise ValueError("Resume slot files differ from the SHA-256 manifest")
 
 
-def _select_validated_resume(source, staged, identity, *, world_size, rank, no_deepspeed, stop_at_step, allow_direct_source=True):
+def _select_validated_resume(
+    source, staged, identity, *, world_size, rank, no_deepspeed, stop_at_step,
+    allow_direct_source=True, verified_local=None,
+):
     locations = _gather_resume_values((str(source), socket.gethostname(), str(staged)))
     if any(item[0] != str(source) for item in locations):
         raise RuntimeError("Resume ranks resolved different source slots")
@@ -478,7 +483,10 @@ def _select_validated_resume(source, staged, identity, *, world_size, rank, no_d
     rank_filter = rank if len(locations) > 1 and shared_payloads else None
 
     def validate(path, owner, *, verify_source=False):
-        options = {} if allow_direct_source else {"contract_error": _ResumeContractMismatch}
+        options = {} if allow_direct_source else {
+            "contract_error": _ResumeContractMismatch,
+            "parent_verified": verified_local == staged and shared_payloads and staged != source and not no_deepspeed,
+        }
         return _validate_resume_for_load(
             path, source, identity, world_size=world_size, no_deepspeed=no_deepspeed,
             rank_filter=owner, stop_at_step=stop_at_step, verify_source=verify_source, **options,
@@ -805,6 +813,7 @@ def _validate_resume_slot_files(
     rank_filter: Optional[int] = None,
     preverified_shas: Optional[Dict[str, str]] = None,
     prelaunch: bool = False,
+    parent_verified: bool = False,
 ) -> None:
     if not isinstance(rmeta, dict):
         raise ValueError("resume_meta.json must be a JSON object")
@@ -867,6 +876,8 @@ def _validate_resume_slot_files(
         if verify_payloads and _is_real_path(slot):
             for rel_s, exp_sha in file_shas.items():
                 if rank_filter is not None and not _rank_owns_slot_file(rel_s, int(rank_filter), no_deepspeed):
+                    continue
+                if parent_verified and rel_s.endswith(("model_states.pt", "optim_states.pt")):
                     continue
                 if preverified_shas is not None and preverified_shas.get(rel_s) == exp_sha:
                     continue
@@ -958,14 +969,14 @@ def _validate_resume_slot_files(
                         expected_step=exp_step,
                         require_lr_lambdas=rmeta.get("lr_scheduler_type") == "cosine_with_min_lr",
                     )
-                    if preverified_shas is None or "pytorch_model/mp_rank_00_model_states.pt" not in preverified_shas:
+                    if not parent_verified and (preverified_shas is None or "pytorch_model/mp_rank_00_model_states.pt" not in preverified_shas):
                         _verify_zip_pt_archive(slot / "pytorch_model/mp_rank_00_model_states.pt", check_crc=True)
                 for r_idx in range(ws):
                     if rank_filter is not None and int(rank_filter) != r_idx:
                         continue
                     _verify_rng_pkl(slot / f"random_states_{r_idx}.pkl", require_cuda=req_cuda, **rng_options)
                     opt_rel = f"pytorch_model/bf16_zero_pp_rank_{r_idx}_mp_rank_00_optim_states.pt"
-                    if preverified_shas is None or opt_rel not in preverified_shas:
+                    if not parent_verified and (preverified_shas is None or opt_rel not in preverified_shas):
                         _verify_zip_pt_archive(slot / opt_rel, check_crc=True)
         else:
             if "optimizer.bin" not in check_files:
@@ -1630,8 +1641,6 @@ def save_resume(accelerator, out_dir, meta, *, no_deepspeed: bool = False, verif
                         or _retry_resume_read(opt_p.stat).st_size <= 0
                     ):
                         raise FileNotFoundError(f"Missing or empty DeepSpeed BF16 optim shard for rank {my_rank}: {opt_rel}")
-                    if verify_payloads:
-                        _verify_zip_pt_archive(opt_p, check_crc=True)
                     local_shas[opt_rel] = _retry_resume_read(_file_sha256, opt_p)
                     if my_rank == 0:
                         mod_rel = "pytorch_model/mp_rank_00_model_states.pt"
@@ -1642,8 +1651,6 @@ def save_resume(accelerator, out_dir, meta, *, no_deepspeed: bool = False, verif
                             or _retry_resume_read(mod_p.stat).st_size <= 0
                         ):
                             raise FileNotFoundError(f"Missing or empty DeepSpeed model shard: {mod_rel}")
-                        if verify_payloads:
-                            _verify_zip_pt_archive(mod_p, check_crc=True)
                         local_shas[mod_rel] = _retry_resume_read(_file_sha256, mod_p)
                 elif my_rank == 0:
                     for rel_ddp in ("optimizer.bin", "pytorch_model.bin", "model.safetensors"):
@@ -2330,6 +2337,7 @@ def main() -> None:
                     source_slot, res_p, resume_identity, world_size=world_size, rank=rank,
                     no_deepspeed=bool(args.no_deepspeed), stop_at_step=stop_at_step,
                     allow_direct_source=prepared_resume is None,
+                    verified_local=prepared_resume[1] if prepared_resume is not None else None,
                 )
                 successful_steps = rmeta["successful_steps"]
                 attempted_steps = rmeta["attempted_steps"]

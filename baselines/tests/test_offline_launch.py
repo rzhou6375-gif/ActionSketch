@@ -160,6 +160,20 @@ def _job(tmp_path, monkeypatch, kind, modern):
 @pytest.mark.parametrize("modern", [False, True])
 def test_prelaunch_one_stage_eight_readers_and_owner_cleanup(tmp_path, monkeypatch, kind, modern):
     cmd, folder, source = _job(tmp_path, monkeypatch, kind, modern)
+    archives = []
+    hashes = []
+    real_archive = slow._verify_zip_pt_archive
+    real_hash = slow._file_sha256
+    def archive(path, **kwargs):
+        archives.append(path.name)
+        return real_archive(path, **kwargs)
+    def digest(path):
+        if path.suffix == ".pt":
+            hashes.append(path.name)
+        return real_hash(path)
+    monkeypatch.setattr(slow, "_verify_zip_pt_archive", archive)
+    monkeypatch.setattr(slow, "_file_sha256", digest)
+    monkeypatch.setattr(slow, "_gather_resume_values", lambda value: [value] * 8)
     real_stage = ckpt_io.stage_ckpt_for_load
     calls = []
 
@@ -177,12 +191,70 @@ def test_prelaunch_one_stage_eight_readers_and_owner_cleanup(tmp_path, monkeypat
         assert not ckpt_io.is_nas_path(local)
         for rank in range(8):
             assert ckpt_io.pin_prepared_resume(source, local, owner_pid=os.getpid()) == local
-            meta = slow._validate_resume_for_load(local, source, {"target_type": kind}, world_size=8,
-                                                   rank_filter=rank, no_deepspeed=False, stop_at_step=75000)
+            load_path, meta = slow._select_validated_resume(
+                source, local, {"target_type": kind}, world_size=8, rank=rank,
+                no_deepspeed=False, stop_at_step=75000, allow_direct_source=False, verified_local=local,
+            )
+            assert load_path == local
             assert meta["successful_steps"] == 2000
+    assert len(archives) == len(set(archives)) == 9
+    assert len(hashes) == len(set(hashes)) == (9 if modern else 0)
     assert calls == [(source, {"allow_direct_fallback": False, "stop": None})]
     assert not list((tmp_path / "cache/meta").glob("*.pid.*"))
     assert (source / "resume_meta.json").is_file()
+
+
+@pytest.mark.parametrize("broken", [False, True])
+def test_save_reads_each_ds_archive_crc_once_and_never_publishes_corruption(tmp_path, monkeypatch, broken):
+    from contextlib import nullcontext
+    visited = []
+    published = []
+    actual = slow._verify_zip_pt_archive
+    def verify(path, **kwargs):
+        visited.append(path.name)
+        return actual(path, **kwargs)
+    def save(folder):
+        slot = Path(folder)
+        model = slot / "pytorch_model"
+        model.mkdir()
+        torch.save(slow._snapshot_rng_state(), slot / "random_states_0.pkl")
+        torch.save({"last_epoch": 2000, "base_lrs": [1e-4]}, slot / "custom_checkpoint_0.pkl")
+        (slot / "latest").write_text("pytorch_model")
+        torch.save({"module": {"w": torch.ones(8)}}, model / "mp_rank_00_model_states.pt")
+        shard = model / "bf16_zero_pp_rank_0_mp_rank_00_optim_states.pt"
+        torch.save({"state": torch.ones(16)}, shard)
+        if broken:
+            shard.write_bytes(b"invalid optimizer archive")
+    monkeypatch.setattr(slow, "_verify_zip_pt_archive", verify)
+    monkeypatch.setattr(slow, "host_save_lock", nullcontext)
+    monkeypatch.setattr(slow, "_managed_resume_target", lambda *a, **k: None)
+    monkeypatch.setattr(Path, "symlink_to", lambda self, *a, **k: None)
+    monkeypatch.setattr(slow, "durable_replace", lambda temp, dest: published.append(dest))
+    monkeypatch.setattr(slow, "_sync_file", lambda p: None)
+    monkeypatch.setattr(slow, "_sync_dir", lambda p: None)
+    accel = SimpleNamespace(is_main_process=True, process_index=0, wait_for_everyone=lambda: None, save_state=save)
+    meta = dict(world_size=1, successful_steps=2000, attempted_steps=2000, skipped_steps=0)
+    if broken:
+        with pytest.raises(RuntimeError, match="Bad ZIP"):
+            slow.save_resume(accel, tmp_path, meta, verify_payloads=True)
+        assert not published
+    else:
+        slow.save_resume(accel, tmp_path, meta, verify_payloads=True)
+        assert published == [tmp_path / "resume_state"]
+    assert len(visited) == len(set(visited)) == 2
+
+
+def test_no_direct_fallback_is_not_proof_of_prior_verification(tmp_path, monkeypatch):
+    cmd, folder, source = _job(tmp_path, monkeypatch, "cmd", True)
+    local = ckpt_io.stage_ckpt_for_load(source, allow_direct_fallback=False)
+    shard = local / "pytorch_model/mp_rank_00_model_states.pt"
+    shard.write_bytes(bytes(shard.stat().st_size))
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        slow._select_validated_resume(
+            source, local, {"target_type": "cmd"}, world_size=8, rank=0,
+            no_deepspeed=False, stop_at_step=75000, allow_direct_source=False,
+        )
+    assert ckpt_io.unpin_ckpt_for_pid(local)
 
 
 def test_post_copy_slot_swap_does_not_start_or_unpin_early(tmp_path, monkeypatch):
