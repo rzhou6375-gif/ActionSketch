@@ -440,7 +440,10 @@ MASTER_LOG="${WORK_ROOT}/logs/master_pipeline_${HOST_TAG}.log"
 _REPO_REAL="$(readlink -f "${REPO_DIR}" 2>/dev/null || printf '%s' "${REPO_DIR}")"
 _WORK_REAL="$(readlink -f "${WORK_ROOT}" 2>/dev/null || printf '%s' "${WORK_ROOT}")"
 
-if command -v flock >/dev/null 2>&1; then
+unset ACTIONSKETCH_RESERVED_WORK_ROOT
+if [ -n "${_FRESH_TAG}" ] && [ "${CLI_PLAN_ONLY}" != "1" ]; then
+    export ACTIONSKETCH_RESERVED_WORK_ROOT="${_WORK_REAL}"
+elif command -v flock >/dev/null 2>&1; then
     _LAUNCHER_LOCK="/tmp/actionsketch_launcher_$(id -u)_${HOST_TAG}.lock"
     exec 9>"${_LAUNCHER_LOCK}"
     if ! flock -n 9; then

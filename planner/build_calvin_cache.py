@@ -2,10 +2,6 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor
-try:
-    import fcntl
-except ImportError:
-    fcntl = None
 import json
 import os
 from pathlib import Path
@@ -21,6 +17,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from as_shared_guard import shared_guard
 from planner.calvin_common import (
     BODY_TOKENS,
     CACHE_KIND,
@@ -182,10 +179,7 @@ def main() -> None:
 
     output_dir.parent.mkdir(parents=True, exist_ok=True)
     lock_path = output_dir.parent / f".{output_dir.name}.build.lock"
-    with lock_path.open("w", encoding="utf-8") as lock_fh:
-        if fcntl is not None:
-            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
-
+    with shared_guard(lock_path):
         if (output_dir / "CACHE-COMPLETED.json").is_file():
             try:
                 validate_calvin_cache(

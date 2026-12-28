@@ -37,6 +37,11 @@ except ImportError:
 
 import numpy as np
 
+_SOURCE_ROOT = str(Path(__file__).resolve().parents[1])
+if _SOURCE_ROOT not in sys.path:
+    sys.path.insert(0, _SOURCE_ROOT)
+from as_shared_guard import shared_guard
+
 
 _T = TypeVar("_T")
 _PENDING_RENAME_GUARD = threading.Lock() if os.name == "nt" else contextlib.nullcontext()
@@ -3451,25 +3456,9 @@ class ActionSketchH100Pipeline:
             yield
             return
         flock_p = self.cluster_dir / "primary.takeover.flock"
-        fh = None
-        locked = False
-        try:
-            self.cluster_dir.mkdir(parents=True, exist_ok=True)
-            fh = flock_p.open("a+b")
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
-            locked = True
+        self.cluster_dir.mkdir(parents=True, exist_ok=True)
+        with shared_guard(flock_p, shared=not exclusive, backend=fcntl):
             yield
-        finally:
-            if fh is not None:
-                if locked:
-                    try:
-                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-                    except OSError:
-                        pass
-                try:
-                    fh.close()
-                except OSError:
-                    pass
 
     def _max_primary_epoch(self, *, raise_on_io: bool = False) -> int:
         if not isinstance(self.cluster_dir, Path):
@@ -3584,8 +3573,10 @@ class ActionSketchH100Pipeline:
         if self._attempt_uuid and not re.fullmatch(r"[0-9a-f]{32}", self._attempt_uuid):
             raise ValueError("ACTIONSKETCH_ATTEMPT_UUID must be a fresh 32-character lowercase hex UUID shared by this launch")
 
-        if cluster_role != "helper":
-            host_lock_p = self.work_dir / f".pipeline_host_{self.host_tag}.lock"
+        reserved = os.environ.get("ACTIONSKETCH_RESERVED_WORK_ROOT") == str(self.work_dir)
+        if cluster_role != "helper" and not reserved:
+            work_id = hashlib.sha256(str(self.work_dir).encode()).hexdigest()[:20]
+            host_lock_p = Path("/tmp" if os.name == "posix" else self.work_dir) / f".pipeline_host_{self.host_tag}_{work_id}.lock"
             fh = host_lock_p.open("a+", encoding="utf-8")
             if fcntl is not None:
                 try:
@@ -3848,28 +3839,6 @@ class ActionSketchH100Pipeline:
         expected_hb_ts: float = 0.0,
     ) -> bool:
         real_fs = isinstance(self.cluster_dir, Path) and hasattr(os, "open")
-        flock_fh = None
-        flock_locked = False
-        _fcntl_mod = globals().get("fcntl")
-        if real_fs and _fcntl_mod is not None:
-            try:
-                flock_p = self.cluster_dir / "primary.takeover.flock"
-                flock_fh = flock_p.open("a+b")
-                try:
-                    _fcntl_mod.flock(flock_fh.fileno(), _fcntl_mod.LOCK_EX)
-                    flock_locked = True
-                except OSError:
-                    flock_fh.close()
-                    flock_fh = None
-                    return False
-            except OSError:
-                if flock_fh is not None:
-                    try:
-                        flock_fh.close()
-                    except OSError:
-                        pass
-                    flock_fh = None
-                return False
         lock_dir = self.cluster_dir / "primary.takeover.lockdir"
         owner_p = lock_dir / "owner.json"
         takeover_stale_s = float(getattr(self, "_takeover_lock_stale_s", 60.0))
@@ -3878,6 +3847,13 @@ class ActionSketchH100Pipeline:
         acquired = False
         lock_acquired_ts = 0.0
         owner_recorded = False
+        takeover_guard = None
+        if real_fs and globals().get("fcntl") is not None:
+            takeover_guard = self._primary_takeover_flock(exclusive=True)
+            try:
+                takeover_guard.__enter__()
+            except OSError:
+                return False
         try:
             for _ in range(12):
                 try:
@@ -4116,16 +4092,8 @@ class ActionSketchH100Pipeline:
                             shutil.rmtree(lock_dir, ignore_errors=True)
                 except Exception:
                     pass
-            if flock_fh is not None:
-                if flock_locked and _fcntl_mod is not None:
-                    try:
-                        _fcntl_mod.flock(flock_fh.fileno(), _fcntl_mod.LOCK_UN)
-                    except OSError:
-                        pass
-                try:
-                    flock_fh.close()
-                except OSError:
-                    pass
+            if takeover_guard is not None:
+                takeover_guard.__exit__(None, None, None)
 
     def _init_primary_cluster_queue(self) -> None:
         with self._primary_takeover_flock(exclusive=True):
@@ -4196,25 +4164,9 @@ class ActionSketchH100Pipeline:
         lock_dir = base_d / "commit_locks"
         safe_jid = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(job_id))[:80]
         lock_p = lock_dir / f"commit_{safe_jid}.flock"
-        fh = None
-        locked = False
-        try:
-            lock_dir.mkdir(parents=True, exist_ok=True)
-            fh = lock_p.open("a+b")
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-            locked = True
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        with shared_guard(lock_p, backend=fcntl):
             yield
-        finally:
-            if fh is not None:
-                if locked:
-                    try:
-                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-                    except OSError:
-                        pass
-                try:
-                    fh.close()
-                except OSError:
-                    pass
 
     def _is_shared_train_job(self, job_doc: Dict[str, Any]) -> bool:
         if job_doc.get("reclaim_stage1_dir") or job_doc.get("reclaim_af_dir"):

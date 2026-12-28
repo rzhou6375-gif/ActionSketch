@@ -24,12 +24,9 @@ for _k, _v in {
     os.environ.setdefault(_k, _v)
 
 import argparse
+from contextlib import ExitStack
 from copy import deepcopy
 import datetime
-try:
-    import fcntl
-except ImportError:
-    fcntl = None
 import gc
 import hashlib
 import json
@@ -50,6 +47,7 @@ REPO_ROOT = SCRIPT_DIR.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from as_shared_guard import shared_guard
 from planner.calvin_common import (
     ACTION_BINS,
     ACTION_OFFSET,
@@ -526,6 +524,11 @@ def _paths_overlap(a: Path, b: Path) -> bool:
 
 
 def main() -> None:
+    with ExitStack() as locks:
+        _train(locks)
+
+
+def _train(locks: ExitStack) -> None:
     args = parse_args()
 
     local_rank_env = os.environ.get("LOCAL_RANK", "0")
@@ -730,16 +733,11 @@ def main() -> None:
     export_root = args.output / "exports"
     ckpt_root.mkdir(parents=True, exist_ok=True)
 
-    writer_lock_fh = None
     if rank == 0:
-        writer_lock_fh = (args.output / ".calvin_ft_writer.lock").open("w", encoding="utf-8")
         try:
-            if fcntl is not None:
-                fcntl.flock(writer_lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            locks.enter_context(shared_guard(args.output / ".calvin_ft_writer.lock", blocking=False))
         except BlockingIOError as exc:
             raise RuntimeError(f"Another process already holds writer lock on {args.output}") from exc
-        writer_lock_fh.write(f"pid={os.getpid()} host={os.environ.get('HOSTNAME', 'localhost')} time={time.time():.0f}\n")
-        writer_lock_fh.flush()
 
     from actionsketch.ckpt_io import stage_shared_for_load
 
@@ -1127,8 +1125,6 @@ def main() -> None:
         )
         if rank == 0:
             print(f"[CALVIN-FT-DONE] Already at step {start_step} >= stop_step {stop_step}.", flush=True)
-        if writer_lock_fh is not None:
-            writer_lock_fh.close()
         dist.destroy_process_group()
         if degraded_resume:
             raise RuntimeError("Resumed run already reached total_steps in a degraded state")
@@ -1588,8 +1584,6 @@ def main() -> None:
 
     fail_flag = [bool(degraded_fail)]
     dist.broadcast_object_list(fail_flag, src=0)
-    if writer_lock_fh is not None:
-        writer_lock_fh.close()
     dist.destroy_process_group()
     if fail_flag[0]:
         raise RuntimeError("CALVIN fine-tuning finished in degraded state or failed final export verification")
