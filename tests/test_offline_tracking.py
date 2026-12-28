@@ -29,7 +29,7 @@ def test_tracking_mode_and_sdk_probe(tmp_path, entry, mode_env, mode_file, expec
     launcher = (ROOT / "scripts" / "run_pipeline.sh").read_text(encoding="utf-8")
     config_end = launcher.index('\nVENV_DIR="')
     probe_start = launcher.index('\nif [ -n "${EGL_VENDOR_JSON}" ]; then\n    export __EGL_VENDOR_LIBRARY_FILENAMES=')
-    probe_end = launcher.index('\nif [ "${CLI_PLAN_ONLY}" != "1" ] && [ -z "${_FRESH_TAG}" ]; then\n    if [ "${SHOULD_CHAIN_BASELINES}"', probe_start)
+    probe_end = launcher.index('\nif [ "${CLI_PLAN_ONLY}" != "1" ] && [ -z "${_EXISTING_INPUTS_TAG}" ]; then\n    if [ "${SHOULD_CHAIN_BASELINES}"', probe_start)
     (scripts / "run_pipeline.sh").write_bytes((launcher[:config_end] + r'''
 PYTHON_BIN="${REPO_DIR}/.venv/bin/python"
 RUN_ACTIONSKETCH=1

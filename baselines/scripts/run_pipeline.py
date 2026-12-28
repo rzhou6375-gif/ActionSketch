@@ -2288,52 +2288,57 @@ def heartbeat(queue, sync, event, prune):
 
 
 @contextlib.contextmanager
-def _local_slow_models(queue, provenance, *, tmp_dir="/tmp"):
+def _local_slow_models(queue, provenance):
     from concurrent.futures import ThreadPoolExecutor, as_completed
-    from ref_baselines.ckpt_io import copy_model_input, is_nas_path, stage_ckpt_for_load
+    from ref_baselines.ckpt_io import is_nas_path, stage_ckpt_for_load
+    from scripts.prepare_slow_backbone import verified_bundle
 
     original = queue.env
-    with tempfile.TemporaryDirectory(prefix="slow-models-", dir=tmp_dir, ignore_cleanup_errors=True) as folder:
-        root = Path(folder).absolute()
-        paths = {
-            "AS_BASELINE_BASE_VLM": root / QWEN,
-            "AS_BASELINE_VLACT_CKPT": root / VLACT,
-        }
-        def prepare(key, dst):
-            source = Path(original[key])
-            if os.environ.get("AS_BASELINE_STAGE_CKPT", "0").strip().lower() in ("0", "off", "false", "no"):
-                return copy_model_input(source, dst, queue.stop)
-            required = os.environ.get("AS_BASELINE_REQUIRE_NASTK", "0").strip() == "1"
-            return stage_ckpt_for_load(source, allow_direct_fallback=not required, stop=queue.stop)
+    qwen = Path(original["AS_BASELINE_BASE_VLM"])
+    vlact = Path(original["AS_BASELINE_VLACT_CKPT"])
+    required = os.environ.get("AS_BASELINE_REQUIRE_NASTK", "0").strip() == "1"
 
+    def prepare(source):
+        return str(stage_ckpt_for_load(source, allow_direct_fallback=not required, stop=queue.stop))
+
+    bundle = None
+    if (original.get("AS_BASELINE_LOCAL_FAST_TRAIN") == "1"
+            and (original.get("AS_BASELINE_FRESH_INPUTS") == "1" or original.get("AS_BASELINE_RESUME_INPUTS") == "1")
+            and qwen.name == QWEN and vlact == qwen.parent / VLACT):
+        bundle = verified_bundle(qwen.parent)
+    if bundle is not None:
+        path, cert = bundle
+        local = {"AS_BASELINE_BASE_VLM": prepare(path)}
+        sizes = {name: meta[0] for name, meta in cert["files"].items()}
+    else:
         with ThreadPoolExecutor(max_workers=2) as pool:
-            pending = {pool.submit(prepare, key, dst): key
-                       for key, dst in paths.items()}
+            pending = {pool.submit(prepare, qwen): "AS_BASELINE_BASE_VLM",
+                       pool.submit(prepare, vlact): "AS_BASELINE_VLACT_CKPT"}
             try:
-                local = {pending[f]: str(f.result()) for f in as_completed(pending)}
+                local = {pending[f]: f.result() for f in as_completed(pending)}
             except BaseException:
                 queue.stop.set()
                 raise
         sizes = provenance.get("models", {}).get("Qwen/" + QWEN, {}).get("file_sizes", {})
-        for name, size in sizes.items():
-            if (Path(local["AS_BASELINE_BASE_VLM"]) / name).stat().st_size != size:
-                raise ValueError(f"Local Qwen size differs from primary: {name}")
         vlact_size = provenance.get("weight_file_sizes", {}).get(VLACT)
         if vlact_size is not None and Path(local["AS_BASELINE_VLACT_CKPT"]).stat().st_size != vlact_size:
             raise ValueError("Local VLAct size differs from primary")
-        queue.env = dict(
-            original, **local, AS_BASELINE_NODE_MODELS=str(root),
-            AS_BASELINE_SOURCE_VLM=original["AS_BASELINE_BASE_VLM"],
-            AS_BASELINE_SOURCE_VLACT=original["AS_BASELINE_VLACT_CKPT"],
-        )
-        direct = [path for path in local.values() if is_nas_path(path)]
-        if direct:
-            queue.env["AS_BASELINE_DIRECT_INPUTS"] = json.dumps(direct)
-        try:
-            print(f"[PERF] phase=local_models_ready qwen={local['AS_BASELINE_BASE_VLM']} vlact={local['AS_BASELINE_VLACT_CKPT']}", flush=True)
-            yield
-        finally:
-            queue.env = original
+    for name, size in sizes.items():
+        if (Path(local["AS_BASELINE_BASE_VLM"]) / name).stat().st_size != size:
+            raise ValueError(f"Local Qwen size differs from primary: {name}")
+    child = dict(original, **local, AS_BASELINE_SOURCE_VLM=str(qwen), AS_BASELINE_SOURCE_VLACT=str(vlact))
+    child.pop("AS_BASELINE_VERIFIED_BACKBONE", None)
+    if bundle is not None:
+        child["AS_BASELINE_VERIFIED_BACKBONE"] = local["AS_BASELINE_BASE_VLM"]
+    direct = [path for path in local.values() if is_nas_path(path)]
+    if direct:
+        child["AS_BASELINE_DIRECT_INPUTS"] = json.dumps(direct)
+    queue.env = child
+    try:
+        print(f"[PERF] phase=local_models_ready prepared={int(bundle is not None)} qwen={local['AS_BASELINE_BASE_VLM']}", flush=True)
+        yield
+    finally:
+        queue.env = original
 
 
 def _stage_slow_models(args, queue, local_fast):
@@ -4903,7 +4908,10 @@ def _verify_local_training_assets(queue, data, contract_path, *, snapshot=None, 
         nonlocal result
         with job_fence():
             pass
-        result = verified_training_assets(data, prepare_links=not fresh, stop=stop, snapshot=snapshot)
+        result = verified_training_assets(
+            data, prepare_links=not fresh and os.environ.get("AS_BASELINE_RESUME_INPUTS") != "1",
+            stop=stop, snapshot=snapshot,
+        )
         with job_fence():
             pass
 

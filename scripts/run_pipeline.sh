@@ -12,6 +12,7 @@ if [ "$#" -gt 0 ] && { [ "$1" = "global" ] || [ "$1" = "local" ]; }; then
     shift
 fi
 _FRESH_TAG=""
+_RESUME_TAG=""
 if [ "${_ACTIONSKETCH_TRAIN_ALL:-0}" = "1" ] && [ "${1:-}" = "--fresh" ]; then
     _FRESH_TAG="${2:-}"
     if [[ ! "${_FRESH_TAG}" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$ ]] || { [ "$#" -gt 2 ] && { [ "$#" -ne 3 ] || [ "$3" != "--plan" ]; }; }; then
@@ -19,7 +20,15 @@ if [ "${_ACTIONSKETCH_TRAIN_ALL:-0}" = "1" ] && [ "${1:-}" = "--fresh" ]; then
         exit 2
     fi
     shift 2
+elif [ "${_ACTIONSKETCH_TRAIN_ALL:-0}" = "1" ] && [ "${1:-}" = "--resume-run" ]; then
+    _RESUME_TAG="${2:-}"
+    if [ "${CLI_RUN_MODE}" != "global" ] || [ "$#" -ne 2 ] || [[ ! "${_RESUME_TAG}" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$ ]]; then
+        echo "[ERROR] Usage: bash scripts/train_all.sh global --resume-run TAG" >&2
+        exit 2
+    fi
+    shift 2
 fi
+_EXISTING_INPUTS_TAG="${_FRESH_TAG:-${_RESUME_TAG}}"
 
 abs_path_from_launch() {
     local p="$1"
@@ -65,6 +74,10 @@ for _arg in "$@"; do
             ;;
         --fresh|--fresh=*)
             echo "[ERROR] Use scripts/train_all.sh global --fresh NEW_TAG [--plan]" >&2
+            exit 2
+            ;;
+        --resume-run|--resume-run=*)
+            echo "[ERROR] Use scripts/train_all.sh global --resume-run TAG" >&2
             exit 2
             ;;
         -h|--help|--start-stage|--start-stage=*|--only-stage|--only-stage=*|--stop-after-stage|--stop-after-stage=*)
@@ -240,7 +253,7 @@ CLUSTER_SETUP_SOURCED="no"
 _restore_cluster_counts=0
 if [ -f "${CLUSTER_SETUP_ENV}" ]; then
     _gpu_allocation="${NPROC_PER_NODE:-}${ARNOLD_WORKER_GPU:-}${ARNOLD_WORKER_GPU_PER_NODE:-}${LOCAL_WORLD_SIZE:-}"
-    if [ -n "${_FRESH_TAG}" ] && [ "${RUN_MODE}" = "global" ] && [ -z "${_gpu_allocation}${CUDA_VISIBLE_DEVICES:-}" ]; then
+    if [ -n "${_EXISTING_INPUTS_TAG}" ] && [ "${RUN_MODE}" = "global" ] && [ -z "${_gpu_allocation}${CUDA_VISIBLE_DEVICES:-}" ]; then
         if [ -n "${NUM_GPUS:-}" ]; then
             NPROC_PER_NODE="${NUM_GPUS}"
         elif [ "${CLI_PLAN_ONLY}" != "1" ]; then
@@ -263,17 +276,16 @@ if [ -f "${CLUSTER_SETUP_ENV}" ]; then
         exit "${_setup_env_rc}"
     fi
     CLUSTER_SETUP_SOURCED="${CLUSTER_SETUP_ENV}"
-    if [ -n "${_FRESH_TAG}" ] && [ "${RUN_MODE}" = "global" ] && [ -z "${_gpu_allocation}${CUDA_VISIBLE_DEVICES:-}" ] &&
+    if [ -n "${_EXISTING_INPUTS_TAG}" ] && [ "${RUN_MODE}" = "global" ] && [ -z "${_gpu_allocation}${CUDA_VISIBLE_DEVICES:-}" ] &&
        [ "${NPROC_PER_NODE:-}" = "1" ] && [ "${VISIBLE_GPU_COUNT-unset}" = "" ]; then
         unset NPROC_PER_NODE NUM_PROCESS
         _restore_cluster_counts=1
     fi
 fi
 
-if [ -n "${_FRESH_TAG}" ]; then
-    WORK_ROOT="${_INPUT_ROOT}_${_FRESH_TAG}"
-    RUN_TAG="${_FRESH_TAG}"
-    BASELINE_PACKS_DIR="${BASELINE_PACKS_DIR:-${_INPUT_ROOT}/baselines_work/${_INPUT_TAG}/packs}"
+if [ -n "${_EXISTING_INPUTS_TAG}" ]; then
+    WORK_ROOT="${_INPUT_ROOT}_${_EXISTING_INPUTS_TAG}"
+    RUN_TAG="${_EXISTING_INPUTS_TAG}"
     if [ ! -d "${_INPUT_ROOT}/baselines_data" ]; then
         echo "[ERROR] Missing offline inputs: ${_INPUT_ROOT}/baselines_data" >&2
         exit 2
@@ -283,7 +295,10 @@ if [ -n "${_FRESH_TAG}" ]; then
     export RUN_BASELINES=1 RUN_ACTIONSKETCH=1 PIPELINE_ORDER=baselines_first
     export BASELINE_TRAIN_ONLY=1 ACTIONSKETCH_TRAIN_ONLY_NO_EGL=1 BASELINE_EVAL_DEFERRED=0 ACTIONSKETCH_EVAL_DEFERRED=0
     export BASELINE_RC_MODE=rc24 BASELINE_RC_ACTION_MODE=12d
-    echo "[FRESH] inputs=${_INPUT_ROOT} packs=${BASELINE_PACKS_DIR} outputs=${WORK_ROOT} tag=${RUN_TAG}"
+    if [ -n "${_FRESH_TAG}" ]; then
+        BASELINE_PACKS_DIR="${BASELINE_PACKS_DIR:-${_INPUT_ROOT}/baselines_work/${_INPUT_TAG}/packs}"
+        echo "[FRESH] inputs=${_INPUT_ROOT} packs=${BASELINE_PACKS_DIR} outputs=${WORK_ROOT} tag=${RUN_TAG}"
+    fi
 fi
 
 OFFLINE_CLUSTER="${OFFLINE_CLUSTER:-1}"
@@ -422,8 +437,47 @@ if [ -n "${_NODE_RANK_TAG}" ]; then
     HOST_TAG="${HOST_TAG}_r${_NODE_RANK_TAG}"
 fi
 _BASE_DATA_DIR="${WORK_ROOT}/baselines_data"
-if [ -n "${_FRESH_TAG}" ]; then
+if [ -n "${_EXISTING_INPUTS_TAG}" ]; then
     _BASE_DATA_DIR="${_INPUT_ROOT}/baselines_data"
+fi
+if [ -n "${_RESUME_TAG}" ]; then
+    _resume_baselines="${WORK_ROOT}/baselines_work/${RUN_TAG}"
+    for _dest in "${WORK_ROOT}" "${WORK_ROOT}/logs" "${WORK_ROOT}/baselines_work" "${_resume_baselines}" "${_resume_baselines}/contract.json"; do
+        if [ -L "${_dest}" ]; then
+            echo "[ERROR] Unsafe resume output symlink: ${_dest}" >&2
+            exit 2
+        fi
+    done
+    if [ ! -f "${_resume_baselines}/contract.json" ] || [ ! -d "${_resume_baselines}/packs" ]; then
+        echo "[ERROR] Missing original training contract or packs at ${_resume_baselines}." >&2
+        exit 2
+    fi
+    _resume_python="${REPO_DIR}/baselines/.venv_train/bin/python"
+    if [ ! -x "${_resume_python}" ]; then _resume_python="${PYTHON_BIN}"; fi
+    "${_resume_python}" -I -B - "${_resume_baselines}/contract.json" "${_BASE_DATA_DIR}" <<'RESUME_CONTRACT_PY'
+import json
+from pathlib import Path
+import sys
+
+contract_path, data_dir = map(Path, sys.argv[1:])
+try:
+    contract = json.loads(contract_path.read_text(encoding="utf-8"))
+    if not isinstance(contract, dict) or any(
+        contract.get(key) != value
+        for key, value in {
+            "data_dir": str(data_dir.resolve(strict=True)),
+            "local_only": "True",
+            "smoke": "False",
+            "rc_mode": "rc24",
+            "rc_action_mode": "12d",
+        }.items()
+    ):
+        raise ValueError("expected the original offline RC24 training contract and input directory")
+except (OSError, ValueError) as exc:
+    raise SystemExit(f"[ERROR] Cannot resume from {contract_path}: {exc}")
+RESUME_CONTRACT_PY
+    echo "[RESUME] inputs=${_BASE_DATA_DIR} packs=${_resume_baselines}/packs outputs=${WORK_ROOT} tag=${RUN_TAG}"
+elif [ -n "${_FRESH_TAG}" ]; then
     if mkdir "${WORK_ROOT}" 2>/dev/null; then
         mkdir "${WORK_ROOT}/.fresh-layout"
     else
@@ -588,7 +642,7 @@ ensure_actionsketch_preflight() {
             fi
             ;;
     esac
-    if [ -n "${_FRESH_TAG}" ] && [ "${AUTO_SETUP_UV}" != "1" ] && [ -x "${PYTHON_BIN}" ]; then return 0; fi
+    if [ -n "${_EXISTING_INPUTS_TAG}" ] && [ "${AUTO_SETUP_UV}" != "1" ] && [ -x "${PYTHON_BIN}" ]; then return 0; fi
     if ! venv_is_ready; then
         if [ "${AUTO_SETUP_UV}" = "1" ]; then
             acquire_bootstrap_lock
@@ -723,7 +777,7 @@ baselines_venvs_ready() {
 }
 
 if [ "${CLI_PLAN_ONLY}" != "1" ] && [ "${SHOULD_CHAIN_BASELINES}" = "1" ] && [ -f "${REPO_DIR}/baselines/scripts/run_pipeline.sh" ] &&
-   { [ -z "${_FRESH_TAG}" ] || [ "${AUTO_SETUP_UV}" = "1" ]; }; then
+   { [ -z "${_EXISTING_INPUTS_TAG}" ] || [ "${AUTO_SETUP_UV}" = "1" ]; }; then
     if ! baselines_venvs_ready; then
         if [ "${AUTO_SETUP_UV}" = "1" ]; then
             acquire_bootstrap_lock
@@ -753,7 +807,7 @@ export HF_HUB_ETAG_TIMEOUT="${HF_HUB_ETAG_TIMEOUT:-30}"
 DETECTED_GPUS="0"
 if [ -n "${CUDA_VISIBLE_DEVICES:-}" ]; then
     DETECTED_GPUS="$(echo "${CUDA_VISIBLE_DEVICES}" | tr ',' '\n' | sed '/^[[:space:]]*$/d' | wc -l | tr -d '[:space:]')"
-elif [ -n "${_FRESH_TAG}" ]; then
+elif [ -n "${_FRESH_TAG}${_RESUME_TAG:-}" ]; then
     DETECTED_GPUS="${NUM_GPUS:-${NPROC_PER_NODE:-}}"
     if [ -z "${DETECTED_GPUS}" ]; then
         _count_python="${PYTHON_BIN}"
@@ -894,7 +948,7 @@ else
     log_msg "[WARN] No explicit EGL vendor JSON found; relying on system libglvnd default discovery."
 fi
 
-if [ "${CLI_PLAN_ONLY}" != "1" ] && [ -z "${_FRESH_TAG}" ]; then
+if [ "${CLI_PLAN_ONLY}" != "1" ] && [ -z "${_EXISTING_INPUTS_TAG}" ]; then
     if [ "${SHOULD_CHAIN_BASELINES}" = "1" ] && [ -x "${BASE_PY_BIN}" ]; then
         "${BASE_PY_BIN}" -c "
 import sys, torch, torchvision
@@ -996,6 +1050,9 @@ if [ ! -x "${RECEIPT_PY}" ]; then
 fi
 _SAFE_RECEIPT_TAG="$(printf '%s' "${EFF_RUN_TAG:-auto}" | tr -c 'A-Za-z0-9._-' '_')"
 LAUNCH_RECEIPT_PATH="${WORK_ROOT}/logs/launch_receipt_${_SAFE_RECEIPT_TAG}_${HOST_TAG}.json"
+if [ -n "${_RESUME_TAG}" ]; then
+    LAUNCH_RECEIPT_PATH="${LAUNCH_RECEIPT_PATH%.json}_resume_$$_${RANDOM}.json"
+fi
 _PLAN_BASE_PREVIEW=()
 if [ "${SHOULD_CHAIN_BASELINES}" = "1" ]; then
     _PLAN_BASE_PREVIEW=(
@@ -1299,7 +1356,12 @@ run_baselines_phase() {
                 _IS_PRIMARY_NODE="1"
             fi
         fi
-        if [ -n "${_FRESH_TAG}" ]; then
+        if [ -n "${_RESUME_TAG}" ]; then
+            if ! _packs_all_ready "${BASE_PACKS_DST}"; then
+                log_msg "[ERROR] Original offline packs are incomplete at ${BASE_PACKS_DST}."
+                exit 1
+            fi
+        elif [ -n "${_FRESH_TAG}" ]; then
             _fresh_packs=""
             for _pk in "${BASELINE_PACKS_DIR}" "${_INPUT_ROOT}/baselines_data/packs" "${REPO_DIR}/DATA/ActionSketch/benchmarks/robocasa_mimicgen/packs" "${REPO_DIR}/DATA/ActionSketch/benchmarks/packs" "${REPO_DIR}/DATA/packs" "${REPO_DIR}/DATA/baseline_packs" "${REPO_DIR}/DATA/ActionSketch/packs" "${_INPUT_ROOT}/baselines_work/packs" "${_AS_LINK_PARENT:+${_AS_LINK_PARENT}/packs}"; do
                 if [ -n "${_pk}" ] && _packs_all_ready "${_pk}"; then
@@ -1484,6 +1546,7 @@ run_baselines_phase() {
     log_msg "[LAUNCH BASELINES] ${BASE_CMD[*]}"
     _BASE_ENV_ARGS=(
         "AS_BASELINE_FRESH_INPUTS=${_FRESH_TAG:+1}"
+        "AS_BASELINE_RESUME_INPUTS=${_RESUME_TAG:+1}"
         "NASTK_BIN=${RESOLVED_NASTK}"
         "SWANLAB_MODE=${SWANLAB_MODE:-offline}"
         "SWANLAB_ON_ONLINE_ERROR=${SWANLAB_ON_ONLINE_ERROR:-offline}"
