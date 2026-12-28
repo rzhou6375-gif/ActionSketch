@@ -709,7 +709,7 @@ def test_r34_shared_train_fail_closed_takeover_eval_lock_and_stage5_freeze(tmp_p
         json.dumps({"worker_node_id": "w_other_sess", "session_id": "sess_0", "status": "running"}),
         encoding="utf-8",
     )
-    assert pr._shared_train_worker_proven_dead("w_other_sess") is True
+    assert pr._shared_train_worker_proven_dead("w_other_sess") is False
 
     direct_writes = []
     for i, ln in enumerate(PIPELINE.read_text(encoding="utf-8").splitlines(), 1):

@@ -279,7 +279,6 @@ if [ -n "${_FRESH_TAG}" ]; then
         exit 2
     fi
     export WORK_ROOT RUN_TAG STRICT_GIT_SHA="${STRICT_GIT_SHA:-0}" OFFLINE_CLUSTER=1
-    export ACTIONSKETCH_DISABLE_STALL_KILL=1 AS_BASELINE_SUBPROC_STALL_S=0
     export ACTIONSKETCH_REQUIRE_NASTK=0 AS_BASELINE_REQUIRE_NASTK=0
     export RUN_BASELINES=1 RUN_ACTIONSKETCH=1 PIPELINE_ORDER=baselines_first
     export BASELINE_TRAIN_ONLY=1 ACTIONSKETCH_TRAIN_ONLY_NO_EGL=1 BASELINE_EVAL_DEFERRED=0 ACTIONSKETCH_EVAL_DEFERRED=0
@@ -462,8 +461,12 @@ MASTER_LOG="${WORK_ROOT}/logs/master_pipeline_${HOST_TAG}.log"
 _REPO_REAL="$(readlink -f "${REPO_DIR}" 2>/dev/null || printf '%s' "${REPO_DIR}")"
 _WORK_REAL="$(readlink -f "${WORK_ROOT}" 2>/dev/null || printf '%s' "${WORK_ROOT}")"
 
+write_master_log() {
+    tee -a "${MASTER_LOG}" || cat >/dev/null
+}
+
 log_msg() {
-    echo "$*" | tee -a "${MASTER_LOG}"
+    echo "$*" | write_master_log
 }
 
 venv_is_ready() {
@@ -592,7 +595,7 @@ ensure_actionsketch_preflight() {
             trap release_bootstrap_lock EXIT INT TERM
             if ! venv_is_ready; then
                 log_msg "[STEP] Virtual environment missing or incomplete at ${VENV_DIR}; running scripts/setup_uv.sh..."
-                VENV_DIR="${VENV_DIR}" SETUP_BASELINES="${SHOULD_CHAIN_BASELINES}" bash "${SCRIPT_DIR}/setup_uv.sh" 2>&1 | tee -a "${MASTER_LOG}"
+                VENV_DIR="${VENV_DIR}" SETUP_BASELINES="${SHOULD_CHAIN_BASELINES}" bash "${SCRIPT_DIR}/setup_uv.sh" 2>&1 | write_master_log
             fi
             release_bootstrap_lock
             trap - EXIT INT TERM
@@ -629,7 +632,7 @@ found = torch.cuda.device_count()
 if found < need:
     raise RuntimeError(f'Need >= {need} CUDA GPUs, found {found}')
 print(f'LAUNCH_PREFLIGHT_OK: python={sys.version.split()[0]} torch={t_ver} torchvision={tv_ver} cuda={torch.version.cuda} pl={pytorch_lightning.__version__} gpus={found}')
-" "${NUM_GPUS}" 2>&1 | tee -a "${MASTER_LOG}"
+" "${NUM_GPUS}" 2>&1 | write_master_log
 }
 
 BASE_PY_BIN="${REPO_DIR}/baselines/.venv_train/bin/python"
@@ -728,10 +731,10 @@ if [ "${CLI_PLAN_ONLY}" != "1" ] && [ "${SHOULD_CHAIN_BASELINES}" = "1" ] && [ -
             if ! baselines_venvs_ready; then
                 if [ "${EFF_BASELINE_TRAIN_ONLY}" = "1" ]; then
                     log_msg "[STEP] Baseline train environment missing or stale under ${REPO_DIR}/baselines; running SETUP_ENVS=train baselines/scripts/setup_uv.sh..."
-                    SETUP_ENVS=train UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR}" bash "${REPO_DIR}/baselines/scripts/setup_uv.sh" 2>&1 | tee -a "${MASTER_LOG}"
+                    SETUP_ENVS=train UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR}" bash "${REPO_DIR}/baselines/scripts/setup_uv.sh" 2>&1 | write_master_log
                 else
                     log_msg "[STEP] Baseline environments missing or stale under ${REPO_DIR}/baselines; running baselines/scripts/setup_uv.sh..."
-                    UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR}" bash "${REPO_DIR}/baselines/scripts/setup_uv.sh" 2>&1 | tee -a "${MASTER_LOG}"
+                    UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR}" bash "${REPO_DIR}/baselines/scripts/setup_uv.sh" 2>&1 | write_master_log
                 fi
             fi
             release_bootstrap_lock
@@ -902,7 +905,7 @@ found = torch.cuda.device_count()
 if found < need:
     raise RuntimeError(f'Need >= {need} CUDA GPUs, found {found}')
 print(f'BASELINES_PREFLIGHT_OK: python={sys.version.split()[0]} torch={torch.__version__} torchvision={torchvision.__version__} cuda={torch.version.cuda} gpus={found}')
-" "${NUM_GPUS}" 2>&1 | tee -a "${MASTER_LOG}"
+" "${NUM_GPUS}" 2>&1 | write_master_log
     fi
 fi
 
@@ -1179,7 +1182,7 @@ run_actionsketch_phase() {
     export SWANLAB_ON_ONLINE_ERROR="${SWANLAB_ON_ONLINE_ERROR:-offline}"
     export SWANLAB_LOG_DIR="${_USER_SWANLAB_DIR:-${EFF_CHAIN_WORK_ROOT}/swanlog}"
     log_msg "[LAUNCH ACTIONSKETCH] ${CMD[*]}"
-    _AS_PRE_BASELINE_EPOCH="${_AS_EPOCH_FLOOR}" "${CMD[@]}" 2>&1 | tee -a "${MASTER_LOG}"
+    _AS_PRE_BASELINE_EPOCH="${_AS_EPOCH_FLOOR}" "${CMD[@]}" 2>&1 | write_master_log
     if [ "${ACTIONSKETCH_STAGE_CKPT:-0}" = "0" ] && [ "${ACTIONSKETCH_STAGE_RESUME:-0}" = "0" ]; then return 0; fi
     "${PYTHON_BIN}" -c "
 import sys
@@ -1187,7 +1190,7 @@ sys.path.insert(0, sys.argv[1])
 from actionsketch.ckpt_io import prune_unpinned_cache
 n, b = prune_unpinned_cache()
 print(f'[CLEANUP] Pruned {n} unpinned local ActionSketch staging entries ({b / (1024**3):.2f} GiB)')
-" "${REPO_DIR}" 2>&1 | tee -a "${MASTER_LOG}" || true
+" "${REPO_DIR}" 2>&1 | write_master_log || true
 }
 
 run_baselines_phase() {
@@ -1401,7 +1404,7 @@ run_baselines_phase() {
                             --archive-root "${_FOUND_ARCH}" \
                             --out-root "${BASE_PACKS_DST}" \
                             --rc-mode "${BASELINE_RC_MODE}" \
-                            --rc-action-mode "${BASELINE_RC_ACTION_MODE}") 2>&1 | tee -a "${MASTER_LOG}"; then
+                            --rc-action-mode "${BASELINE_RC_ACTION_MODE}") 2>&1 | write_master_log; then
                             printf '%s %s %s\n' "${BASE_TAG}" "${HOST_TAG}" "$$" > "${_PACKS_FAIL_MARK}.tmp" && mv -f "${_PACKS_FAIL_MARK}.tmp" "${_PACKS_FAIL_MARK}"
                             log_msg "[ERROR] Primary baseline pack assembly failed."
                             exit 1
@@ -1497,7 +1500,7 @@ run_baselines_phase() {
     if [ -n "${_BASE_CUDA_VIS}" ]; then
         _BASE_ENV_ARGS+=("CUDA_VISIBLE_DEVICES=${_BASE_CUDA_VIS}")
     fi
-    env "${_BASE_ENV_ARGS[@]}" "${BASE_CMD[@]}" 2>&1 | tee -a "${MASTER_LOG}"
+    env "${_BASE_ENV_ARGS[@]}" "${BASE_CMD[@]}" 2>&1 | write_master_log
     if [ "${AS_BASELINE_STAGE_CKPT:-${ACTIONSKETCH_STAGE_CKPT:-0}}" = "0" ] && [ "${AS_BASELINE_STAGE_RESUME:-0}" = "0" ]; then return 0; fi
     "${REPO_DIR}/baselines/.venv_train/bin/python" -c "
 import sys
@@ -1505,7 +1508,7 @@ sys.path.insert(0, sys.argv[1])
 from ref_baselines.ckpt_io import prune_unpinned_cache
 n, b = prune_unpinned_cache()
 print(f'[CLEANUP] Pruned {n} unpinned local baseline staging entries ({b / (1024**3):.2f} GiB)')
-" "${REPO_DIR}/baselines" 2>&1 | tee -a "${MASTER_LOG}" || true
+" "${REPO_DIR}/baselines" 2>&1 | write_master_log || true
 }
 
 if [ "${PIPELINE_ORDER}" = "baselines_first" ]; then

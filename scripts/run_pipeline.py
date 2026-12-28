@@ -280,7 +280,7 @@ FALLBACK_PLANNER_FILES: Tuple[str, ...] = (
 )
 
 
-class StallTimeoutError(RuntimeError):
+class PipelineStop(SystemExit):
     pass
 
 
@@ -671,7 +671,10 @@ def run_streaming(
     log_path.parent.mkdir(parents=True, exist_ok=True)
     cmd_list = [str(x) for x in cmd]
     hdr = f"\n===== [{_utc_now()}] {stage_label} CMD =====\n{' '.join(cmd_list)}\nCWD={cwd}\n"
-    print(hdr, flush=True)
+    try:
+        print(hdr, flush=True)
+    except OSError:
+        pass
     full_env = os.environ.copy()
     for _dist_k in (
         "MASTER_ADDR",
@@ -696,31 +699,52 @@ def run_streaming(
     with log_path.open("a", encoding="utf-8") as lf:
         lf.write(hdr)
         lf.flush()
-        proc = subprocess.Popen(
-            cmd_list,
-            cwd=str(cwd),
-            env=full_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-            errors="replace",
-            start_new_session=(os.name != "nt"),
-        )
-        if proc_registry is not None:
-            reg_lk, reg_set = proc_registry
-            with reg_lk:
-                reg_set.add(proc)
+        with proc_registry[0] if proc_registry is not None else contextlib.nullcontext():
+            if cancel_event is not None and cancel_event.is_set():
+                raise JobCancelledError(f"[{stage_label}] Cancelled before launch.")
+            proc = subprocess.Popen(
+                cmd_list,
+                cwd=str(cwd),
+                env=full_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                errors="replace",
+                start_new_session=(os.name != "nt"),
+            )
+            if proc_registry is not None:
+                proc_registry[1].add(proc)
         assert proc.stdout is not None
-        line_q: "queue.Queue[Optional[str]]" = queue.Queue()
+        line_q: "queue.Queue[Optional[str]]" = queue.Queue(maxsize=512)
+        discard_output = threading.Event()
 
         def _reader() -> None:
+            assert proc.stdout is not None
             try:
-                assert proc.stdout is not None
-                for ln in proc.stdout:
-                    line_q.put(ln)
+                with proc.stdout:
+                    while True:
+                        try:
+                            line = proc.stdout.readline()
+                        except InterruptedError:
+                            continue
+                        except OSError as exc:
+                            if exc.errno == errno.EBADF:
+                                break
+                            time.sleep(0.1)
+                            continue
+                        if not line:
+                            break
+                        if not discard_output.is_set():
+                            with contextlib.suppress(queue.Full):
+                                line_q.put_nowait(line)
             finally:
-                line_q.put(None)
+                while not discard_output.is_set():
+                    try:
+                        line_q.put(None, timeout=0.5)
+                        break
+                    except queue.Full:
+                        continue
 
         t_rd = threading.Thread(target=_reader, daemon=True)
         t_rd.start()
@@ -730,6 +754,12 @@ def run_streaming(
         exited_at: Optional[float] = None
         log_write_warned = False
 
+        def _safe_print(message: str) -> None:
+            try:
+                print(message, flush=True)
+            except OSError:
+                pass
+
         def _safe_lf_write(text: str) -> None:
             nonlocal log_write_warned
             try:
@@ -738,54 +768,35 @@ def run_streaming(
                 log_write_warned = False
             except OSError as exc:
                 if not log_write_warned:
-                    print(f"[LOG WARN] {stage_label} transient log write error (continuing): {exc}", flush=True)
+                    _safe_print(f"[LOG WARN] {stage_label} log write error: {exc}")
                     log_write_warned = True
 
-        def _maybe_heartbeat() -> None:
-            nonlocal last_heartbeat
-            if heartbeat_cb is None or heartbeat_interval_s <= 0.0:
-                return
+        def _tick() -> None:
+            nonlocal last_activity, last_heartbeat
             now = time.monotonic()
-            if (now - last_heartbeat) >= heartbeat_interval_s:
+            idle = now - last_activity
+            if stall_timeout_s > 0.0 and idle >= stall_timeout_s and proc.poll() is None:
+                _safe_lf_write(f"[{stage_label}] No output for {idle:.0f}s. Process is still running.\n")
+                last_activity = now
+            if heartbeat_cb is not None and heartbeat_interval_s > 0.0 and now - last_heartbeat >= heartbeat_interval_s:
                 last_heartbeat = now
                 try:
                     heartbeat_cb()
-                except Exception as hb_exc:
-                    print(f"[HEARTBEAT WARN] {stage_label} heartbeat failed: {hb_exc}", flush=True)
+                except Exception as exc:
+                    _safe_print(f"[HEARTBEAT WARN] {stage_label} heartbeat failed: {exc}")
 
         try:
             while not eof_seen:
-                if cancel_event is not None and cancel_event.is_set():
-                    msg = f"[{stage_label}] Cancelled via stop event; terminating process group."
-                    _safe_lf_write(f"\n===== [{_utc_now()}] CANCELLED: {msg} =====\n")
-                    _terminate_proc_group(proc)
-                    raise JobCancelledError(msg)
+                if proc.poll() is not None:
+                    now = time.monotonic()
+                    if exited_at is None:
+                        exited_at = now
+                    elif now - exited_at >= 15.0:
+                        break
                 try:
                     item = line_q.get(timeout=0.5)
                 except queue.Empty:
-                    if proc.poll() is not None:
-                        if exited_at is None:
-                            exited_at = time.monotonic()
-                        elif (time.monotonic() - exited_at) > 15.0:
-                            break
-                        continue
-                    idle = time.monotonic() - last_activity
-                    if stall_timeout_s > 0.0 and idle > stall_timeout_s:
-                        if os.environ.get("ACTIONSKETCH_DISABLE_STALL_KILL", "0").strip() == "1":
-                            warn_msg = (
-                                f"[{stage_label}] No output for {idle:.0f}s (stall kill disabled; continuing)."
-                            )
-                            _safe_lf_write(f"\n===== [{_utc_now()}] STALL_WARN: {warn_msg} =====\n")
-                            last_activity = time.monotonic()
-                        else:
-                            msg = (
-                                f"[{stage_label}] Process stalled with no output for {idle:.0f}s "
-                                f"(limit={stall_timeout_s:.0f}s); terminating process group."
-                            )
-                            _safe_lf_write(f"\n===== [{_utc_now()}] STALL_TIMEOUT: {msg} =====\n")
-                            _terminate_proc_group(proc)
-                            raise StallTimeoutError(msg)
-                    _maybe_heartbeat()
+                    _tick()
                     continue
                 if item is None:
                     eof_seen = True
@@ -798,52 +809,31 @@ def run_streaming(
                     except OSError:
                         pass
                 _safe_lf_write(item)
-                _maybe_heartbeat()
+                _tick()
 
             while proc.poll() is None:
-                if cancel_event is not None and cancel_event.is_set():
-                    msg = f"[{stage_label}] Cancelled while waiting for exit; terminating process group."
-                    _safe_lf_write(f"\n===== [{_utc_now()}] CANCELLED: {msg} =====\n")
-                    _terminate_proc_group(proc)
-                    raise JobCancelledError(msg)
-                idle = time.monotonic() - last_activity
-                if stall_timeout_s > 0.0 and idle > stall_timeout_s:
-                    if os.environ.get("ACTIONSKETCH_DISABLE_STALL_KILL", "0").strip() == "1":
-                        warn_msg = (
-                            f"[{stage_label}] Process closed stdout and remained idle for {idle:.0f}s "
-                            f"(stall kill disabled; continuing)."
-                        )
-                        _safe_lf_write(f"\n===== [{_utc_now()}] STALL_WARN: {warn_msg} =====\n")
-                        last_activity = time.monotonic()
-                    else:
-                        msg = (
-                            f"[{stage_label}] Process closed stdout and remained idle for {idle:.0f}s "
-                            f"(limit={stall_timeout_s:.0f}s); terminating process group."
-                        )
-                        _safe_lf_write(f"\n===== [{_utc_now()}] STALL_TIMEOUT: {msg} =====\n")
-                        _terminate_proc_group(proc)
-                        raise StallTimeoutError(msg)
                 try:
                     proc.wait(timeout=0.5)
                 except subprocess.TimeoutExpired:
-                    pass
+                    _tick()
             rc = int(proc.returncode)
             _safe_lf_write(f"===== [{_utc_now()}] EXIT_CODE={rc} =====\n")
-        except BaseException:
+        except (PipelineStop, KeyboardInterrupt):
             _terminate_proc_group(proc)
             raise
         finally:
-            if (os.name != "nt") or (not eof_seen) or (proc.poll() is None):
-                _terminate_proc_group(proc, grace_s=2.0)
-            if proc_registry is not None:
-                reg_lk, reg_set = proc_registry
-                with reg_lk:
-                    reg_set.discard(proc)
+            discard_output.set()
             try:
-                proc.stdout.close()
-            except Exception:
-                pass
-            t_rd.join(timeout=2.0)
+                if proc.poll() is None:
+                    proc.wait()
+            except (PipelineStop, KeyboardInterrupt):
+                _terminate_proc_group(proc)
+                raise
+            finally:
+                if proc_registry is not None:
+                    reg_lk, reg_set = proc_registry
+                    with reg_lk:
+                        reg_set.discard(proc)
 
     if rc != 0:
         raise RuntimeError(f"[{stage_label}] Command failed with exit code {rc}. See log: {log_path}")
@@ -3437,6 +3427,8 @@ class ActionSketchH100Pipeline:
             cancel_event=self._primary_lease_lost,
             proc_registry=(self._active_child_procs_lock, self._active_child_procs),
         )
+        if self._primary_lease_lost.is_set():
+            raise JobCancelledError(f"[{stage_label}] Primary lease lost while running command.")
         self._active_child_log = None
         self._active_stage_label = ""
 
@@ -4096,12 +4088,22 @@ class ActionSketchH100Pipeline:
             if takeover_guard is not None:
                 takeover_guard.__exit__(None, None, None)
 
+    def _check_prior_claim(self, path: Path) -> None:
+        try:
+            job = json.loads(_retry_cluster_io(lambda: path.read_text(encoding="utf-8")))
+        except FileNotFoundError:
+            return
+        if not isinstance(job, dict) or self._is_shared_train_job(job):
+            raise RuntimeError(f"Prior training claim {path.name} has no verified exit. Refusing concurrent writes.")
+
     def _init_primary_cluster_queue(self) -> None:
         with self._primary_takeover_guard(exclusive=True):
             self._assert_still_primary()
             for qd in (self.q_pending, self.q_claimed, self.q_done):
                 for p in qd.glob("*"):
                     if p.is_file():
+                        if qd == self.q_claimed and p.suffix == ".json":
+                            self._check_prior_claim(p)
                         p.unlink(missing_ok=True)
             for sig_name in ("PIPELINE_DONE.json", "PIPELINE_FAILED.json"):
                 (self.cluster_dir / sig_name).unlink(missing_ok=True)
@@ -4110,21 +4112,12 @@ class ActionSketchH100Pipeline:
         self._primary_hb_stop.clear()
 
         def _hb_loop() -> None:
-            transient_errs = 0
             while not self._primary_hb_stop.wait(timeout=max(0.1, float(self._cluster_hb_interval_s))):
                 try:
-                    self._assert_still_primary()
                     self._write_primary_heartbeat()
-                    transient_errs = 0
                 except OSError as exc:
-                    transient_errs += 1
-                    print(
-                        f"[CLUSTER WARN] Primary heartbeat transient NAS OSError ({transient_errs}/20): {exc}",
-                        flush=True,
-                    )
-                    if transient_errs >= 20:
-                        self._primary_lease_lost.set()
-                        break
+                    with contextlib.suppress(OSError, ValueError):
+                        print(f"[CLUSTER WARN] Primary heartbeat write failed: {exc}", flush=True)
                 except Exception:
                     self._primary_lease_lost.set()
                     break
@@ -4203,9 +4196,7 @@ class ActionSketchH100Pipeline:
             w_sid = str(wdoc_old.get("session_id", "") or "")
             if not w_sid:
                 return False
-            if w_sid != self.session_id:
-                return True
-            return str(wdoc_old.get("status", "") or "") == "idle"
+            return w_sid == self.session_id and wdoc_old.get("status") == "idle"
         except (OSError, ValueError, TypeError):
             return False
 
@@ -4240,18 +4231,28 @@ class ActionSketchH100Pipeline:
     def _can_parallel_stage1(self) -> bool:
         return (self._max_local_stage1_slots() + self._active_helper_slot_count()) >= 2
 
+    def _stop_active_commands(self) -> None:
+        with self._active_child_procs_lock:
+            active = tuple(self._active_child_procs)
+        for proc in active:
+            _terminate_proc_group(proc, grace_s=5.0)
+
+    def _join_slot_threads(self, threads: Sequence[threading.Thread]) -> None:
+        started = [thread for thread in threads if thread.ident is not None]
+        try:
+            for thread in started:
+                thread.join()
+        except (PipelineStop, KeyboardInterrupt):
+            self._stop_active_commands()
+            for thread in started:
+                thread.join()
+            raise
+
     def close(self) -> None:
         self._primary_hb_stop.set()
         if self._primary_hb_thread is not None:
             self._primary_hb_thread.join(timeout=3.0)
             self._primary_hb_thread = None
-        with self._active_child_procs_lock:
-            survivors = list(self._active_child_procs)
-        for p_surv in survivors:
-            try:
-                _terminate_proc_group(p_surv, grace_s=5.0)
-            except Exception:
-                pass
         if self._owns_primary_claim and (not self.is_helper):
             claim_p = self.cluster_dir / "primary.claim"
             hb_p = self.cluster_dir / "primary_heartbeat.json"
@@ -4995,7 +4996,6 @@ class ActionSketchH100Pipeline:
                 while not hb_stop.wait(timeout=fence_poll):
                     if (cancel_event is not None and cancel_event.is_set()) or self._primary_lease_lost.is_set():
                         job_cancel_ev.set()
-                        break
                     if claimed_path is not None:
                         try:
                             os.lstat(claimed_path)
@@ -5012,7 +5012,7 @@ class ActionSketchH100Pipeline:
                             claim_io_since = None
                             if claim_missing_streak >= 3 and (now_m - claim_missing_since) >= missing_grace_s:
                                 print(
-                                    f"[CLUSTER ZOMBIE FENCE] Claim {claimed_path.name} missing {claim_missing_streak} consecutive checks for {job_id} (attempt={attempt_id}); cancelling local process group.",
+                                    f"[CLUSTER ZOMBIE FENCE] Claim {claimed_path.name} missing {claim_missing_streak} consecutive checks for {job_id} (attempt={attempt_id}); disabling retries and publication.",
                                     flush=True,
                                 )
                                 job_cancel_ev.set()
@@ -5127,7 +5127,7 @@ class ActionSketchH100Pipeline:
                         env=slot_env,
                         stage_label=lbl_eff,
                         stall_timeout_s=stall_timeout_s,
-                        cancel_event=job_cancel_ev,
+                        cancel_event=cancel_event if cancel_event is not None else job_cancel_ev,
                         proc_registry=(self._active_child_procs_lock, self._active_child_procs),
                     )
                     if staged_eval_dir is not None:
@@ -5145,7 +5145,9 @@ class ActionSketchH100Pipeline:
                     last_exc = exc
                     if staged_eval_dir is not None and staged_eval_dir.exists():
                         shutil.rmtree(staged_eval_dir, ignore_errors=True)
-                    if isinstance(exc, JobCancelledError) or _cancelled():
+                    if isinstance(exc, OSError) and staged_eval_dir is not None and _cancelled():
+                        last_exc = JobCancelledError(f"[{stage_label}] Cancelled after attempt {attempt}: {exc}")
+                    if isinstance(last_exc, JobCancelledError) or _cancelled():
                         break
                     if attempt < retries:
                         if cleanup_eval_dir and staged_eval_dir is None:
@@ -5619,13 +5621,12 @@ class ActionSketchH100Pipeline:
             threading.Thread(target=_slot_loop, args=(si,), daemon=True)
             for si in range(len(self.gpu_slots))
         ]
-        for t in threads:
-            t.start()
-
         last_seen_hb_mono = time.monotonic()
         last_hb_write = 0.0
         primary_err: Optional[str] = None
         try:
+            for t in threads:
+                t.start()
             while not stop_ev.is_set():
                 now_m = time.monotonic()
                 if (now_m - last_hb_write) >= max(0.2, float(self._cluster_hb_interval_s)):
@@ -5686,17 +5687,13 @@ class ActionSketchH100Pipeline:
                     break
 
                 time.sleep(max(0.02, float(self._cluster_poll_s)))
+        except (PipelineStop, KeyboardInterrupt):
+            stop_ev.set()
+            self._stop_active_commands()
+            raise
         finally:
             stop_ev.set()
-            with self._active_child_procs_lock:
-                survivors = list(self._active_child_procs)
-            for p_surv in survivors:
-                try:
-                    _terminate_proc_group(p_surv, grace_s=5.0)
-                except Exception:
-                    pass
-            for t in threads:
-                t.join(timeout=30.0)
+            self._join_slot_threads(threads)
             worker_file.unlink(missing_ok=True)
 
         if primary_err is not None:
@@ -5835,16 +5832,14 @@ class ActionSketchH100Pipeline:
             threading.Thread(target=_primary_slot_loop, args=(si,), daemon=True)
             for si in range(len(self.gpu_slots))
         ]
-        for t in threads:
-            t.start()
-
         last_remote_hb = time.monotonic()
         last_lease_chk = time.monotonic()
-        lease_chk_errs = 0
         done_io_errs: Dict[str, int] = {}
         glob_io_errs = 0
         fatal_exc: Optional[BaseException] = None
         try:
+            for t in threads:
+                t.start()
             while active_jobs:
                 now_mono = time.monotonic()
                 if self._primary_lease_lost.is_set() or (now_mono - last_lease_chk) >= max(2.0, float(self._cluster_hb_interval_s)):
@@ -5854,15 +5849,12 @@ class ActionSketchH100Pipeline:
                         raise RuntimeError("Primary heartbeat thread lost lease")
                     try:
                         self._assert_still_primary()
-                        lease_chk_errs = 0
                     except OSError as l_exc:
-                        lease_chk_errs += 1
-                        print(
-                            f"[CLUSTER WARN] Dispatch lease check transient NAS OSError ({lease_chk_errs}/20): {l_exc}",
-                            flush=True,
-                        )
-                        if lease_chk_errs >= 20:
-                            raise
+                        with contextlib.suppress(OSError, ValueError):
+                            print(f"[CLUSTER WARN] Primary claim read failed: {l_exc}", flush=True)
+                        last_lease_chk = 0.0
+                        time.sleep(0.5)
+                        continue
 
                 progressed = False
                 for jid in list(active_jobs.keys()):
@@ -6290,36 +6282,34 @@ class ActionSketchH100Pipeline:
                 if not progressed:
                     wake_ev.wait(timeout=min(0.25, max(0.02, float(self._cluster_poll_s))))
                     wake_ev.clear()
+        except (PipelineStop, KeyboardInterrupt):
+            stop_ev.set()
+            self._stop_active_commands()
+            raise
         finally:
             stop_ev.set()
             with consumed_lock:
                 for cev_x in consumed_evs.values():
                     cev_x.set()
                 consumed_evs.clear()
-            if fatal_exc is not None or active_jobs:
-                still_mine = not self._primary_lease_lost.is_set()
-                if still_mine:
-                    try:
-                        self._assert_still_primary()
-                    except Exception:
-                        still_mine = False
-                if still_mine:
-                    for rem_p in self.q_pending.glob("*.json"):
+            try:
+                if fatal_exc is not None or active_jobs:
+                    still_mine = not self._primary_lease_lost.is_set()
+                    if still_mine:
                         try:
-                            rdoc = json.loads(rem_p.read_text(encoding="utf-8"))
-                            if str(rdoc.get("session_id", "")) == self.session_id:
-                                rem_p.unlink(missing_ok=True)
+                            self._assert_still_primary()
                         except Exception:
-                            pass
-                with self._active_child_procs_lock:
-                    survivors = list(self._active_child_procs)
-                for p_surv in survivors:
-                    try:
-                        _terminate_proc_group(p_surv, grace_s=5.0)
-                    except Exception:
-                        pass
-            for t in threads:
-                t.join(timeout=30.0)
+                            still_mine = False
+                    if still_mine:
+                        for rem_p in self.q_pending.glob("*.json"):
+                            try:
+                                rdoc = json.loads(rem_p.read_text(encoding="utf-8"))
+                                if str(rdoc.get("session_id", "")) == self.session_id:
+                                    rem_p.unlink(missing_ok=True)
+                            except Exception:
+                                pass
+            finally:
+                self._join_slot_threads(threads)
 
         if fatal_exc is not None:
             raise fatal_exc
@@ -12211,14 +12201,11 @@ def parse_args() -> argparse.Namespace:
 
 
 def main() -> None:
-    def _on_sigterm(_signum: int, _frame: Any) -> None:
-        raise SystemExit(143)
+    def _on_external_stop(signum: int, _frame: Any) -> None:
+        raise PipelineStop(128 + signum)
 
-    if hasattr(signal, "SIGTERM"):
-        try:
-            signal.signal(signal.SIGTERM, _on_sigterm)
-        except Exception:
-            pass
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, _on_external_stop)
     args = parse_args()
     runner = ActionSketchH100Pipeline(args)
     try:
