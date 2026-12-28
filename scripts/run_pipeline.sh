@@ -240,6 +240,20 @@ CLUSTER_SETUP_SOURCED="no"
 _restore_cluster_counts=0
 if [ -f "${CLUSTER_SETUP_ENV}" ]; then
     _gpu_allocation="${NPROC_PER_NODE:-}${ARNOLD_WORKER_GPU:-}${ARNOLD_WORKER_GPU_PER_NODE:-}${LOCAL_WORLD_SIZE:-}"
+    if [ -n "${_FRESH_TAG}" ] && [ "${RUN_MODE}" = "global" ] && [ -z "${_gpu_allocation}${CUDA_VISIBLE_DEVICES:-}" ]; then
+        if [ -n "${NUM_GPUS:-}" ]; then
+            NPROC_PER_NODE="${NUM_GPUS}"
+        elif [ "${CLI_PLAN_ONLY}" != "1" ]; then
+            _count_python="${PYTHON_BIN:-${VENV_DIR:-${REPO_DIR}/.venv}/bin/python}"
+            if [ -x "${REPO_DIR}/baselines/.venv_train/bin/python" ]; then
+                _count_python="${REPO_DIR}/baselines/.venv_train/bin/python"
+            fi
+            if _cuda_count="$("${_count_python}" -c 'import torch; print(torch.cuda.device_count())' 2>/dev/null)" &&
+               [[ "${_cuda_count}" =~ ^[1-9][0-9]*$ ]]; then
+                NPROC_PER_NODE="${_cuda_count}"
+            fi
+        fi
+    fi
     _setup_env_rc=0
     set +u
     source "${CLUSTER_SETUP_ENV}" "${RUN_MODE}" || _setup_env_rc=$?
