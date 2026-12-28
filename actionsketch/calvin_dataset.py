@@ -16,6 +16,7 @@ import pyarrow.ipc as ipc
 import pyarrow.parquet as pq
 import torch
 
+from actionsketch.ckpt_io import fast_verify_enabled, is_sha256_digest
 from actionsketch.schema import compute_planner_row_sig_u64, extract_pure_instruction_ids
 from planner.calvin_common import load_calvin_abc_stats
 
@@ -429,9 +430,9 @@ class CalvinV8TripleStore:
             )
         uD_path = self.uD_cache_dir / "u_D.npy"
         exp_ud_sha = self.uD_manifest.get("u_D_sha256")
-        if not isinstance(exp_ud_sha, str) or not exp_ud_sha:
+        if not is_sha256_digest(exp_ud_sha):
             raise ValueError("uD_cache_manifest missing required u_D_sha256!")
-        if int(os.environ.get("RANK", "0")) == 0:
+        if int(os.environ.get("RANK", "0")) == 0 and not fast_verify_enabled():
             h_ud = hashlib.sha256()
             with uD_path.open("rb") as fh:
                 for chunk in iter(lambda: fh.read(8 << 20), b""):
@@ -440,7 +441,11 @@ class CalvinV8TripleStore:
                 raise ValueError(f"u_D.npy SHA-256 mismatch: {h_ud.hexdigest()} != {exp_ud_sha}")
         self.uD_mm = np.load(str(uD_path), mmap_mode="r")
         n_rows = int(len(self.base.win_cache_row_idx))
-        if self.uD_mm.shape != (n_rows, 256, 32) or self.uD_mm.dtype != np.float32:
+        if (
+            self.uD_mm.shape != (n_rows, 256, 32)
+            or self.uD_mm.dtype != np.float32
+            or uD_path.stat().st_size != self.uD_mm.offset + self.uD_mm.nbytes
+        ):
             raise ValueError(f"Unexpected u_D.npy shape/dtype: {self.uD_mm.shape} {self.uD_mm.dtype}")
 
         ref_man_p = self.ref_cache_dir / "cache_manifest.json"

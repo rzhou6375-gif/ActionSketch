@@ -1,9 +1,10 @@
 import errno
 import json
-import subprocess
 import os
+import subprocess
 from pathlib import Path
 from threading import Barrier, Event, Lock
+from types import SimpleNamespace
 
 import pytest
 
@@ -31,20 +32,135 @@ def _ready_path(cache, staged):
     return cache / "meta" / f"{staged.name.rsplit('_', 1)[1]}.ready.json"
 
 
-def test_nastk_timeout_retries_locally_once_and_no_false_nastk_receipt(resume, monkeypatch):
+@pytest.mark.parametrize("failure", ["spawn", "exit", "size", "timeout"])
+def test_optional_nastk_failure_switches_remaining_stage_to_mount(resume, monkeypatch, failure):
     source, cache = resume
+    monkeypatch.setenv("AS_BASELINE_RESUME_STAGE_COPY_WORKERS", "2")
     attempts = []
-    def timeout(args, **kwargs):
+
+    def copy(args, timeout_s, stop):
         attempts.append(args[2])
+        if failure == "spawn":
+            raise OSError(errno.ENOENT, "nastk disappeared")
         Path(args[3]).write_bytes(b"partial")
-        raise subprocess.TimeoutExpired(args, 1800)
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(args, timeout_s)
+        return 1 if failure == "exit" else 0
+
     monkeypatch.setattr(ckpt_io, "resolve_nastk_bin", lambda: "nastk")
-    monkeypatch.setattr(ckpt_io.subprocess, "run", timeout)
+    monkeypatch.setattr(ckpt_io, "_run_nastk_copy", copy)
     staged = ckpt_io.stage_ckpt_for_load(source, allow_direct_fallback=False, stop=Event())
-    assert len(attempts) == len(set(attempts)) == 3
+    assert len(attempts) == 1
     assert all((staged / p.name).read_bytes() == p.read_bytes() for p in source.iterdir())
     assert not json.loads(_ready_path(cache, staged).read_text())["used_nastk"]
     assert ckpt_io.unpin_ckpt_for_pid(staged)
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_running_nastk_is_killed_and_reaped_on_timeout_or_cancel(monkeypatch, cancel):
+    stop = Event()
+    args = ["nastk", "cp", "source", "target"]
+    actions = []
+
+    class Child:
+        returncode = None
+
+        def wait(self, timeout):
+            actions.append(("wait", timeout))
+            if actions == [("wait", 0.25)]:
+                if cancel:
+                    stop.set()
+                raise subprocess.TimeoutExpired(args, timeout)
+            self.returncode = -9
+            return self.returncode
+
+        def kill(self):
+            actions.append(("kill",))
+
+    def start(argv, **kwargs):
+        assert argv == args
+        assert kwargs == {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+        return Child()
+
+    monkeypatch.setattr(ckpt_io.subprocess, "Popen", start)
+    monkeypatch.setattr(ckpt_io, "time", SimpleNamespace(monotonic=lambda: 30.0 if actions else 0.0))
+    with pytest.raises(InterruptedError if cancel else subprocess.TimeoutExpired):
+        ckpt_io._run_nastk_copy(args, 30.0, stop)
+    assert actions == [("wait", 0.25), ("kill",), ("wait", 2.0)]
+
+
+def test_default_returns_source_without_scanning_and_force_still_stages(resume, monkeypatch):
+    source, cache = resume
+    monkeypatch.delenv("AS_BASELINE_STAGE_CKPT", raising=False)
+    with monkeypatch.context() as guarded:
+        guarded.setattr(ckpt_io, "_collect_files", lambda *args: pytest.fail("collected NAS files"))
+        guarded.setattr(ckpt_io, "resolve_nastk_bin", lambda: pytest.fail("resolved nastk"))
+        assert ckpt_io.stage_ckpt_for_load(source) == source
+        assert not cache.exists()
+    staged = ckpt_io.stage_ckpt_for_load(source, force=True, allow_direct_fallback=False, stop=Event())
+    assert all((staged / p.name).read_bytes() == p.read_bytes() for p in source.iterdir())
+    assert not json.loads(_ready_path(cache, staged).read_text())["used_nastk"]
+    assert ckpt_io.unpin_ckpt_for_pid(staged)
+
+
+def test_required_nastk_still_stages_without_fallback(resume, monkeypatch):
+    source, cache = resume
+    stop = Event()
+    waits = []
+    attempts = []
+    monkeypatch.setenv("AS_BASELINE_REQUIRE_NASTK", "1")
+    monkeypatch.delenv("AS_BASELINE_STAGE_CKPT", raising=False)
+    monkeypatch.setattr(stop, "wait", waits.append)
+    monkeypatch.setattr(ckpt_io, "resolve_nastk_bin", lambda: "nastk")
+
+    def copy(args, timeout_s, stop):
+        attempts.append(args[2])
+        return 1
+
+    monkeypatch.setattr(ckpt_io, "_run_nastk_copy", copy)
+    with pytest.raises(ckpt_io.CkptStageError, match="nastk cp failed"):
+        ckpt_io.stage_ckpt_for_load(source, stop=stop)
+    assert attempts == [str(source / "first.pt")] * 3
+    assert waits == [1.5, 3.0]
+    assert not list((cache / "meta").glob("*.ready.json"))
+
+
+@pytest.mark.parametrize("failure", ["cancel", "mutation", "commit"])
+def test_optional_nastk_preserves_other_staging_errors(resume, monkeypatch, failure):
+    source, cache = resume
+    stop = Event()
+    original = Path.open
+    monkeypatch.setattr(ckpt_io, "resolve_nastk_bin", lambda: "nastk")
+
+    def copy(args, timeout_s, stop):
+        src, target = map(Path, args[2:])
+        with original(target, "wb") as out:
+            out.write(src.read_bytes())
+        if failure == "cancel":
+            stop.set()
+            return 1
+        if failure == "mutation":
+            src.write_bytes(b"changed source")
+            return 1
+        return 0
+
+    def opened(self, mode="r", *args, **kwargs):
+        if mode == "wb" and self.parent.name.startswith(".nastk_tmp_"):
+            pytest.fail("Unexpected mounted retry")
+        return original(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", opened)
+    monkeypatch.setattr(ckpt_io, "_run_nastk_copy", copy)
+    if failure == "commit":
+        def replace(src, dst):
+            raise OSError(errno.ENOSPC, "local staging disk full")
+
+        monkeypatch.setattr(ckpt_io.os, "replace", replace)
+    error = InterruptedError if failure == "cancel" else ckpt_io.CkptStageError
+    match = {"cancel": "cancelled", "mutation": "mutated", "commit": "OSError"}[failure]
+    with pytest.raises(error, match=match):
+        ckpt_io.stage_ckpt_for_load(source, allow_direct_fallback=False, stop=stop)
+    assert not list((cache / "meta").glob("*.ready.json"))
 
 
 @pytest.mark.parametrize("err", [errno.EIO, errno.ESTALE, errno.ETIMEDOUT, errno.EAGAIN])

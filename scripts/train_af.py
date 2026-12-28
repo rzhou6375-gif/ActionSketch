@@ -873,6 +873,7 @@ def main() -> None:
             Path(args.dino_dir),
             Path(args.calvin_stats_path),
             holdout_path,
+            expected=store.uD_manifest.get("frontend_manifest"),
         )
         if store.ref_p_open_mm is None:
             raise FileNotFoundError(f"p_open.npy missing from {args.ref_cache_dir} (required for soft gripper conditioning)!")
@@ -1040,10 +1041,10 @@ def main() -> None:
         np.random.seed(args.seed)
         model = AFv8PairedBridgeFlowModel(cfg).to(device=device, dtype=torch.float32)
         if args.init_parent_w0:
-            from actionsketch.ckpt_io import stage_ckpt_for_load
+            from actionsketch.ckpt_io import checkpoint_mmap_enabled, stage_shared_for_load
 
-            staged_w0 = stage_ckpt_for_load(Path(args.init_parent_w0).resolve(strict=True))
-            p_doc = torch.load(str(staged_w0), map_location="cpu", weights_only=False)
+            staged_w0 = stage_shared_for_load(Path(args.init_parent_w0).resolve(strict=True))
+            p_doc = torch.load(str(staged_w0), map_location="cpu", weights_only=False, mmap=checkpoint_mmap_enabled(staged_w0))
             if isinstance(p_doc, dict) and ("model" in p_doc):
                 if int(p_doc.get("step", -1)) != 0:
                     raise ValueError(f"--init-parent-w0 must be step=0 W_0, got step={p_doc.get('step')}!")
@@ -1075,11 +1076,11 @@ def main() -> None:
         init_from_meta: Optional[Dict[str, Any]] = None
         prior_full_split: bool = False
         if args.init_from:
-            from actionsketch.ckpt_io import stage_ckpt_for_load
+            from actionsketch.ckpt_io import checkpoint_mmap_enabled, stage_shared_for_load
 
             init_path = Path(args.init_from).resolve(strict=True)
-            staged_init_path = stage_ckpt_for_load(init_path)
-            ck_init = torch.load(str(staged_init_path), map_location="cpu", weights_only=False)
+            staged_init_path = stage_shared_for_load(init_path)
+            ck_init = torch.load(str(staged_init_path), map_location="cpu", weights_only=False, mmap=checkpoint_mmap_enabled(staged_init_path))
             if ck_init.get("schema_sha256") != SCHEMA_SHA256_V8:
                 raise ValueError(
                     f"--init-from schema_sha256 mismatch: ckpt={ck_init.get('schema_sha256')} != {SCHEMA_SHA256_V8}"
@@ -1283,10 +1284,10 @@ def main() -> None:
         start_epoch = 0
         start_step_in_epoch = 0
         if args.resume:
-            from actionsketch.ckpt_io import stage_ckpt_for_load
+            from actionsketch.ckpt_io import checkpoint_mmap_enabled, stage_resume_for_load
 
-            staged_res = stage_ckpt_for_load(Path(args.resume).resolve(strict=True))
-            ck_res = torch.load(str(staged_res), map_location="cpu", weights_only=False)
+            staged_res = stage_resume_for_load(args.resume)
+            ck_res = torch.load(str(staged_res), map_location="cpu", weights_only=False, mmap=checkpoint_mmap_enabled(staged_res))
             if ck_res.get("schema_sha256") != SCHEMA_SHA256_V8:
                 raise ValueError("--resume schema_sha256 mismatch!")
             if ck_res.get("source_sha256") != compute_source_files_sha256_v8(SCRIPT_DIR):

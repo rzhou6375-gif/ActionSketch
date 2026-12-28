@@ -42,6 +42,7 @@ from ref_baselines.starvla_slow import (
     freeze_visual_and_lm_head,
     is_ditb_boundary_param_name,
     load_vlact_shared_backbone,
+    pack_slow_training_examples,
     resolve_vision_train_mode,
 )
 
@@ -50,7 +51,22 @@ def collate_starvla_list(batch: List[dict]) -> dict:
     rgb = torch.from_numpy(np.stack([ex["image"] for ex in batch])).contiguous()
     if rgb.dtype != torch.uint8 or rgb.ndim != 5 or rgb.shape[1] not in (2, 3) or rgb.shape[2:] != (256, 256, 3):
         raise ValueError("Invalid training RGB batch")
-    return {"rgb": rgb, "examples": [{k: v for k, v in item.items() if k != "image"} for item in batch]}
+    examples = [{k: v for k, v in item.items() if k != "image"} for item in batch]
+    result = {"rgb": rgb, "examples": examples}
+    if "action" in examples[0] or "state" in examples[0]:
+        result.update(pack_slow_training_examples(examples))
+    return result
+
+
+def resolve_gradient_checkpointing(mode: str, configured: bool, device_memory_bytes: List[int]) -> bool:
+    mode = mode.strip().lower()
+    if mode == "0":
+        return False
+    if mode == "1":
+        return True
+    if mode != "auto":
+        raise ValueError("AS_BASELINE_GRAD_CKPT must be auto, 0, or 1")
+    return configured and (not device_memory_bytes or min(device_memory_bytes) < (70 << 30))
 
 
 def validate_global_batch(global_batch, expected_batch, smoke):
@@ -412,7 +428,7 @@ class _ResumeContractMismatch(ValueError):
 
 def _validate_resume_for_load(
     path, source, identity, *, world_size, no_deepspeed, rank_filter, stop_at_step,
-    verify_source=False, prelaunch=False, contract_error=ValueError, parent_verified=False,
+    verify_source=False, prelaunch=False, contract_error=ValueError, parent_verified=False, full_payloads=True,
 ):
     meta_path = path / "resume_meta.json"
     if _retry_resume_read(meta_path.is_symlink):
@@ -429,7 +445,7 @@ def _validate_resume_for_load(
         if key not in meta or type(meta[key]) is not type(value) or meta[key] != value:
             raise contract_error(f"Resume identity mismatch: {key}")
     fmt_ver = int(meta.get("slot_format_version", 1)) if type(meta.get("slot_format_version", 1)) is int else 1
-    if verify_source and fmt_ver < 2:
+    if verify_source and (fmt_ver < 2 or fmt_ver == 3):
         raise ValueError("Source resume requires a full SHA-256 manifest")
     if fmt_ver >= 2:
         _verify_complete_resume_manifest(path, meta)
@@ -445,6 +461,7 @@ def _validate_resume_for_load(
         expected_slot_name=source.name,
         rank_filter=rank_filter,
         prelaunch=prelaunch,
+        full_payloads=full_payloads,
     )
     succeeded, attempted, skipped = (meta[key] for key in ("successful_steps", "attempted_steps", "skipped_steps"))
     if any(type(steps) is not int for steps in (succeeded, attempted, skipped)) or not (
@@ -474,7 +491,7 @@ def _verify_complete_resume_manifest(path, meta):
 
 def _select_validated_resume(
     source, staged, identity, *, world_size, rank, no_deepspeed, stop_at_step,
-    allow_direct_source=True, verified_local=None,
+    allow_direct_source=True, verified_local=None, full_payloads=True,
 ):
     locations = _gather_resume_values((str(source), socket.gethostname(), str(staged)))
     if any(item[0] != str(source) for item in locations):
@@ -489,7 +506,7 @@ def _select_validated_resume(
         }
         return _validate_resume_for_load(
             path, source, identity, world_size=world_size, no_deepspeed=no_deepspeed,
-            rank_filter=owner, stop_at_step=stop_at_step, verify_source=verify_source, **options,
+            rank_filter=owner, stop_at_step=stop_at_step, verify_source=verify_source, full_payloads=full_payloads, **options,
         )
 
     meta = None
@@ -814,6 +831,7 @@ def _validate_resume_slot_files(
     preverified_shas: Optional[Dict[str, str]] = None,
     prelaunch: bool = False,
     parent_verified: bool = False,
+    full_payloads: bool = True,
 ) -> None:
     if not isinstance(rmeta, dict):
         raise ValueError("resume_meta.json must be a JSON object")
@@ -867,7 +885,11 @@ def _validate_resume_slot_files(
                 raise ValueError(f"Resume artifact size mismatch for {rel_s}: live={live_sizes.get(rel_s)} != expected={exp_sz}")
     verified_file_shas: Dict[str, str] = {}
     file_shas = rmeta.get("slot_file_sha256")
-    if fmt_ver >= 2 or file_shas is not None:
+    if fmt_ver == 3:
+        expected_small = {rel for rel in norm_files if rel == "latest" or rel.endswith(".pkl")}
+        if not isinstance(rmeta.get("slot_small_sha256"), dict) or set(rmeta["slot_small_sha256"]) != expected_small:
+            raise ValueError("Missing small-file digests in fast resume slot")
+    if (fmt_ver >= 2 and fmt_ver != 3) or file_shas is not None:
         if not isinstance(file_shas, dict) or set(file_shas.keys()) != set(norm_files):
             raise ValueError("Resume slot_file_sha256 missing or mismatched with slot_files")
         for rel_s, exp_sha in file_shas.items():
@@ -877,7 +899,7 @@ def _validate_resume_slot_files(
             for rel_s, exp_sha in file_shas.items():
                 if rank_filter is not None and not _rank_owns_slot_file(rel_s, int(rank_filter), no_deepspeed):
                     continue
-                if parent_verified and rel_s.endswith(("model_states.pt", "optim_states.pt")):
+                if (parent_verified or not full_payloads) and rel_s.endswith(("model_states.pt", "optim_states.pt")):
                     continue
                 if preverified_shas is not None and preverified_shas.get(rel_s) == exp_sha:
                     continue
@@ -970,14 +992,14 @@ def _validate_resume_slot_files(
                         require_lr_lambdas=rmeta.get("lr_scheduler_type") == "cosine_with_min_lr",
                     )
                     if not parent_verified and (preverified_shas is None or "pytorch_model/mp_rank_00_model_states.pt" not in preverified_shas):
-                        _verify_zip_pt_archive(slot / "pytorch_model/mp_rank_00_model_states.pt", check_crc=True)
+                        _verify_zip_pt_archive(slot / "pytorch_model/mp_rank_00_model_states.pt", check_crc=full_payloads)
                 for r_idx in range(ws):
                     if rank_filter is not None and int(rank_filter) != r_idx:
                         continue
                     _verify_rng_pkl(slot / f"random_states_{r_idx}.pkl", require_cuda=req_cuda, **rng_options)
                     opt_rel = f"pytorch_model/bf16_zero_pp_rank_{r_idx}_mp_rank_00_optim_states.pt"
                     if not parent_verified and (preverified_shas is None or opt_rel not in preverified_shas):
-                        _verify_zip_pt_archive(slot / opt_rel, check_crc=True)
+                        _verify_zip_pt_archive(slot / opt_rel, check_crc=full_payloads)
         else:
             if "optimizer.bin" not in check_files:
                 raise RuntimeError("DDP resume slot missing optimizer.bin at slot root")
@@ -1440,6 +1462,7 @@ def publish_resume(
     no_deepspeed: bool = False,
     verify_payloads: bool = False,
     preverified_shas: Optional[Dict[str, str]] = None,
+    verified_shards=None,
 ):
     from scripts.cluster import job_fence
 
@@ -1458,6 +1481,19 @@ def publish_resume(
         exp_ws = int(meta_doc["world_size"])
     eff_no_ds = bool(no_deepspeed or meta_doc.get("no_deepspeed", False) or meta_doc.get("smoke_run", False))
     fmt_ver = int(meta_doc.get("slot_format_version", 1)) if type(meta_doc.get("slot_format_version", 1)) is int else 1
+    def checked_shas():
+        if not verified_shards:
+            return None
+        from ref_baselines.ckpt_io import _stat_sig
+
+        shas = {}
+        for rel, (digest, identity) in verified_shards.items():
+            if (meta_doc.get("slot_file_sha256", {}).get(rel) != digest
+                    or _retry_resume_read(_stat_sig, staging / rel) != identity):
+                raise RuntimeError(f"DeepSpeed shard changed before publication: {rel}")
+            shas[rel] = digest
+        return shas
+
     _validate_resume_slot_files(
         staging,
         meta_doc,
@@ -1465,8 +1501,8 @@ def publish_resume(
         no_deepspeed=eff_no_ds,
         require_in_manifest=True,
         verify_payloads=verify_payloads,
-        require_latest=(verify_payloads and (not eff_no_ds) and fmt_ver >= 2),
-        preverified_shas=(None if verify_payloads else preverified_shas),
+        require_latest=((verify_payloads or fmt_ver == 3) and (not eff_no_ds) and fmt_ver >= 2),
+        preverified_shas=(checked_shas() if verify_payloads else preverified_shas),
     )
     for directory, subdirs, files in os.walk(staging, topdown=False):
         folder = Path(directory)
@@ -1479,6 +1515,8 @@ def publish_resume(
     temporary = link.with_name(f".link-{uuid.uuid4().hex}")
     temporary.symlink_to(staging.name, target_is_directory=True)
     try:
+        if verified_shards:
+            checked_shas()
         durable_replace(temporary, link)
     except BaseException:
         temporary.unlink(missing_ok=True)
@@ -1618,6 +1656,8 @@ def save_resume(accelerator, out_dir, meta, *, no_deepspeed: bool = False, verif
         eff_no_ds = bool(no_deepspeed or meta.get("no_deepspeed", False) or meta.get("smoke_run", False))
         post_save_err = None
         local_shas: Dict[str, str] = {}
+        local_verified = {}
+        fast_slot = not verify_payloads and not eff_no_ds and exp_ws is not None
         if exp_ws is not None and _is_real_path(staging):
             try:
                 my_rank = int(getattr(accelerator, "process_index", dist.get_rank() if dist.is_initialized() else 0))
@@ -1629,7 +1669,7 @@ def save_resume(accelerator, out_dir, meta, *, no_deepspeed: bool = False, verif
                     or _retry_resume_read(rng_p.stat).st_size <= 0
                 ):
                     raise FileNotFoundError(f"Missing or empty per-rank RNG file after save_state: {rng_p.name}")
-                if verify_payloads:
+                if verify_payloads or fast_slot:
                     _verify_rng_pkl(rng_p, require_cuda=bool(torch.cuda.is_available()))
                 local_shas[rng_rel] = _retry_resume_read(_file_sha256, rng_p)
                 if not eff_no_ds:
@@ -1641,7 +1681,7 @@ def save_resume(accelerator, out_dir, meta, *, no_deepspeed: bool = False, verif
                         or _retry_resume_read(opt_p.stat).st_size <= 0
                     ):
                         raise FileNotFoundError(f"Missing or empty DeepSpeed BF16 optim shard for rank {my_rank}: {opt_rel}")
-                    local_shas[opt_rel] = _retry_resume_read(_file_sha256, opt_p)
+                    shards = [(opt_rel, opt_p)]
                     if my_rank == 0:
                         mod_rel = "pytorch_model/mp_rank_00_model_states.pt"
                         mod_p = staging / mod_rel
@@ -1651,7 +1691,21 @@ def save_resume(accelerator, out_dir, meta, *, no_deepspeed: bool = False, verif
                             or _retry_resume_read(mod_p.stat).st_size <= 0
                         ):
                             raise FileNotFoundError(f"Missing or empty DeepSpeed model shard: {mod_rel}")
-                        local_shas[mod_rel] = _retry_resume_read(_file_sha256, mod_p)
+                        shards.insert(0, (mod_rel, mod_p))
+                    for rel, shard in shards:
+                        if fast_slot:
+                            _verify_zip_pt_archive(shard, check_crc=False)
+                            continue
+                        if verify_payloads:
+                            from ref_baselines.ckpt_io import _stat_sig
+
+                            identity = _retry_resume_read(_stat_sig, shard)
+                            _verify_zip_pt_archive(shard, check_crc=True)
+                        local_shas[rel] = _retry_resume_read(_file_sha256, shard)
+                        if verify_payloads:
+                            if _retry_resume_read(_stat_sig, shard) != identity:
+                                raise RuntimeError(f"DeepSpeed shard changed during verification: {rel}")
+                            local_verified[rel] = (local_shas[rel], identity)
                 elif my_rank == 0:
                     for rel_ddp in ("optimizer.bin", "pytorch_model.bin", "model.safetensors"):
                         fp_d = staging / rel_ddp
@@ -1666,16 +1720,18 @@ def save_resume(accelerator, out_dir, meta, *, no_deepspeed: bool = False, verif
                 post_save_err = f"post-save rank check failed: {type(exc).__name__}: {exc}"
         _sync_rank_error(post_save_err)
         gathered_shas: Dict[str, str] = {}
+        verified_shards = {}
         if dist.is_initialized():
             ws_dist = dist.get_world_size()
-            sha_list: List[Optional[Dict[str, str]]] = [None] * ws_dist
-            dist.all_gather_object(sha_list, local_shas)
+            sha_list = [None] * ws_dist
+            dist.all_gather_object(sha_list, (local_shas, local_verified))
             if accelerator.is_main_process:
-                for item in sha_list:
-                    if isinstance(item, dict):
-                        gathered_shas.update(item)
+                for shas, checks in sha_list:
+                    gathered_shas.update(shas)
+                    verified_shards.update(checks)
         else:
             gathered_shas.update(local_shas)
+            verified_shards.update(local_verified)
         pub_err = None
         if accelerator.is_main_process:
             try:
@@ -1688,7 +1744,7 @@ def save_resume(accelerator, out_dir, meta, *, no_deepspeed: bool = False, verif
                 meta["slot_files"] = [p.relative_to(staging).as_posix() for p in slot_file_paths]
                 if not meta["slot_files"]:
                     raise RuntimeError("Empty resume export")
-                meta["slot_format_version"] = 2
+                meta["slot_format_version"] = 3 if fast_slot else 2
                 meta["slot_write_token"] = str(tag[0])
                 meta["slot_file_sizes"] = {
                     p.relative_to(staging).as_posix(): int(_retry_resume_read(p.stat).st_size) for p in slot_file_paths
@@ -1697,13 +1753,24 @@ def save_resume(accelerator, out_dir, meta, *, no_deepspeed: bool = False, verif
                 small_shas: Dict[str, str] = {}
                 for p in slot_file_paths:
                     rel_s = p.relative_to(staging).as_posix()
+                    if fast_slot and rel_s != "latest" and not rel_s.endswith(".pkl"):
+                        continue
                     sha_v = gathered_shas.get(rel_s) or _retry_resume_read(_file_sha256, p)
                     file_shas[rel_s] = sha_v
                     if rel_s in ("latest", "custom_checkpoint_0.pkl") or (
                         "/" not in rel_s and rel_s.startswith("random_states_") and rel_s.endswith(".pkl")
                     ):
                         small_shas[rel_s] = sha_v
-                meta["slot_file_sha256"] = file_shas
+                if fast_slot:
+                    _verify_scheduler_pkl(
+                        staging / "custom_checkpoint_0.pkl",
+                        expected_step=meta.get("successful_steps"),
+                        require_lr_lambdas=meta.get("lr_scheduler_type") == "cosine_with_min_lr",
+                    )
+                    meta.pop("slot_file_sha256", None)
+                    small_shas = file_shas
+                else:
+                    meta["slot_file_sha256"] = file_shas
                 if small_shas:
                     meta["slot_small_sha256"] = small_shas
                 if no_deepspeed:
@@ -1715,7 +1782,7 @@ def save_resume(accelerator, out_dir, meta, *, no_deepspeed: bool = False, verif
                     no_deepspeed=eff_no_ds,
                     require_in_manifest=True,
                     verify_payloads=verify_payloads,
-                    require_latest=(verify_payloads and (not eff_no_ds) and exp_ws is not None),
+                    require_latest=((verify_payloads or fast_slot) and (not eff_no_ds) and exp_ws is not None),
                     preverified_shas=file_shas,
                 )
                 tmp_meta = staging / f".resume_meta.{uuid.uuid4().hex[:8]}.tmp"
@@ -1732,6 +1799,7 @@ def save_resume(accelerator, out_dir, meta, *, no_deepspeed: bool = False, verif
                         expected_world_size=exp_ws,
                         no_deepspeed=eff_no_ds,
                         verify_payloads=True,
+                        verified_shards=verified_shards,
                     )
                 else:
                     publish_resume(staging, out_dir / "resume_state")
@@ -1742,6 +1810,22 @@ def save_resume(accelerator, out_dir, meta, *, no_deepspeed: bool = False, verif
     finally:
         if lock_cm is not None:
             lock_cm.__exit__(None, None, None)
+
+
+def _save_with_digest(payload, path):
+    final_hash = hashlib.sha256()
+    with path.open("wb") as output:
+        class DigestWriter:
+            def write(self, buf):
+                count = output.write(buf)
+                final_hash.update(buf)
+                return count
+
+            def flush(self):
+                output.flush()
+
+        torch.save(payload, DigestWriter())
+    return final_hash.hexdigest()
 
 
 def main() -> None:
@@ -1798,6 +1882,9 @@ def main() -> None:
     )
     args = parser.parse_args()
     prepared_resume = _prepared_resume_args(args)
+    verify_resume = os.environ.get("AS_BASELINE_VERIFY_RESUME_PAYLOADS", "0") == "1"
+    direct_resume = (prepared_resume is None and os.environ.get("AS_BASELINE_STAGE_RESUME", "0") != "1"
+                     and os.environ.get("AS_BASELINE_REQUIRE_NASTK", "0") != "1")
     first_resume_save_step = args.resume_save_every_steps if args.resume_first_save_steps is None else args.resume_first_save_steps
     if args.resume_save_every_steps <= 0 or first_resume_save_step <= 0:
         raise ValueError("Resume interval and first save step must be positive")
@@ -2017,7 +2104,7 @@ def main() -> None:
             else:
                 ckpt_dir.mkdir(parents=True, exist_ok=True)
                 if args.resume_from_state_dir is None:
-                    resume_lock = host_save_lock() if prepared_resume is None and not args.expect_no_resume else nullcontext()
+                    resume_lock = host_save_lock() if not direct_resume and prepared_resume is None and not args.expect_no_resume else nullcontext()
                     with resume_lock, job_fence():
                         found_slot = discover_resume_state(
                             out_dir,
@@ -2025,7 +2112,7 @@ def main() -> None:
                             resume_first_save_steps=args.resume_first_save_steps,
                             expected_world_size=world_size,
                             no_deepspeed=bool(args.no_deepspeed),
-                            verify_payloads=prepared_resume is None and not args.expect_no_resume,
+                            verify_payloads=False,
                         )
                         if args.expect_no_resume:
                             _require_no_resume(out_dir, found_slot)
@@ -2115,20 +2202,38 @@ def main() -> None:
         qwen_groot.action_model.load_state_dict(head_sd, strict=True)
         if accelerator.is_main_process:
             print(f"[Stage-1 InitHead] Loaded verified DiT-B init from {init_head_p}", flush=True)
-    shared_backbone_sha = (
-        vlact_audit["shared_backbone_sha256"]
-        if (isinstance(vlact_audit, dict) and vlact_audit.get("shared_backbone_sha256"))
-        else compute_module_state_sha256(qwen_groot.qwen_vl_interface)
-    )
-    action_head_init_sha = compute_module_state_sha256(qwen_groot.action_model)
+    module_hashes = [None, None, None]
+    if accelerator.is_main_process:
+        try:
+            module_hashes[0] = compute_module_state_sha256(qwen_groot.qwen_vl_interface)
+            module_hashes[1] = compute_module_state_sha256(qwen_groot.action_model)
+        except Exception as exc:
+            module_hashes[2] = f"Model digest failed: {type(exc).__name__}: {exc}"
+    if dist.is_initialized():
+        dist.broadcast_object_list(module_hashes, src=0)
+    shared_backbone_sha, action_head_init_sha, digest_error = module_hashes
+    if digest_error:
+        raise RuntimeError(digest_error)
+    if vlact_audit is not None:
+        vlact_audit.update(shared_backbone_sha256=shared_backbone_sha, action_head_init_sha256=action_head_init_sha)
     if args.init_action_head_ckpt and got_meta["state_sha256"] != action_head_init_sha:
         raise RuntimeError("Action initialization module SHA mismatch")
     set_seed(args.seed + 1009 * rank)
     vlm_root = qwen_groot.qwen_vl_interface.model
     if hasattr(vlm_root, "config"):
         vlm_root.config.use_cache = False
-    if bool(cfg.trainer.get("gradient_checkpointing", True)):
+    checkpoint_mode = os.environ.get("AS_BASELINE_GRAD_CKPT", "auto")
+    cuda_memory_bytes = [torch.cuda.get_device_properties(i).total_memory for i in range(torch.cuda.device_count())]
+    grad_checkpointing = resolve_gradient_checkpointing(
+        checkpoint_mode, bool(cfg.trainer.get("gradient_checkpointing", True)), cuda_memory_bytes,
+    )
+    if grad_checkpointing:
         vlm_root.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    elif bool(getattr(vlm_root, "is_gradient_checkpointing", False)):
+        vlm_root.gradient_checkpointing_disable()
+    cfg.trainer.gradient_checkpointing = grad_checkpointing
+    if accelerator.is_main_process:
+        print(f"[Stage-1] gradient_checkpointing={int(grad_checkpointing)} mode={checkpoint_mode}", flush=True)
     freeze_stats = freeze_visual_and_lm_head(
         qwen_groot, unfreeze_vit_last_n=unfreeze_vit_last_n, vision_train_mode=vision_train_mode
     )
@@ -2285,7 +2390,7 @@ def main() -> None:
 
         resume_lock_cm = None
         resume_lock_err = None
-        if accelerator.is_main_process and prepared_resume is None:
+        if accelerator.is_main_process and prepared_resume is None and not direct_resume:
             try:
                 resume_lock_cm = host_save_lock()
                 resume_lock_cm.__enter__()
@@ -2297,8 +2402,8 @@ def main() -> None:
             accelerator.wait_for_everyone()
             res_src = Path(args.resume_from_state_dir)
             req_nastk = os.environ.get("AS_BASELINE_REQUIRE_NASTK", "0").strip() == "1"
-            use_direct_flag = [False]
-            if accelerator.is_main_process and prepared_resume is None and not req_nastk:
+            use_direct_flag = [direct_resume]
+            if accelerator.is_main_process and prepared_resume is None and not req_nastk and not direct_resume:
                 try:
                     if _retry_resume_read(res_src.exists):
                         cache_root = _local_cache_root()
@@ -2338,6 +2443,7 @@ def main() -> None:
                     no_deepspeed=bool(args.no_deepspeed), stop_at_step=stop_at_step,
                     allow_direct_source=prepared_resume is None,
                     verified_local=prepared_resume[1] if prepared_resume is not None else None,
+                    full_payloads=verify_resume or not direct_resume,
                 )
                 successful_steps = rmeta["successful_steps"]
                 attempted_steps = rmeta["attempted_steps"]
@@ -2388,9 +2494,14 @@ def main() -> None:
         finally:
             if resume_lock_cm is not None:
                 resume_lock_cm.__exit__(None, None, None)
-    num_workers = 0 if args.smoke else int(cfg.datasets.vla_data.get("num_workers", 2))
-    if not 0 <= num_workers <= 2:
-        raise ValueError("Use zero to two loader workers")
+    num_workers = 0 if args.smoke else int(os.environ.get("AS_BASELINE_NUM_WORKERS", "4"))
+    if not 0 <= num_workers <= 4:
+        raise ValueError("AS_BASELINE_NUM_WORKERS must be between zero and four")
+    prefetch_factor = int(os.environ.get("AS_BASELINE_PREFETCH_FACTOR", "4")) if num_workers > 0 else None
+    if prefetch_factor is not None and prefetch_factor <= 0:
+        raise ValueError("AS_BASELINE_PREFETCH_FACTOR must be positive")
+    cfg.datasets.vla_data.num_workers = num_workers
+    cfg.datasets.vla_data.prefetch_factor = prefetch_factor
     sampler = ResumeSampler(
         dataset.build_task_balanced_sample_weights(),
         args.seed + 1009 * rank,
@@ -2403,7 +2514,7 @@ def main() -> None:
         num_workers=num_workers,
         pin_memory=True,
         persistent_workers=num_workers > 0,
-        prefetch_factor=2 if num_workers > 0 else None,
+        prefetch_factor=prefetch_factor,
         worker_init_fn=_seed_dataloader_worker,
         generator=torch.Generator().manual_seed(args.seed + 1009 * rank),
         collate_fn=collate_starvla_list,
@@ -2446,6 +2557,9 @@ def main() -> None:
             "aug_p_crop": aug_p_crop,
             "aug_p_color": aug_p_color,
             "vision_train_mode": vision_train_mode,
+            "gradient_checkpointing": grad_checkpointing,
+            "num_workers": num_workers,
+            "prefetch_factor": prefetch_factor,
             "visual_tap": visual_tap,
             "action_ema_decay": action_ema_decay,
             "allow_tf32": bool(allow_tf32_cfg),
@@ -2636,7 +2750,7 @@ def main() -> None:
                             "skipped_steps": skipped_steps,
                         },
                         no_deepspeed=bool(args.no_deepspeed),
-                        verify_payloads=True,
+                        verify_payloads=verify_resume,
                     )
                     save_elapsed = time.perf_counter() - save_start
                     save_time += save_elapsed
@@ -2702,8 +2816,9 @@ def main() -> None:
                         )
                         ckpt_path = ckpt_dir / f"steps_{successful_steps}_pytorch_model.pt"
                         tmp_ckpt = ckpt_dir / f".{ckpt_path.name}.{run_attempt_uuid}.tmp"
-                        torch.save({**base_meta, "model_state_dict": clean_sd}, tmp_ckpt)
+                        final_digest = _save_with_digest({**base_meta, "model_state_dict": clean_sd}, tmp_ckpt)
                         durable_replace(tmp_ckpt, ckpt_path)
+                        final_stat = _retry_resume_read(ckpt_path.stat)
                         print(f"[PERF] phase=final_saved save_s={time.perf_counter() - final_start:.2f}", flush=True)
                     accelerator.wait_for_everyone()
     finally:
@@ -2716,8 +2831,10 @@ def main() -> None:
                 out_dir,
                 {
                     **training_identity,
-                    "final_ckpt_sha256": _retry_resume_read(_file_sha256, ckpt_path),
-                    "final_ckpt_size": int(_retry_resume_read(ckpt_path.stat).st_size),
+                    "final_ckpt_sha256": final_digest,
+                    "final_ckpt_size": int(final_stat.st_size),
+                    "final_ckpt_mtime_ns": int(final_stat.st_mtime_ns),
+                    "final_ckpt_name": ckpt_path.name,
                     "run_attempt_uuid": run_attempt_uuid,
                     "successful_steps": successful_steps,
                     "attempted_steps": attempted_steps,

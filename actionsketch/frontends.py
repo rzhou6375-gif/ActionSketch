@@ -13,6 +13,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from actionsketch.ckpt_io import fast_verify_enabled, is_sha256_digest, published_file_sha256
 from actionsketch.schema import (
     coarse_grip_logit_fp64,
     compute_lfq_bit_logits_fp32,
@@ -64,7 +65,7 @@ def _sha256_file_full(path: Path) -> str:
     return h.hexdigest()
 
 
-def _safetensors_header_entry(path: Path) -> Dict[str, Any]:
+def _safetensors_header_entry(path: Path, expected: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     st = path.stat()
     size_bytes = int(st.st_size)
     with path.open("rb") as f:
@@ -80,25 +81,36 @@ def _safetensors_header_entry(path: Path) -> Dict[str, Any]:
     h = hashlib.sha256()
     h.update(len_raw)
     h.update(hdr_bytes)
-    return {
+    entry = {
         "name": path.name,
         "size_bytes": size_bytes,
         "header_bytes": hdr_len,
         "header_sha256": h.hexdigest(),
-        "sha256": _sha256_file_full(path),
     }
+    digest = None
+    if fast_verify_enabled():
+        if expected is not None:
+            if not is_sha256_digest(expected.get("sha256")) or any(expected.get(key) != value for key, value in entry.items()):
+                raise ValueError(f"Safetensors file header does not match its frontend manifest: {path}")
+            digest = expected["sha256"]
+        else:
+            digest = published_file_sha256(path)
+    return {**entry, "sha256": digest if digest is not None else _sha256_file_full(path)}
 
 
-def _frontend_dir_fingerprint(dir_path: Union[str, Path]) -> Dict[str, Any]:
-    from actionsketch.ckpt_io import stage_ckpt_for_load
-
-    d = stage_ckpt_for_load(Path(dir_path).resolve(strict=True))
+def _frontend_dir_fingerprint(dir_path: Union[str, Path], expected: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    d = Path(dir_path).resolve(strict=True)
     if not d.is_dir():
         raise NotADirectoryError(f"Expected frontend directory, got {d}")
     st_files = sorted(p for p in d.iterdir() if p.is_file() and p.suffix == ".safetensors")
     if not st_files:
         raise FileNotFoundError(f"No .safetensors weight files found in frontend directory {d}")
-    weights = [_safetensors_header_entry(p) for p in st_files]
+    expected_weights = {}
+    if fast_verify_enabled() and expected is not None:
+        expected_weights = {entry["name"]: entry for entry in expected["weights"]}
+        if set(expected_weights) != {p.name for p in st_files}:
+            raise ValueError(f"Safetensors file inventory does not match its frontend manifest: {d}")
+    weights = [_safetensors_header_entry(p, expected_weights.get(p.name)) for p in st_files]
     meta_json: Dict[str, Dict[str, Any]] = {}
     for p in sorted(d.iterdir()):
         if p.is_file() and p.suffix == ".json" and (not p.name.startswith(".")):
@@ -132,11 +144,14 @@ def compute_frozen_frontend_manifest(
     dino_dir: Union[str, Path] = DEFAULT_DINOV3_DIR,
     stats_path: Optional[Union[str, Path]] = DEFAULT_CALVIN_STATS_PATH,
     holdout_path: Optional[Union[str, Path]] = DEFAULT_HOLDOUT_JSON_PATH,
+    *,
+    expected: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
+    expected_dirs = expected if isinstance(expected, dict) else {}
     body: Dict[str, Any] = {
         "manifest_version": 1,
-        "planner_ckpt": _frontend_dir_fingerprint(planner_ckpt),
-        "dino_dir": _frontend_dir_fingerprint(dino_dir),
+        "planner_ckpt": _frontend_dir_fingerprint(planner_ckpt, expected_dirs.get("planner_ckpt")),
+        "dino_dir": _frontend_dir_fingerprint(dino_dir, expected_dirs.get("dino_dir")),
         "stats_file": _small_file_fingerprint(stats_path),
         "holdout_file": _small_file_fingerprint(holdout_path),
     }

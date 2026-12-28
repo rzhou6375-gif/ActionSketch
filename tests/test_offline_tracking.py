@@ -13,7 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 @pytest.mark.parametrize(
     "entry, mode_env, mode_file, expected",
     [
-        ("train_all.sh", {}, None, "disabled"),
+        ("train_all.sh", {}, None, "offline"),
+        ("train_all.sh", {"SWANLAB_API_KEY": "synthetic"}, None, "online"),
         ("train_all.sh", {"SWANLAB_MODE": " Disabled "}, None, "Disabled"),
         ("train_all.sh", {"ACTIONSKETCH_SWANLAB_MODE": "offline"}, None, "offline"),
         ("train_all.sh", {}, "local", "local"),
@@ -74,9 +75,7 @@ esac
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.splitlines()[-1].removeprefix("MODE=").strip() == expected
-    assert (probes.read_text().splitlines() if probes.exists() else []) == (
-        [] if expected.lower() == "disabled" else ["actionsketch", "baseline"]
-    )
+    assert not probes.exists()
 
 
 @pytest.mark.parametrize(

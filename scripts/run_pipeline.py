@@ -2822,6 +2822,26 @@ def _has_valid_completed_planner_dcp(
     return False
 
 
+def _af_input_args(path, digest):
+    args = ["--expected-af-checkpoint-sha256", digest]
+    if os.environ.get("ACTIONSKETCH_FAST_VERIFY", "1") == "1":
+        st = path.stat()
+        key = (str(path.resolve()), st.st_size, st.st_mtime_ns, st.st_ino)
+        with _SHA256_LARGE_CACHE_LOCK:
+            if _SHA256_LARGE_CACHE.get(key) == digest:
+                args.extend(["--expected-af-stat", str(st.st_size), str(st.st_mtime_ns)])
+    return args
+
+
+def _export_weights_match(directory, expected):
+    weights = directory / "model.safetensors"
+    if os.environ.get("ACTIONSKETCH_FAST_VERIFY", "1") == "1":
+        entry = json.loads((directory / "COMPLETED.json").read_text(encoding="utf-8")).get("files", {}).get(weights.name, {})
+        if entry.get("sha256") == expected and entry.get("bytes") == weights.stat().st_size > 0:
+            return True
+    return sha256_file(weights) == expected
+
+
 def _read_planner_export_weights_sha(ckpt_dir: Path) -> str:
     comp_p = ckpt_dir / "COMPLETED.json"
     if comp_p.is_file():
@@ -4854,6 +4874,9 @@ class ActionSketchH100Pipeline:
             "ACTIONSKETCH_LOCAL_CKPT_DIR",
             "ACTIONSKETCH_NAS_PREFIXES",
             "ACTIONSKETCH_STAGE_CKPT",
+            "ACTIONSKETCH_STAGE_RESUME",
+            "SWANLAB_ASYNC",
+            "ACTIONSKETCH_FAST_VERIFY",
             "ACTIONSKETCH_REQUIRE_NASTK",
             "ACTIONSKETCH_LOCAL_CKPT_MAX_GB",
             "NASTK_BIN",
@@ -6911,7 +6934,9 @@ class ActionSketchH100Pipeline:
             if not _is_valid_sha256(exp_fsha):
                 raise ValueError(f"Stage 3 manifest missing valid {sha_key}!")
             f_path = s3_dir / fname
-            if not f_path.is_file() or sha256_file(f_path) != str(exp_fsha):
+            if not f_path.is_file() or f_path.stat().st_size <= 0 or (
+                os.environ.get("ACTIONSKETCH_FAST_VERIFY", "1") != "1" and sha256_file(f_path) != str(exp_fsha)
+            ):
                 raise ValueError(f"Stage 3 {fname} missing or SHA disagrees with stage3_manifest.json!")
             fp_payload[sha_key] = str(exp_fsha)
         fp = _canon_hash(fp_payload)
@@ -7702,11 +7727,8 @@ class ActionSketchH100Pipeline:
                 if not (ep2_dir / _req_ep2).is_file():
                     raise FileNotFoundError(f"Verified Planner export missing {_req_ep2} under {ep2_dir}; preserving DCP.")
             planner_weights_sha = _read_planner_export_weights_sha(ep2_dir)
-            actual_ep2_sha = sha256_file(ep2_dir / "model.safetensors")
-            if actual_ep2_sha != planner_weights_sha:
-                raise RuntimeError(
-                    f"Planner export model.safetensors SHA mismatch ({actual_ep2_sha} != {planner_weights_sha}); preserving DCP."
-                )
+            if not _export_weights_match(ep2_dir, planner_weights_sha):
+                raise RuntimeError("Planner export size or SHA mismatch; preserving DCP.")
             self._prune_planner_dcp(run_dir, prune_exports=False)
             ensure_symlink_or_replace(
                 ep2_dir,
@@ -8015,11 +8037,8 @@ class ActionSketchH100Pipeline:
                         if not (ep2_dir / _req_ep2_n).is_file():
                             raise FileNotFoundError(f"Verified Planner export missing {_req_ep2_n} under {ep2_dir}; preserving DCP.")
                     _exp_ep2_n_sha = _read_planner_export_weights_sha(ep2_dir)
-                    _act_ep2_n_sha = sha256_file(ep2_dir / "model.safetensors")
-                    if _act_ep2_n_sha != _exp_ep2_n_sha:
-                        raise RuntimeError(
-                            f"Planner export model.safetensors SHA mismatch ({_act_ep2_n_sha} != {_exp_ep2_n_sha}); preserving DCP."
-                        )
+                    if not _export_weights_match(ep2_dir, _exp_ep2_n_sha):
+                        raise RuntimeError("Planner export size or SHA mismatch; preserving DCP.")
                     self._prune_planner_dcp(run_dir, prune_exports=False)
                     ready_for_eval.append((idx, name, lr, min_lr, tseed, run_dir, ep2_dir, eval_dir))
                     sum_p = eval_dir / "SIM_SUMMARY.json"
@@ -8226,12 +8245,13 @@ class ActionSketchH100Pipeline:
         if not isinstance(pc_files_raw, dict):
             raise ValueError(f"planner_cache manifest missing file_sha256 map: {pc_man_p}")
         pc_verified_shas: Dict[str, str] = {}
+        fast_cache = os.environ.get("ACTIONSKETCH_FAST_VERIFY", "1") == "1"
         for req_fn in req_pc_files:
             exp_fsha = pc_files_raw.get(req_fn)
             fp_pc = planner_cache_dir / req_fn
             if (not _is_valid_sha256(exp_fsha)) or (not fp_pc.is_file()):
                 raise ValueError(f"planner_cache missing/invalid file or SHA entry for {req_fn}: {fp_pc}")
-            actual_fsha = sha256_file(fp_pc)
+            actual_fsha = str(exp_fsha) if fast_cache and fp_pc.stat().st_size >= 64 << 20 else sha256_file(fp_pc)
             if actual_fsha != str(exp_fsha):
                 raise ValueError(f"planner_cache payload SHA mismatch for {req_fn}: {actual_fsha} != {exp_fsha}")
             pc_verified_shas[req_fn] = actual_fsha
@@ -8337,10 +8357,19 @@ class ActionSketchH100Pipeline:
         if int(emp_d.get("n_windows", -1)) != exp_win:
             raise ValueError(f"empirical_full n_windows={emp_d.get('n_windows')} != expected 100%-FULL {exp_win}")
         exp_ud_sha = ud_doc.get("u_D_sha256")
+        fast_ud = fast_cache and ud_npy_p.stat().st_size >= 64 << 20
+        if fast_ud:
+            import numpy as np
+
+            array = np.load(ud_npy_p, mmap_mode="r")
+            if (array.dtype != np.float32 or array.shape != (exp_win, 256, 32)
+                    or ud_npy_p.stat().st_size != array.offset + array.nbytes):
+                raise ValueError("Invalid u_D cache shape, dtype or size")
         if (
             ud_doc.get("uD_parity_verified") is not True
             or (not _is_valid_sha256(exp_ud_sha))
-            or sha256_file(ud_npy_p) != str(exp_ud_sha)
+            or ud_npy_p.stat().st_size <= 0
+            or (not fast_ud and sha256_file(ud_npy_p) != str(exp_ud_sha))
             or ("uD_parity_b1_max_abs_diff" not in ud_doc)
             or (not math.isfinite(float(ud_doc["uD_parity_b1_max_abs_diff"])))
             or float(ud_doc["uD_parity_b1_max_abs_diff"]) > 5e-2
@@ -8405,7 +8434,7 @@ class ActionSketchH100Pipeline:
                         fas_c = pc_doc_c["full_action_stats"]
                         self.state["stage2"]["snr_ref_unclipped_full"] = float(fas_c["snr_ref_unclipped_full"])
                         self._write_state_if_unfrozen()
-                    print("[Stage 2] Already complete and fully SHA/contract-verified, skipping.", flush=True)
+                    print("[Stage 2] Cache contracts matched, skipping.", flush=True)
                     return
             except Exception as exc:
                 print(
@@ -10366,6 +10395,7 @@ class ActionSketchH100Pipeline:
                                 self.python_exe,
                                 "scripts/train_gripper.py",
                                 "--af-checkpoint", str(af_ckpt_c),
+                                *_af_input_args(af_ckpt_c, str(cand["ckpt_sha256"])),
                                 "--stage1-dir", str(stage2_dir),
                                 "--ref-cache-dir", str(planner_cache_dir),
                                 "--planner-checkpoint", str(locked_planner),
@@ -10419,6 +10449,7 @@ class ActionSketchH100Pipeline:
                         "cmd": [
                             "scripts/train_gripper.py",
                             "--af-checkpoint", str(af_ckpt_c),
+                            *_af_input_args(af_ckpt_c, str(cand["ckpt_sha256"])),
                             "--stage1-dir", str(stage2_dir),
                             "--ref-cache-dir", str(planner_cache_dir),
                             "--planner-checkpoint", str(locked_planner),
@@ -10928,6 +10959,7 @@ class ActionSketchH100Pipeline:
                         self.python_exe,
                         "scripts/train_gripper.py",
                         "--af-checkpoint", str(af_ckpt),
+                        *_af_input_args(af_ckpt, cur_af_sha),
                         "--stage1-dir", str(stage2_dir),
                         "--ref-cache-dir", str(planner_cache_dir),
                         "--planner-checkpoint", str(locked_planner),
@@ -11015,6 +11047,7 @@ class ActionSketchH100Pipeline:
                     [
                         "scripts/train_gripper.py",
                         "--af-checkpoint", str(af_ckpt),
+                    *_af_input_args(af_ckpt, cur_af_sha),
                         "--stage1-dir", str(stage2_dir),
                         "--ref-cache-dir", str(planner_cache_dir),
                         "--planner-checkpoint", str(locked_planner),

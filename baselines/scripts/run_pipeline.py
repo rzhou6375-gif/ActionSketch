@@ -46,6 +46,7 @@ from scripts.cluster import (
     read_json,
     redact,
     sha256_file,
+    slow_checkpoint_sha,
     valid_device_id,
     verify_archived_slow_receipt,
     verify_job_outputs,
@@ -312,8 +313,10 @@ class Recipe:
                 ["--use_csdw_weights", "--csdw_weights_path", self.pack / "csdw_weights_gamma0p37.npz"]
             )
         rc24_schedule = not self.smoke and self.task == "rc24" and self.mode == "12d" and self.steps == 75000
+        resume_save_steps = 1 if self.smoke else 2000
         if rc24_schedule:
-            extra.extend(["--resume_first_save_steps", 2000])
+            extra.extend(["--resume_first_save_steps", 5000])
+            resume_save_steps = int(os.environ.get("AS_BASELINE_RESUME_SAVE_EVERY_STEPS", "5000"))
         return command(
             "train",
             "ref_baselines.train_stage1_slow",
@@ -338,7 +341,7 @@ class Recipe:
             "--init_action_head_ckpt",
             self.init_path(seed),
             "--resume_save_every_steps",
-            1 if self.smoke else 3000 if rc24_schedule else 2000,
+            resume_save_steps,
             *extra,
             ranks=self.width,
         )
@@ -711,24 +714,7 @@ def _companion_paths(kind, folder):
 
 def _fast_ckpt_sha256(path):
     p = Path(path)
-    info = p.stat()
-    if info.st_size >= (64 << 20):
-        tc = p.parent.parent / "TRAINING_COMPLETE.json"
-        if tc.is_file():
-            try:
-                tc_doc = read_json(tc)
-                rec_sha = tc_doc.get("final_ckpt_sha256")
-                rec_sz = tc_doc.get("final_ckpt_size")
-                if (
-                    isinstance(rec_sha, str)
-                    and len(rec_sha) == 64
-                    and (rec_sz is None or int(rec_sz) == info.st_size)
-                    and info.st_mtime_ns <= tc.stat().st_mtime_ns + 1_000_000_000
-                ):
-                    return rec_sha
-            except (OSError, ValueError, TypeError):
-                pass
-    return sha256_file(p)
+    return slow_checkpoint_sha(p) if p.parent.name == "checkpoints" else sha256_file(p)
 
 
 def _weight_sha_or_archived(path):
@@ -1175,6 +1161,9 @@ def _contract_provenance_sha(prov):
         "resnet_sha256": prov.get("resnet_sha256", ""),
         "models": prov.get("models", {}),
     }
+    if "verification" in prov:
+        core["verification"] = prov["verification"]
+        core["weight_file_sizes"] = prov["weight_file_sizes"]
     if "packs_manifest_sha256" in prov:
         core["packs_manifest_sha256"] = prov["packs_manifest_sha256"]
     else:
@@ -1183,7 +1172,9 @@ def _contract_provenance_sha(prov):
 
 
 def _merge_and_check_provenance(old_prov, new_prov):
-    for key in ("vlact_sha256", "resnet_sha256", "models"):
+    if old_prov.get("verification") != new_prov.get("verification"):
+        raise ValueError("Asset verification mode differs. Use the original verification mode or choose a new run tag.")
+    for key in ("vlact_sha256", "resnet_sha256", "models", "weight_file_sizes"):
         if old_prov.get(key) != new_prov.get(key):
             raise ValueError("Asset provenance differs. Choose a new run tag.")
     old_raw = str(old_prov.get("raw_manifest_sha256") or "")
@@ -1332,6 +1323,10 @@ def _control_stat(path):
 
 @contextlib.contextmanager
 def _prepare_slow_launch(cmd, folder, width):
+    if os.environ.get("AS_BASELINE_STAGE_RESUME", "0").strip() != "1":
+        yield cmd
+        return
+
     from ref_baselines import ckpt_io
     from ref_baselines.train_stage1_slow import (
         _managed_resume_target, _validate_resume_for_load, discover_resume_state,
@@ -1343,9 +1338,12 @@ def _prepare_slow_launch(cmd, folder, width):
                 raise RuntimeError("Active resume slot changed during pre-launch staging")
 
     started = time.monotonic()
+    interval = int(cmd.args[cmd.args.index("--resume_save_every_steps") + 1])
+    first_save = int(cmd.args[cmd.args.index("--resume_first_save_steps") + 1]) if "--resume_first_save_steps" in cmd.args else interval
     with job_fence():
         source = discover_resume_state(
-            folder, resume_save_every_steps=2000, expected_world_size=width, no_deepspeed=False, verify_payloads=False,
+            folder, resume_save_every_steps=interval, resume_first_save_steps=first_save,
+            expected_world_size=width, no_deepspeed=False, verify_payloads=False,
         )
     if source is None:
         fresh = dataclasses.replace(cmd, args=(*cmd.args, "--expect_no_resume"))
@@ -1355,8 +1353,6 @@ def _prepare_slow_launch(cmd, folder, width):
     if not ckpt_io.is_nas_path(source):
         yield cmd
         return
-    if os.environ.get("AS_BASELINE_STAGE_CKPT", "auto").strip().lower() in ("0", "off", "false", "no"):
-        raise RuntimeError("NAS Slow recovery requires local staging before torchrun. Set AS_BASELINE_STAGE_CKPT=auto.")
     max_steps = int(cmd.args[cmd.args.index("--max_steps_override") + 1])
     target = cmd.args[cmd.args.index("--target_type") + 1]
     seed = int(cmd.args[cmd.args.index("--seed") + 1])
@@ -1364,7 +1360,7 @@ def _prepare_slow_launch(cmd, folder, width):
     print(f"[PERF] phase=prelaunch_resume task={folder.name} width={width}", flush=True)
     for attempt in range(2):
         check_source()
-        staged = ckpt_io.stage_ckpt_for_load(source, allow_direct_fallback=False, stop=current_stop_event())
+        staged = ckpt_io.stage_ckpt_for_load(source, force=True, allow_direct_fallback=False, stop=current_stop_event())
         if staged == source or ckpt_io.is_nas_path(staged):
             raise RuntimeError("Refusing to launch all ranks against an unstaged NAS checkpoint")
         try:
@@ -1508,7 +1504,7 @@ def train_slow(r, kind, seed, sync, run):
                 or receipt["allow_tf32"] is not False
                 or receipt.get("use_csdw_weights") is not (kind == "csdw")
                 or receipt.get("smoke_run") is not r.smoke
-                or receipt.get("final_ckpt_sha256") != _retry_control_io(lambda: sha256_file(path))
+                or receipt.get("final_ckpt_sha256") != _retry_control_io(lambda: slow_checkpoint_sha(path, receipt))
                 or not _retry_control_io(path.stat).st_size
             ):
                 raise ValueError("Unexpected slow completion metadata")
@@ -2261,6 +2257,7 @@ def init_context(args, root, data):
         os.environ["AS_BASELINE_RUA_SERVER_PYTHON"] = str(interpreter)
     env = os.environ.copy()
     env.setdefault("SWANLAB_LOG_DIR", str(root / "swanlog"))
+    env.setdefault("AS_BASELINE_FAST_VERIFY", "1")
     if bool(getattr(args, "train_only", False)):
         env["AS_BASELINE_SKIP_EGL_ENV"] = "1"
     env.update(
@@ -4734,32 +4731,6 @@ def _training_pack_root(data):
     return data / "ActionSketch" / "benchmarks/robocasa_mimicgen"
 
 
-def _warm_slow_models(queue, recipes, include_csdw):
-    from ref_baselines import ckpt_io
-
-    pending = any(
-        _control_stat(recipes[task].slow_dir(kind, seed) / "TRAINING_COMPLETE.json") is None
-        for task, kind, seed in slow_schedule(recipes, include_csdw)
-    )
-    if not pending or os.environ.get("AS_BASELINE_STAGE_CKPT", "auto").strip().lower() in ("0", "off", "false", "no"):
-        return
-    stop = _AssetStop(queue)
-    for key in ("AS_BASELINE_BASE_VLM", "AS_BASELINE_VLACT_CKPT"):
-        path = queue.env.get(key)
-        if not path or not ckpt_io.is_nas_path(path):
-            continue
-        if stop.is_set():
-            raise InterruptedError("Model preparation cancelled")
-        start = time.monotonic()
-        print(f"[PERF] phase=model_stage_start asset={key}", flush=True)
-        local = ckpt_io.stage_ckpt_for_load(path, stop=stop)
-        if ckpt_io.is_nas_path(local):
-            print(f"[WARN] phase=model_stage_skipped asset={key}", flush=True)
-            continue
-        ckpt_io.unpin_ckpt_for_pid(local)
-        print(f"[PERF] phase=model_stage_ready asset={key} duration_s={time.monotonic() - start:.2f}", flush=True)
-
-
 class _AssetStop:
     def __init__(self, queue):
         self.queue = queue
@@ -4784,7 +4755,7 @@ class _AssetStop:
         return self.abort.wait(seconds) or self.is_set()
 
 
-def _verify_local_training_assets(queue, data, contract_path, *, snapshot=None):
+def _verify_local_training_assets(queue, data, contract_path, *, snapshot=None, fresh=False):
     result = None
     stop = _AssetStop(queue)
 
@@ -4792,7 +4763,7 @@ def _verify_local_training_assets(queue, data, contract_path, *, snapshot=None):
         nonlocal result
         with job_fence():
             pass
-        result = verified_training_assets(data, prepare_links=True, stop=stop, snapshot=snapshot)
+        result = verified_training_assets(data, prepare_links=not fresh, stop=stop, snapshot=snapshot)
         with job_fence():
             pass
 
@@ -4826,6 +4797,8 @@ def _join_with_asset_prefetch(queue, data, rank, total_nodes, *, prefetch, **kwa
 
 def main(argv=None):
     args = parse_args(argv)
+    fast_assets = args.offline_assets and os.environ.get("AS_BASELINE_FAST_VERIFY", "1").strip() == "1"
+    verification_options = {"fast_verify": True} if fast_assets else {}
     if args.results_hf_repo:
         os.environ["RESULTS_HF_REPO"] = args.results_hf_repo.strip()
     if args.results_prefix:
@@ -4834,7 +4807,7 @@ def main(argv=None):
     tag = ("smoke-" if args.smoke else "") + args.run_tag
     root = args.work_dir.resolve() / tag
     pack_training = args.train_only and not args.smoke
-    raw = _training_pack_root(data) if pack_training else resolve_raw_dir(data)
+    raw = _training_pack_root(data) if pack_training else resolve_raw_dir(data, **verification_options)
     if args.smoke:
         recipes = {
             "Stack_D1": Recipe(root, raw, "Stack_D1", 2, "7d", 1, "Panda", True),
@@ -4862,14 +4835,17 @@ def main(argv=None):
         and _all_packs_prematerialized(recipes, eval_deferred=args.eval_deferred)
     )
     offline_packs = bool(pack_training and args.offline_assets and packs_prematerialized and not args.track_c)
+    fresh = os.environ.get("AS_BASELINE_FRESH_INPUTS") == "1"
+    if fresh and not offline_packs:
+        raise ValueError("Fresh offline training requires complete input packs and offline training assets")
     asset_snapshot = {}
-    missing_mg_tasks = [
+    missing_mg_tasks = [] if packs_prematerialized else [
         t_pk
         for t_pk, r_pk in recipes.items()
         if (not r_pk.rc) and (not _all_packs_prematerialized({t_pk: r_pk}, eval_deferred=False))
     ]
     need_mg_arch = bool(missing_mg_tasks)
-    need_rc_arch = any(
+    need_rc_arch = not packs_prematerialized and any(
         r_pk.rc and (not _all_packs_prematerialized({t_pk: r_pk}, eval_deferred=False))
         for t_pk, r_pk in recipes.items()
     )
@@ -5064,7 +5040,7 @@ def main(argv=None):
                     reporter = threading.Thread(target=heartbeat, args=(queue, sync, finished, prune), daemon=True)
                     reporter.start()
                 if offline_packs:
-                    prov = _verify_local_training_assets(queue, data, contract_path, snapshot=asset_snapshot)
+                    prov = _verify_local_training_assets(queue, data, contract_path, snapshot=asset_snapshot, fresh=fresh)
                 else:
                     queue.run("assets", {"download": lambda run: run(download)}, refresh=True,
                               outputs=lambda _: [contract_path])
@@ -5095,7 +5071,8 @@ def main(argv=None):
                         outputs=lambda _: [r_pk.pack / "manifest.json" for r_pk in recipes.values()],
                     )
                     packs_prematerialized = _all_packs_prematerialized(recipes, eval_deferred=False)
-                raw = _training_pack_root(data) if pack_training and packs_prematerialized else resolve_raw_dir(data)
+                raw = (_training_pack_root(data) if pack_training and packs_prematerialized
+                       else resolve_raw_dir(data, **verification_options))
                 allow_missing_rcpt = args.offline_assets and (os.environ.get("STRICT_MODEL_RECEIPT", "0").strip() != "1")
                 startup_phase("primary_provenance")
                 if not offline_packs:
@@ -5106,6 +5083,7 @@ def main(argv=None):
                         strict=not args.smoke,
                         skip_raw=packs_prematerialized,
                         allow_missing_receipt=allow_missing_rcpt,
+                        **verification_options,
                     )
                 def _packs_prov_map():
                     out_pm = {}
@@ -5143,7 +5121,8 @@ def main(argv=None):
             startup_phase("node_verification")
             if not packs_prematerialized and (args.train_only or args.eval_deferred):
                 packs_prematerialized = _all_packs_prematerialized(recipes, eval_deferred=args.eval_deferred)
-            raw = _training_pack_root(data) if pack_training and packs_prematerialized else resolve_raw_dir(data)
+            raw = (_training_pack_root(data) if pack_training and packs_prematerialized
+                   else resolve_raw_dir(data, **verification_options))
             recipes = {t: dataclasses.replace(r, raw=raw) for t, r in recipes.items()}
             if not primary and not args.mg_only and (not args.train_only):
                 unpack_kitchen(raw, ROOT / "third_party/robocasa/robocasa/models/assets")
@@ -5178,6 +5157,7 @@ def main(argv=None):
                         strict=not args.smoke,
                         skip_raw=packs_prematerialized,
                         allow_missing_receipt=allow_missing_rcpt,
+                        **verification_options,
                     )
                 if packs_prematerialized or ("packs_manifest_sha256" in saved_prov):
                     loc_pm = {}
@@ -5376,8 +5356,6 @@ def main(argv=None):
                     list(pool.map(probe, queue.ids))
             if offline_packs:
                 check_training_asset_snapshot(asset_snapshot, stop=_AssetStop(queue))
-                _warm_slow_models(queue, recipes, args.rc_include_csdw)
-                check_training_asset_snapshot(asset_snapshot, stop=_AssetStop(queue))
             run_experiment(args, recipes, queue, sync, data, recipes_ready=recipes_ready, verified_launch=verified_launch)
             post_cancel_st = _check_cancel_with_grace(unknown_grace_s)
             if post_cancel_st == "unknown":
@@ -5411,8 +5389,12 @@ def main(argv=None):
                         return
                     for t_s, k_s, s_s in slow_schedule(recipes, args.rc_include_csdw):
                         ck_s = recipes[t_s].ckpt(k_s, s_s)
+                        tc_p = recipes[t_s].slow_dir(k_s, s_s) / "TRAINING_COMPLETE.json"
+                        if not tc_p.is_file():
+                            raise ArtifactMismatch(f"Slow TRAINING_COMPLETE missing before final delivery: {t_s}/{k_s}_{s_s}")
+                        record = read_json(tc_p)
                         try:
-                            ck_sha = sha256_file(ck_s)
+                            ck_sha = slow_checkpoint_sha(ck_s, record)
                         except FileNotFoundError:
                             if not sync.enabled:
                                 raise ArtifactMismatch(f"Required local slow checkpoint missing in offline mode: {t_s}/{k_s}_{s_s}")
@@ -5423,8 +5405,7 @@ def main(argv=None):
                                 remote_prefix=sync.remote_prefix,
                                 check_remote_identity=True,
                             )
-                        tc_p = recipes[t_s].slow_dir(k_s, s_s) / "TRAINING_COMPLETE.json"
-                        if not tc_p.is_file() or read_json(tc_p).get("final_ckpt_sha256") != ck_sha:
+                        if record.get("final_ckpt_sha256") != ck_sha:
                             raise ArtifactMismatch(f"Slow TRAINING_COMPLETE mismatch before final delivery: {t_s}/{k_s}_{s_s}")
                     portfolio_fin = parse_candidates_spec(args.candidates, args.candidate)
                     primary_fin = primary_candidate_for(portfolio_fin)

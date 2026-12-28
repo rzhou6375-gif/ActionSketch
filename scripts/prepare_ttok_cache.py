@@ -81,6 +81,7 @@ from actionsketch.frontends import (
     _frontend_dir_fingerprint,
     _small_file_fingerprint,
 )
+from actionsketch.ckpt_io import fast_verify_enabled, is_sha256_digest
 from actionsketch.calvin_dataset import (
     DEFAULT_CALVIN_STATS_PATH,
     DEFAULT_HOLDOUT_JSON_PATH,
@@ -99,6 +100,32 @@ def _sha256_file_chunked(path: Path) -> str:
         for chunk in iter(lambda: f.read(8 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _npy_write_digest(path: Path, array: np.memmap):
+    digest = hashlib.sha256()
+    with path.open("rb") as written:
+        header = written.read(array.offset)
+    if len(header) != array.offset:
+        raise OSError(f"Incomplete NPY header: {path}")
+    digest.update(header)
+    return digest
+
+
+def _valid_uD_payload(path: Path, digest: Any, n_rows: int) -> bool:
+    if not is_sha256_digest(digest):
+        return False
+    if not fast_verify_enabled():
+        return _sha256_file_chunked(path) == digest
+    try:
+        array = np.load(str(path), mmap_mode="r")
+        return (
+            array.shape == (n_rows, LFQ_TOTAL_TOKENS, 32)
+            and array.dtype == np.float32
+            and path.stat().st_size == array.offset + array.nbytes
+        )
+    except (EOFError, OSError, ValueError):
+        return False
 
 
 def _read_frames_batch(fd: int, slots: np.ndarray) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -161,6 +188,7 @@ def train_and_select_ttok(
     device: torch.device,
     dino_dir: Path = DEFAULT_DINOV3_DIR,
     holdout_json_path: Optional[Path] = DEFAULT_HOLDOUT_JSON_PATH,
+    expected_dino_fingerprint: Optional[Dict[str, Any]] = None,
     kernels: Sequence[int] = (4,),
     force_ttok_k: int = 4,
     eval_windows: int = 0,
@@ -179,8 +207,11 @@ def train_and_select_ttok(
     n_eval_target = n_all_wins if (int(eval_windows) <= 0 or int(eval_windows) >= n_all_wins) else int(eval_windows)
     ttok_path = out_dir / "ttok_frozen.pt"
     ttok_report_p = out_dir / "ttok_eval_report.json"
+    dino_fingerprint = _frontend_dir_fingerprint(dino_dir, expected_dino_fingerprint)
+    if expected_dino_fingerprint is not None and dino_fingerprint != expected_dino_fingerprint:
+        raise ValueError("Live DINO files disagree with the reference planner cache")
     ttok_contract = {
-        "dino_fingerprint": _frontend_dir_fingerprint(dino_dir),
+        "dino_fingerprint": dino_fingerprint,
         "holdout_fingerprint": _small_file_fingerprint(holdout_json_path),
         "train_scope": "full_100pct_unique_frames_t0_union_t10",
         "eval_scope": "full_100pct_all_windows" if n_eval_target == n_all_wins else "full_100pct_uniform_windows",
@@ -561,10 +592,11 @@ def extract_uD_cache_ddp(
 ) -> None:
     manifest_p = out_cache_dir / "uD_cache_manifest.json"
     ttok, ttok_doc = load_frozen_ttok(str(ttok_path), device=device)
-    actual_frontend_manifest = compute_frozen_frontend_manifest(
-        planner_ckpt, dino_dir, calvin_stats_path, holdout_json_path
-    )
     ref_manifest = json.loads((ref_cache_dir / "cache_manifest.json").read_text(encoding="utf-8"))
+    actual_frontend_manifest = compute_frozen_frontend_manifest(
+        planner_ckpt, dino_dir, calvin_stats_path, holdout_json_path,
+        expected=ref_manifest.get("frontend_manifest"),
+    )
     if ref_manifest.get("frontend_manifest") != actual_frontend_manifest:
         raise ValueError("Reference planner cache frontend_manifest disagrees with live Planner/DINO/stats!")
     if ref_manifest.get("parity_verified_exact_zero") is not True:
@@ -631,7 +663,7 @@ def extract_uD_cache_ddp(
             existing = json.loads(manifest_p.read_text(encoding="utf-8"))
         except Exception:
             existing = {}
-        uD_sha_ok = isinstance(existing.get("u_D_sha256"), str) and existing.get("u_D_sha256") == _sha256_file_chunked(out_cache_dir / "u_D.npy")
+        uD_sha_ok = _valid_uD_payload(out_cache_dir / "u_D.npy", existing.get("u_D_sha256"), n_rows)
         emp_ex = existing.get("empirical_full")
         if (
             existing.get("uD_parity_verified") is True
@@ -664,8 +696,7 @@ def extract_uD_cache_ddp(
             m_doc = json.loads(merged_ckpt_p.read_text(encoding="utf-8"))
             if (
                 m_doc.get("uD_extract_contract") == uD_contract_no_cal
-                and isinstance(m_doc.get("u_D_sha256"), str)
-                and m_doc.get("u_D_sha256") == _sha256_file_chunked(out_cache_dir / "u_D.npy")
+                and _valid_uD_payload(out_cache_dir / "u_D.npy", m_doc.get("u_D_sha256"), n_rows)
                 and m_doc.get("uD_parity_verified") is True
             ):
                 reuse_merged = [True, m_doc]
@@ -725,9 +756,9 @@ def extract_uD_cache_ddp(
                     and int(d_meta.get("file_size", -1)) == int(shard_path.stat().st_size)
                     and tuple(smm_chk.shape) == (r_cnt, LFQ_TOTAL_TOKENS, 32)
                     and str(smm_chk.dtype) == "float32"
-                    and isinstance(d_meta.get("sha256"), str)
-                    and len(d_meta["sha256"]) == 64
-                    and _sha256_file_chunked(shard_path) == d_meta["sha256"]
+                    and is_sha256_digest(d_meta.get("sha256"))
+                    and shard_path.stat().st_size == smm_chk.offset + smm_chk.nbytes
+                    and (fast_verify_enabled() or _sha256_file_chunked(shard_path) == d_meta["sha256"])
                 )
                 del smm_chk
                 if ok_sh:
@@ -749,6 +780,7 @@ def extract_uD_cache_ddp(
             w_a = planner.w_a
 
             shard_mm = np.lib.format.open_memmap(str(shard_path), mode="w+", dtype=np.float32, shape=(r_cnt, LFQ_TOTAL_TOKENS, 32))
+            shard_digest = _npy_write_digest(shard_path, shard_mm) if fast_verify_enabled() else None
             t0 = time.time()
             checked = 0
             for local_off in range(0, r_cnt, batch_per_gpu):
@@ -803,7 +835,10 @@ def extract_uD_cache_ddp(
                         checked += bsz
                     del la
 
-                shard_mm[local_off : local_off + bsz] = u_D.cpu().numpy()
+                chunk = np.ascontiguousarray(u_D.cpu().numpy(), dtype=shard_mm.dtype)
+                shard_mm[local_off : local_off + bsz] = chunk
+                if shard_digest is not None:
+                    shard_digest.update(memoryview(chunk).cast("B"))
 
                 if rank == progress_rank and ((local_off // batch_per_gpu) % 200 == 0 or (local_off + bsz) == r_cnt):
                     el = time.time() - t0
@@ -819,7 +854,7 @@ def extract_uD_cache_ddp(
             shard_mm.flush()
             del shard_mm
             tmp_df = shard_dir / f".uD_rank{rank}.done.tmp"
-            shard_sha = _sha256_file_chunked(shard_path)
+            shard_sha = shard_digest.hexdigest() if shard_digest is not None else _sha256_file_chunked(shard_path)
             tmp_df.write_text(
                 json.dumps(
                     {
@@ -849,6 +884,7 @@ def extract_uD_cache_ddp(
             final_uD_path = out_cache_dir / "u_D.npy"
             tmp_uD_path = out_cache_dir / ".u_D.npy.tmp"
             final_mm = np.lib.format.open_memmap(str(tmp_uD_path), mode="w+", dtype=np.float32, shape=(n_rows, LFQ_TOTAL_TOKENS, 32))
+            merged_digest = _npy_write_digest(tmp_uD_path, final_mm) if fast_verify_enabled() else None
             for r in range(world_size):
                 rs = r * per_rank
                 re = min(n_rows, (r + 1) * per_rank)
@@ -857,7 +893,11 @@ def extract_uD_cache_ddp(
                 assert smm.shape == (rc, LFQ_TOTAL_TOKENS, 32)
                 for o in range(0, rc, 16384):
                     o2 = min(rc, o + 16384)
-                    final_mm[rs + o : rs + o2] = smm[o:o2]
+                    chunk = smm[o:o2]
+                    final_mm[rs + o : rs + o2] = chunk
+                    if merged_digest is not None:
+                        merged_digest.update(memoryview(chunk).cast("B"))
+                    del chunk
                 del smm
             final_mm.flush()
             del final_mm
@@ -924,7 +964,7 @@ def extract_uD_cache_ddp(
                 raise AssertionError(f"u_D online parity check failed: max_abs_diff={uD_max_abs_diff}")
             if uD_b1_max_abs_diff > 5e-2:
                 raise AssertionError(f"u_D batch=1 online parity check failed: max_abs_diff={uD_b1_max_abs_diff}")
-            uD_file_sha = _sha256_file_chunked(final_uD_path)
+            uD_file_sha = merged_digest.hexdigest() if merged_digest is not None else _sha256_file_chunked(final_uD_path)
             uD_parity_samples = int(len(p_idx))
             del uD_mm
             tmp_mc = out_cache_dir / ".uD_merged.done.json.tmp"
@@ -1129,6 +1169,11 @@ def main() -> None:
             holdout_json_path=holdout_path,
         )
         out_dir = Path(args.out_dir)
+        ref_cache_dir = Path(args.ref_cache_dir)
+        expected_dino_fingerprint = None
+        if fast_verify_enabled():
+            ref_manifest = json.loads((ref_cache_dir / "cache_manifest.json").read_text(encoding="utf-8"))
+            expected_dino_fingerprint = (ref_manifest.get("frontend_manifest") or {}).get("dino_dir")
         ttok_path = train_and_select_ttok(
             store=store,
             out_dir=out_dir,
@@ -1137,6 +1182,7 @@ def main() -> None:
             device=device,
             dino_dir=Path(args.dino_dir),
             holdout_json_path=holdout_path,
+            expected_dino_fingerprint=expected_dino_fingerprint,
             kernels=kernels_t,
             force_ttok_k=int(args.force_ttok_k),
             eval_windows=int(args.eval_windows),
@@ -1147,7 +1193,7 @@ def main() -> None:
         extract_uD_cache_ddp(
             store=store,
             ttok_path=ttok_path,
-            ref_cache_dir=Path(args.ref_cache_dir),
+            ref_cache_dir=ref_cache_dir,
             out_cache_dir=out_dir / "uD_cache_calvin",
             rank=rank,
             world_size=world_size,

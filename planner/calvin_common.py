@@ -256,6 +256,8 @@ def validate_calvin_cache(
     require_shard_sha_verified: bool = True,
     verify_npy_sha: bool = True,
 ) -> Tuple[Dict[str, Any], str]:
+    from actionsketch.ckpt_io import is_sha256_digest
+
     cdir = Path(cache_dir).resolve(strict=True)
     receipt_path = cdir / "CACHE-COMPLETED.json"
     if not receipt_path.is_file():
@@ -297,8 +299,8 @@ def validate_calvin_cache(
         if not fp.is_file():
             raise FileNotFoundError(f"Missing cache array: {fp}")
         meta = files_meta.get(fn)
-        if not isinstance(meta, dict):
-            raise ValueError(f"Missing receipt entry for {fn}")
+        if not isinstance(meta, dict) or not is_sha256_digest(meta.get("sha256")):
+            raise ValueError(f"Missing valid receipt entry for {fn}")
         if fp.stat().st_size != int(meta["bytes"]):
             raise ValueError(f"Cache array {fn} byte size mismatch: {fp.stat().st_size} != {meta['bytes']}")
         arr = np.load(str(fp), mmap_mode="r")
@@ -316,7 +318,7 @@ def validate_calvin_cache(
 
 
 def verify_init_checkpoint(init_dir: Path) -> Dict[str, Any]:
-    from actionsketch.ckpt_io import stage_ckpt_for_load
+    from actionsketch.ckpt_io import fast_verify_enabled, published_file_sha256, stage_ckpt_for_load
 
     pdir = stage_ckpt_for_load(Path(init_dir).resolve(strict=True))
     required_files = (
@@ -338,11 +340,16 @@ def verify_init_checkpoint(init_dir: Path) -> Dict[str, Any]:
                 raise ValueError(f"Unexpected model.safetensors size: {actual_bytes}")
             with fp.open("rb") as fh:
                 hdr_len = int(struct.unpack("<Q", fh.read(8))[0])
+                if not 0 < hdr_len <= min(64 << 20, actual_bytes - 8):
+                    raise ValueError("Invalid planner safetensors header length")
                 hdr = json.loads(fh.read(hdr_len).decode("utf-8"))
             tensor_keys = [k for k in hdr.keys() if k != "__metadata__"]
             if len(tensor_keys) != 291:
                 raise ValueError(f"Expected 291 tensors in model.safetensors, got {len(tensor_keys)}")
-        verified_files[fn] = {"bytes": actual_bytes, "sha256": sha256_file(fp)}
+        if fn == "model.safetensors" and fast_verify_enabled():
+            verified_files[fn] = {"bytes": actual_bytes, "sha256": published_file_sha256(fp)}
+        else:
+            verified_files[fn] = {"bytes": actual_bytes, "sha256": sha256_file(fp)}
 
     cfg_doc = json.loads((pdir / "config.json").read_text(encoding="utf-8"))
     if "d_ft_calvin_namespace" in cfg_doc:
@@ -372,7 +379,7 @@ def verify_ft_export(
     verify_weights_sha: bool = True,
     expected_weights_sha: str | None = None,
 ) -> Dict[str, Any]:
-    from actionsketch.ckpt_io import stage_ckpt_for_load
+    from actionsketch.ckpt_io import is_sha256_digest, stage_ckpt_for_load
 
     logical_cdir = Path(export_dir).resolve(strict=True)
     cdir = stage_ckpt_for_load(logical_cdir)
@@ -447,6 +454,8 @@ def verify_ft_export(
             if fn == "model.safetensors":
                 if actual_bytes != 16165415072:
                     raise ValueError(f"Unexpected model.safetensors size in {cdir}: {actual_bytes}")
+                if not is_sha256_digest(entry.get("sha256")):
+                    raise ValueError(f"Missing valid model.safetensors SHA-256 receipt in {cdir}")
                 if verify_weights_sha:
                     sf_sha = sha256_file(fp)
                     if sf_sha != entry.get("sha256"):

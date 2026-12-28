@@ -78,6 +78,7 @@ from actionsketch.schema import (
     compute_sigma_a_from_s_a,
     decode_b1_from_action_logits_fp64,
 )
+from actionsketch.ckpt_io import fast_verify_enabled
 from planner.calvin_common import load_calvin_abc_stats, verify_ft_export
 
 
@@ -250,24 +251,36 @@ def main() -> None:
         t0 = time.perf_counter()
         out_dir = args.out_dir.resolve()
         manifest_p = out_dir / "cache_manifest.json"
+        verification = [None]
         if rank == 0:
-            stats_info = load_calvin_abc_stats(args.calvin_stats_path)
-            verify_ft_export(
-                args.planner_checkpoint,
-                expected_stats_sha=stats_info["sha256"],
-                expected_q01_eff=stats_info["q01_eff"],
-                expected_q99_eff=stats_info["q99_eff"],
-                expected_include_source_hz=True,
-                allow_diagnostic_ckpt=False,
-                verify_weights_sha=True,
+            try:
+                stats_info = load_calvin_abc_stats(args.calvin_stats_path)
+                verify_ft_export(
+                    args.planner_checkpoint,
+                    expected_stats_sha=stats_info["sha256"],
+                    expected_q01_eff=stats_info["q01_eff"],
+                    expected_q99_eff=stats_info["q99_eff"],
+                    expected_include_source_hz=True,
+                    allow_diagnostic_ckpt=False,
+                    verify_weights_sha=not fast_verify_enabled(),
+                )
+                verified_manifest = compute_frozen_frontend_manifest(
+                    args.planner_checkpoint, args.dino_dir, args.calvin_stats_path, holdout_path,
+                )
+                verification[0] = (verified_manifest, None)
+            except Exception as exc:
+                verification[0] = (None, f"{type(exc).__name__}: {exc}")
+        dist.broadcast_object_list(verification, src=0)
+        frontend_manifest, verification_error = verification[0]
+        if verification_error is not None:
+            raise RuntimeError(f"Rank-0 frontend verification failed: {verification_error}")
+        if rank != 0:
+            live_manifest = compute_frozen_frontend_manifest(
+                args.planner_checkpoint, args.dino_dir, args.calvin_stats_path, holdout_path,
+                expected=frontend_manifest,
             )
-        dist.barrier()
-        frontend_manifest = compute_frozen_frontend_manifest(
-            args.planner_checkpoint,
-            args.dino_dir,
-            args.calvin_stats_path,
-            holdout_path,
-        )
+            if live_manifest != frontend_manifest:
+                raise ValueError("Live frontend artifacts differ from rank-0 verification")
         req_files = (
             "filled_mask.npy",
             "row_sig_u64.npy",

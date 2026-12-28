@@ -1692,6 +1692,8 @@ def _verify_ckpt_buffers(model: torch.nn.Module, ck_model_sd: Any, label: str) -
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--af-checkpoint", type=str, required=True)
+    ap.add_argument("--expected-af-checkpoint-sha256", default="")
+    ap.add_argument("--expected-af-stat", type=int, nargs=2, default=None)
     ap.add_argument("--stage1-dir", type=str, default="runs/stage1_assets")
     ap.add_argument("--ref-cache-dir", type=str, default="data/calvin/planner_cache")
     ap.add_argument("--planner-checkpoint", type=str, default=str(DEFAULT_V1_EP2_CKPT))
@@ -1810,12 +1812,21 @@ def main() -> None:
         dist.init_process_group(backend="nccl", timeout=datetime.timedelta(minutes=120))
         dist_active = True
     try:
-        from actionsketch.ckpt_io import stage_ckpt_for_load
+        from actionsketch.ckpt_io import checkpoint_mmap_enabled, fast_verify_enabled, is_sha256_digest, stage_ckpt_for_load, stage_shared_for_load
 
         af_path = Path(args.af_checkpoint).resolve(strict=True)
-        staged_af_path = stage_ckpt_for_load(af_path)
-        af_checkpoint_file_sha256 = _sha256_file_stream(staged_af_path) if rank == 0 else None
-        af_ck = torch.load(str(staged_af_path), map_location="cpu", weights_only=False)
+        staged_af_path = stage_shared_for_load(af_path)
+        expected_af_sha = args.expected_af_checkpoint_sha256
+        if expected_af_sha and not is_sha256_digest(expected_af_sha):
+            raise ValueError("Invalid expected AF checkpoint SHA-256")
+        af_checkpoint_file_sha256 = None
+        if rank == 0:
+            st = af_path.stat()
+            unchanged = args.expected_af_stat == [st.st_size, st.st_mtime_ns]
+            af_checkpoint_file_sha256 = expected_af_sha if expected_af_sha and fast_verify_enabled() and unchanged else _sha256_file_stream(staged_af_path)
+            if expected_af_sha and af_checkpoint_file_sha256 != expected_af_sha:
+                raise ValueError(f"AF checkpoint SHA-256 mismatch: {staged_af_path}")
+        af_ck = torch.load(str(staged_af_path), map_location="cpu", weights_only=False, mmap=checkpoint_mmap_enabled(staged_af_path))
         if af_ck.get("schema_sha256") != SCHEMA_SHA256_V8:
             raise ValueError("AF schema mismatch!")
         af_args = af_ck.get("args", {}) if isinstance(af_ck.get("args"), dict) else {}
@@ -1869,11 +1880,14 @@ def main() -> None:
                 p.copy_(v.to(device=device, dtype=torch.float32))
         af_model.eval().requires_grad_(False)
 
-        _af_h = hashlib.sha256()
-        for _kn in sorted(af_model.state_dict().keys()):
-            _af_h.update(_kn.encode("utf-8"))
-            _af_h.update(af_model.state_dict()[_kn].detach().cpu().to(torch.float32).contiguous().numpy().tobytes())
-        af_weights_sha256 = _af_h.hexdigest()
+        af_weights_sha256 = None
+        if rank == 0 or not bool(args.u3_online) or not fast_verify_enabled():
+            _af_h = hashlib.sha256()
+            af_state = af_model.state_dict()
+            for name in sorted(af_state):
+                _af_h.update(name.encode("utf-8"))
+                _af_h.update(af_state[name].detach().cpu().to(torch.float32).contiguous().numpy().tobytes())
+            af_weights_sha256 = _af_h.hexdigest()
 
         use_u3_online = bool(args.u3_online)
         if use_u3_online:
@@ -1933,6 +1947,7 @@ def main() -> None:
             Path(args.dino_dir),
             Path(args.calvin_stats_path),
             holdout_path,
+            expected=store.uD_manifest.get("frontend_manifest"),
         )
         if store.uD_manifest.get("frontend_manifest") != actual_frontend_manifest or af_ck.get("frontend_manifest") != actual_frontend_manifest:
             raise ValueError("frontend_manifest mismatch across live assets / u_D / AF checkpoint!")

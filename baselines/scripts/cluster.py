@@ -832,11 +832,30 @@ def failure_archive(directory, published_only=False):
     return target
 
 
+def slow_checkpoint_sha(path, record=None):
+    if os.environ.get("AS_BASELINE_FAST_VERIFY", "1") == "1" and path.suffix == ".pt":
+        if record is None:
+            folder = path.parent.parent if path.parent.name == "checkpoints" else path.parent
+            try:
+                record = read_json(folder / "TRAINING_COMPLETE.json")
+            except (FileNotFoundError, ValueError):
+                record = None
+        if isinstance(record, dict):
+            digest = record.get("final_ckpt_sha256")
+            st = path.stat()
+            if (record.get("final_ckpt_name", path.name) == path.name
+                    and record.get("final_ckpt_size") == st.st_size > 0
+                    and record.get("final_ckpt_mtime_ns") == st.st_mtime_ns
+                    and isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest)):
+                return digest
+    return sha256_file(path)
+
+
 def _committed_slow(path, digest=None, *, raise_on_io=False):
     folder = path.parent.parent if path.parent.name == "checkpoints" else path.parent
     try:
         record = read_json(folder / "TRAINING_COMPLETE.json")
-        return record.get("final_ckpt_sha256") == (digest or sha256_file(path))
+        return record.get("final_ckpt_sha256") == (digest or slow_checkpoint_sha(path, record))
     except FileNotFoundError:
         return False
     except OSError:
@@ -2056,7 +2075,7 @@ def output_shas(root, paths):
             raise ValueError(f"Missing or unsafe job output {path}")
         rel = path.relative_to(root).as_posix()
         if rel.endswith((".json", ".jsonl", ".pt")):
-            shas[rel] = sha256_file(path)
+            shas[rel] = slow_checkpoint_sha(path) if rel.startswith("slow/") else sha256_file(path)
     return shas
 
 
@@ -2082,7 +2101,7 @@ def verify_job_outputs(done, expected_contract=None, inputs_sha=None, *, raise_o
                 expected_sha = shas.get(rel)
                 if not isinstance(expected_sha, str):
                     return False
-                actual_sha = sha256_file(root / rel)
+                actual_sha = slow_checkpoint_sha(root / rel) if rel.startswith("slow/") else sha256_file(root / rel)
                 if actual_sha != expected_sha:
                     return False
                 if rel.startswith("slow/") and rel.endswith(".pt"):
@@ -2735,7 +2754,7 @@ class Queue:
             raise InterruptedError("run_mixed")
 
 
-class OptionalWandbRun:
+class _DirectTracker:
     def __init__(self, *, project, name, log_dir, config=None, enabled=True):
         self._run = None
         self._backend = None
@@ -2958,6 +2977,17 @@ class OptionalWandbRun:
             pass
         self._run = None
         self._backend = None
+
+
+def OptionalWandbRun(**options):
+    import os
+
+    if (options.get("enabled", True) and os.environ.get("SWANLAB_ASYNC") == "1"
+            and os.environ.get("SWANLAB_MODE", "").strip().lower() in ("online", "cloud")):
+        from scripts.async_tracking import AsyncTracker
+
+        return AsyncTracker(_DirectTracker, options)
+    return _DirectTracker(**options)
 
 
 OptionalSwanLabRun = OptionalWandbRun

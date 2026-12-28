@@ -853,17 +853,20 @@ def test_round2_real_lease_no_deadlock_and_strict_publish_and_retire(tmp_path, m
             pass
 
         def save_state(self, dst):
+            import torch
+
             p = Path(dst)
             (p / "latest").write_text("pytorch_model", encoding="utf-8")
-            (p / "custom_checkpoint_0.pkl").write_bytes(b"sched")
-            (p / "random_states_0.pkl").write_bytes(b"rng0")
+            step = 4000 if (out_dir / "resume_state").exists() else 2000
+            torch.save({"last_epoch": step, "base_lrs": [1e-4]}, p / "custom_checkpoint_0.pkl")
+            torch.save(slow_mod._snapshot_rng_state(), p / "random_states_0.pkl")
             if self.include_rng1:
-                (p / "random_states_1.pkl").write_bytes(b"rng1")
+                torch.save(slow_mod._snapshot_rng_state(), p / "random_states_1.pkl")
             sub = p / "pytorch_model"
             sub.mkdir(exist_ok=True)
-            (sub / "mp_rank_00_model_states.pt").write_bytes(b"model")
-            (sub / "bf16_zero_pp_rank_0_mp_rank_00_optim_states.pt").write_bytes(b"opt0")
-            (sub / "bf16_zero_pp_rank_1_mp_rank_00_optim_states.pt").write_bytes(b"opt1")
+            torch.save({"module": {}}, sub / "mp_rank_00_model_states.pt")
+            for rank in range(2):
+                torch.save({"step": step}, sub / f"bf16_zero_pp_rank_{rank}_mp_rank_00_optim_states.pt")
 
     monkeypatch.setattr(slow_mod, "host_save_lock", lambda: contextlib.nullcontext())
     if os.name == "nt":

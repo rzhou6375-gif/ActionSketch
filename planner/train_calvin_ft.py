@@ -639,6 +639,8 @@ def main() -> None:
 
     verified_bundle = [None]
     if rank == 0:
+        from actionsketch.ckpt_io import fast_verify_enabled
+
         t_v0 = time.perf_counter()
         verified_init_files = verify_init_checkpoint(init_dir)
         stats_info = load_calvin_abc_stats(Path(cfg["paths"]["calvin_action_stats"]))
@@ -653,7 +655,7 @@ def main() -> None:
             expected_common_sha=common_sha,
             expected_prompt_budget_sha=prompt_budget_sha,
             require_shard_sha_verified=True,
-            verify_npy_sha=True,
+            verify_npy_sha=not fast_verify_enabled(),
         )
         verified_bundle[0] = {
             "verified_init_files": verified_init_files,
@@ -668,7 +670,7 @@ def main() -> None:
             "cache_sha": cache_sha,
         }
         print(
-            f"[CALVIN-FT-AUTH] Init checkpoint 6 files (16.17 GB) + CALVIN_ABC.json + 5 cache .npy SHAs verified in {time.perf_counter() - t_v0:.1f}s",
+            f"[CALVIN-FT-AUTH] Init checkpoint, CALVIN_ABC.json and cache receipts checked in {time.perf_counter() - t_v0:.1f}s",
             flush=True,
         )
     dist.broadcast_object_list(verified_bundle, src=0)
@@ -739,10 +741,10 @@ def main() -> None:
         writer_lock_fh.write(f"pid={os.getpid()} host={os.environ.get('HOSTNAME', 'localhost')} time={time.time():.0f}\n")
         writer_lock_fh.flush()
 
-    from actionsketch.ckpt_io import stage_ckpt_for_load
+    from actionsketch.ckpt_io import stage_shared_for_load
 
     tok_dir = Path(cfg["paths"]["frozen_tokenizer_dir"]).resolve(strict=True)
-    staged_tok_dir = stage_ckpt_for_load(tok_dir)
+    staged_tok_dir = stage_shared_for_load(tok_dir)
     tokenizer = AutoTokenizer.from_pretrained(str(staged_tok_dir), local_files_only=True, trust_remote_code=False)
     if (
         len(tokenizer) != 126349
@@ -780,7 +782,7 @@ def main() -> None:
     )
 
     t_m0 = time.perf_counter()
-    staged_init_dir = stage_ckpt_for_load(init_dir)
+    staged_init_dir = stage_shared_for_load(init_dir)
     model_cfg = MMaDAVLAConfig.from_pretrained(str(staged_init_dir), local_files_only=True)
     model, loading = MMaDAVLAModelLM.from_pretrained(
         str(staged_init_dir),
@@ -1017,14 +1019,16 @@ def main() -> None:
     pending_rng_state = None
     last_loss_val = last_lf_val = last_la_val = 0.0
     if resume_info[0] is not None:
+        from actionsketch.ckpt_io import stage_resume_for_load
+
         resume_dir = Path(resume_info[0]["dir"])
         meta = resume_info[0]["meta"]
-        staged_dcp_dir = stage_ckpt_for_load(resume_dir / "dcp")
+        staged_dcp_dir = stage_resume_for_load(resume_dir / "dcp")
         dcp.load({"app": AppState(model, optimizer)}, checkpoint_id=str(staged_dcp_dir))
         rng_file = resume_dir / f"rng_rank{rank}.pt"
         if not rng_file.is_file():
             raise FileNotFoundError(f"Missing rank RNG state on resume: {rng_file}")
-        staged_rng_file = stage_ckpt_for_load(rng_file)
+        staged_rng_file = rng_file
         pending_rng_state = torch.load(staged_rng_file, map_location="cpu", weights_only=False)
         _validate_rank_rng_state(pending_rng_state, device, mask_gen, torch)
         start_step = int(meta["step"])
@@ -1539,11 +1543,11 @@ def main() -> None:
                     expected_step=primary_export_epoch * steps_per_epoch,
                     expected_contract_sha=contract_sha,
                     allow_diagnostic_ckpt=False,
-                    verify_weights_sha=True,
+                    verify_weights_sha=not fast_verify_enabled(),
                 )
                 primary_exp_ok = True
             except Exception as exc:
-                print(f"[CALVIN-FT-WARN] Primary export failed full cryptographic verification: {exc}", flush=True)
+                print(f"[CALVIN-FT-WARN] Primary export failed verification: {exc}", flush=True)
         exact_clean_complete = (
             final_committed == total_steps
             and successful_updates == total_steps

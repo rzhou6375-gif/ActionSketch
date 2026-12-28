@@ -10,6 +10,15 @@ if [ "$#" -gt 0 ] && { [ "$1" = "global" ] || [ "$1" = "local" ]; }; then
     CLI_RUN_MODE="$1"
     shift
 fi
+_FRESH_TAG=""
+if [ "${_ACTIONSKETCH_TRAIN_ALL:-0}" = "1" ] && [ "${1:-}" = "--fresh" ]; then
+    _FRESH_TAG="${2:-}"
+    if [[ ! "${_FRESH_TAG}" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$ ]] || { [ "$#" -gt 2 ] && { [ "$#" -ne 3 ] || [ "$3" != "--plan" ]; }; }; then
+        echo "[ERROR] Usage: bash scripts/train_all.sh global --fresh NEW_TAG [--plan]" >&2
+        exit 2
+    fi
+    shift 2
+fi
 
 abs_path_from_launch() {
     local p="$1"
@@ -52,6 +61,10 @@ for _arg in "$@"; do
         --plan)
             CLI_PLAN_ONLY="1"
             continue
+            ;;
+        --fresh|--fresh=*)
+            echo "[ERROR] Use scripts/train_all.sh global --fresh NEW_TAG [--plan]" >&2
+            exit 2
             ;;
         -h|--help|--start-stage|--start-stage=*|--only-stage|--only-stage=*|--stop-after-stage|--stop-after-stage=*)
             CLI_DISABLE_CHAIN_BASELINES="1"
@@ -209,6 +222,8 @@ if [ -f "${REPO_DIR}/.env" ]; then
 fi
 
 WORK_ROOT="$(abs_path_from_launch "${CLI_WORK_DIR:-${WORK_ROOT:-${EFFECTIVE_WORK_ROOT}}}")"
+_INPUT_ROOT="${WORK_ROOT%/}"
+_INPUT_TAG="${RUN_TAG:-h100_v31_main}"
 
 RUN_MODE="${CLI_RUN_MODE:-${RUN_MODE:-global}}"
 case "${RUN_MODE}" in
@@ -233,6 +248,23 @@ if [ -f "${CLUSTER_SETUP_ENV}" ]; then
     CLUSTER_SETUP_SOURCED="${CLUSTER_SETUP_ENV}"
 fi
 
+if [ -n "${_FRESH_TAG}" ]; then
+    WORK_ROOT="${_INPUT_ROOT}_${_FRESH_TAG}"
+    RUN_TAG="${_FRESH_TAG}"
+    BASELINE_PACKS_DIR="${BASELINE_PACKS_DIR:-${_INPUT_ROOT}/baselines_work/${_INPUT_TAG}/packs}"
+    if [ ! -d "${_INPUT_ROOT}/baselines_data" ]; then
+        echo "[ERROR] Missing offline inputs: ${_INPUT_ROOT}/baselines_data" >&2
+        exit 2
+    fi
+    export WORK_ROOT RUN_TAG STRICT_GIT_SHA=1 OFFLINE_CLUSTER=1
+    export ACTIONSKETCH_DISABLE_STALL_KILL=1 AS_BASELINE_SUBPROC_STALL_S=0
+    export ACTIONSKETCH_REQUIRE_NASTK=0 AS_BASELINE_REQUIRE_NASTK=0
+    export RUN_BASELINES=1 RUN_ACTIONSKETCH=1 PIPELINE_ORDER=baselines_first
+    export BASELINE_TRAIN_ONLY=1 ACTIONSKETCH_TRAIN_ONLY_NO_EGL=1 BASELINE_EVAL_DEFERRED=0 ACTIONSKETCH_EVAL_DEFERRED=0
+    export BASELINE_RC_MODE=rc24 BASELINE_RC_ACTION_MODE=12d
+    echo "[FRESH] inputs=${_INPUT_ROOT} packs=${BASELINE_PACKS_DIR} outputs=${WORK_ROOT} tag=${RUN_TAG}"
+fi
+
 OFFLINE_CLUSTER="${OFFLINE_CLUSTER:-1}"
 if [ "${RUN_MODE}" = "local" ]; then
     CLUSTER_ROLE="${CLUSTER_ROLE:-primary}"
@@ -247,10 +279,8 @@ if [ -n "${SWANLAB_API_KEY:-}" ]; then
     export SWANLAB_API_KEY
     _DEFAULT_SWANLAB_MODE="online"
 fi
-if [ "${_ACTIONSKETCH_TRAIN_ALL:-0}" = "1" ]; then
-    _DEFAULT_SWANLAB_MODE="disabled"
-fi
 export SWANLAB_MODE="${SWANLAB_MODE:-${ACTIONSKETCH_SWANLAB_MODE:-${_DEFAULT_SWANLAB_MODE}}}"
+export SWANLAB_ASYNC="${SWANLAB_ASYNC:-1}"
 export SWANLAB_ON_ONLINE_ERROR="${SWANLAB_ON_ONLINE_ERROR:-offline}"
 if [ "${OFFLINE_CLUSTER}" = "1" ]; then
     export HF_HUB_OFFLINE="1"
@@ -276,7 +306,7 @@ export UV_PYTHON_INSTALL_DIR="${UV_PYTHON_INSTALL_DIR:-${REPO_DIR}/.uv_python}"
 export UV_CACHE_DIR="${UV_CACHE_DIR:-${REPO_DIR}/.uv_cache}"
 export ACTIONSKETCH_LOCAL_CKPT_DIR="${ACTIONSKETCH_LOCAL_CKPT_DIR:-/tmp/actionsketch_ckpt_cache_$(id -u)}"
 export ACTIONSKETCH_NAS_PREFIXES="${ACTIONSKETCH_NAS_PREFIXES:-/mnt/bn/}"
-export ACTIONSKETCH_STAGE_CKPT="${ACTIONSKETCH_STAGE_CKPT:-auto}"
+export ACTIONSKETCH_STAGE_CKPT="${ACTIONSKETCH_STAGE_CKPT:-0}"
 export ACTIONSKETCH_REQUIRE_NASTK="${ACTIONSKETCH_REQUIRE_NASTK:-0}"
 
 PYTHON_BIN="${PYTHON_BIN:-${VENV_DIR}/bin/python}"
@@ -369,6 +399,40 @@ HOST_TAG="$(printf '%s' "${HOST_TAG}" | tr -c 'A-Za-z0-9._-' '_')"
 _NODE_RANK_TAG="${ARNOLD_ID:-${MLP_ROLE_INDEX:-${BYTED_NODE_RANK:-${PET_NODE_RANK:-${NODE_RANK:-${SLURM_NODEID:-${GROUP_RANK:-}}}}}}}"
 if [ -n "${_NODE_RANK_TAG}" ]; then
     HOST_TAG="${HOST_TAG}_r${_NODE_RANK_TAG}"
+fi
+_BASE_DATA_DIR="${WORK_ROOT}/baselines_data"
+if [ -n "${_FRESH_TAG}" ]; then
+    _BASE_DATA_DIR="${_INPUT_ROOT}/baselines_data"
+    if mkdir "${WORK_ROOT}" 2>/dev/null; then
+        mkdir "${WORK_ROOT}/.fresh-layout"
+    else
+        for _attempt in {1..20}; do
+            [ -d "${WORK_ROOT}/.fresh-layout" ] && break
+            sleep 0.1
+        done
+    fi
+    for _dest in "${WORK_ROOT}" "${WORK_ROOT}/.fresh-layout" "${WORK_ROOT}/logs" "${WORK_ROOT}/baselines_work" "${WORK_ROOT}/baselines_work/${RUN_TAG}"; do
+        if [ -L "${_dest}" ]; then
+            echo "[ERROR] Unsafe fresh output symlink: ${_dest}" >&2
+            exit 2
+        fi
+    done
+    if [ ! -d "${WORK_ROOT}/.fresh-layout" ] || [ -e "${WORK_ROOT}/pipeline_state.json" ] || [ -e "${WORK_ROOT}/runs" ] || [ -e "${WORK_ROOT}/baselines_work/${RUN_TAG}/slow" ]; then
+        echo "[ERROR] Fresh destination unavailable or used: ${WORK_ROOT}. Choose a new tag." >&2
+        exit 2
+    fi
+    if [ "${CLI_PLAN_ONLY}" != "1" ]; then
+        _fresh_rank=""
+        for _var in ARNOLD_ID MLP_ROLE_INDEX BYTED_NODE_RANK PET_NODE_RANK NODE_RANK SLURM_NODEID SLURM_PROCID GROUP_RANK OMPI_COMM_WORLD_RANK RANK; do
+            if [ -n "${!_var:-}" ]; then _fresh_rank="${!_var}"; break; fi
+        done
+        if [ "${RUN_MODE}" = "local" ]; then _fresh_rank=0; fi
+        if [[ ! "${_fresh_rank}" =~ ^[0-9]+$ ]]; then
+            echo "[ERROR] Missing scheduler node rank for fresh global run." >&2
+            exit 2
+        fi
+        mkdir "${WORK_ROOT}/.fresh-rank-${_fresh_rank}" || { echo "[ERROR] Cannot reserve fresh destination for this rank. Use a new tag." >&2; exit 2; }
+    fi
 fi
 mkdir -p "${WORK_ROOT}/logs"
 MASTER_LOG="${WORK_ROOT}/logs/master_pipeline_${HOST_TAG}.log"
@@ -793,17 +857,6 @@ else
     log_msg "[WARN] No explicit EGL vendor JSON found; relying on system libglvnd default discovery."
 fi
 
-if [[ ! "${SWANLAB_MODE}" =~ ^[[:space:]]*[dD][iI][sS][aA][bB][lL][eE][dD][[:space:]]*$ ]]; then
-    if [ "${RUN_ACTIONSKETCH}" = "1" ] && [ "${CLI_PLAN_ONLY}" != "1" ]; then
-        _sl_as_ver="$("${PYTHON_BIN}" -c "import swanlab; print(getattr(swanlab, '__version__', 'ok'))" 2>/dev/null || echo missing)"
-        log_msg "[CHECK] ActionSketch swanlab=${_sl_as_ver} (SWANLAB_MODE=${SWANLAB_MODE:-offline})"
-    fi
-    if [ "${SHOULD_CHAIN_BASELINES}" = "1" ] && [ -x "${REPO_DIR}/baselines/.venv_train/bin/python" ]; then
-        _sl_bl_ver="$("${REPO_DIR}/baselines/.venv_train/bin/python" -c "import swanlab; print(getattr(swanlab, '__version__', 'ok'))" 2>/dev/null || echo missing)"
-        log_msg "[CHECK] Baselines swanlab=${_sl_bl_ver} (SWANLAB_MODE=${SWANLAB_MODE:-offline})"
-    fi
-fi
-
 if [ "${CLI_PLAN_ONLY}" != "1" ]; then
     if [ "${SHOULD_CHAIN_BASELINES}" = "1" ] && [ -x "${BASE_PY_BIN}" ]; then
         "${BASE_PY_BIN}" -c "
@@ -915,7 +968,7 @@ if [ "${SHOULD_CHAIN_BASELINES}" = "1" ]; then
         --rc-action-mode "${BASELINE_RC_ACTION_MODE}"
         --eval-non-primary-pool "${BASELINE_EVAL_NON_PRIMARY_POOL}"
         --work-dir "${EFF_CHAIN_WORK_ROOT}/baselines_work"
-        --data-dir "${EFF_CHAIN_WORK_ROOT}/baselines_data"
+        --data-dir "${_BASE_DATA_DIR}"
         --run-tag "${EFF_RUN_TAG:-h100_main_run}"
     )
     if [ "${BASELINE_EVAL_DEFERRED}" = "1" ]; then
@@ -1149,7 +1202,7 @@ run_baselines_phase() {
         --rc-action-mode "${BASELINE_RC_ACTION_MODE}"
         --eval-non-primary-pool "${BASELINE_EVAL_NON_PRIMARY_POOL}"
         --work-dir "${EFF_CHAIN_WORK_ROOT}/baselines_work"
-        --data-dir "${EFF_CHAIN_WORK_ROOT}/baselines_data"
+        --data-dir "${_BASE_DATA_DIR}"
         --run-tag "${BASE_TAG}"
     )
     _AS_FELL_BACK_NO_EGL="0"
@@ -1211,7 +1264,24 @@ run_baselines_phase() {
                 _IS_PRIMARY_NODE="1"
             fi
         fi
-        if ! _packs_all_ready "${BASE_PACKS_DST}"; then
+        if [ -n "${_FRESH_TAG}" ]; then
+            _fresh_packs=""
+            for _pk in "${BASELINE_PACKS_DIR}" "${_INPUT_ROOT}/baselines_data/packs" "${REPO_DIR}/DATA/ActionSketch/benchmarks/robocasa_mimicgen/packs" "${REPO_DIR}/DATA/ActionSketch/benchmarks/packs" "${REPO_DIR}/DATA/packs" "${REPO_DIR}/DATA/baseline_packs" "${REPO_DIR}/DATA/ActionSketch/packs" "${_INPUT_ROOT}/baselines_work/packs" "${_AS_LINK_PARENT:+${_AS_LINK_PARENT}/packs}"; do
+                if [ -n "${_pk}" ] && _packs_all_ready "${_pk}"; then
+                    _fresh_packs="$(readlink -f "${_pk}")"
+                    break
+                fi
+            done
+            if [ -z "${_fresh_packs}" ]; then
+                log_msg "[ERROR] Missing complete RC24 12d and MG12 input packs under original work or DATA."
+                exit 1
+            fi
+            mkdir -p "$(dirname "${BASE_PACKS_DST}")"
+            log_msg "[FRESH] Reusing packs from ${_fresh_packs}"
+            ln -sT "${_fresh_packs}" "${BASE_PACKS_DST}" 2>/dev/null || {
+                [ -L "${BASE_PACKS_DST}" ] && [ "$(readlink -f "${BASE_PACKS_DST}")" = "${_fresh_packs}" ] || exit 1
+            }
+        elif ! _packs_all_ready "${BASE_PACKS_DST}"; then
             _FOUND_PACKS=""
             for _cand_pk in \
                 "${BASELINE_PACKS_DIR}" \
@@ -1370,6 +1440,7 @@ run_baselines_phase() {
     fi
     log_msg "[LAUNCH BASELINES] ${BASE_CMD[*]}"
     _BASE_ENV_ARGS=(
+        "AS_BASELINE_FRESH_INPUTS=${_FRESH_TAG:+1}"
         "SWANLAB_MODE=${SWANLAB_MODE:-offline}"
         "SWANLAB_ON_ONLINE_ERROR=${SWANLAB_ON_ONLINE_ERROR:-offline}"
         "SWANLAB_LOG_DIR=${_USER_SWANLAB_DIR:-${EFF_CHAIN_WORK_ROOT}/baselines_work/swanlog}"

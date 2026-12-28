@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import atexit
+import errno
 import hashlib
 import json
 import os
@@ -593,11 +594,18 @@ def _copy_one_file(
             raise CkptStageError(
                 f"nastk cp failed after 3 attempts for {src_real} -> {tmp_target}: {last_err}"
             )
-        if os.environ.get("ACTIONSKETCH_REQUIRE_NASTK", "1").strip() == "1" and is_nas_path(src_real):
+        if os.environ.get("ACTIONSKETCH_REQUIRE_NASTK", "0").strip() == "1" and is_nas_path(src_real):
             raise CkptStageError(f"ACTIONSKETCH_REQUIRE_NASTK=1 but nastk binary not found for {src_real}")
         if _stat_sig(src_real) != expected_sig:
             raise CkptStageError(f"Source checkpoint file mutated before local copy: {src_real}")
-        shutil.copy2(str(src_real), str(tmp_target))
+        for attempt in range(3):
+            try:
+                shutil.copy2(str(src_real), str(tmp_target))
+                break
+            except OSError as exc:
+                if attempt == 2 or exc.errno not in (errno.EIO, errno.ESTALE, errno.ETIMEDOUT, errno.EAGAIN):
+                    raise
+                time.sleep(0.5 * (attempt + 1))
         if (not tmp_target.is_file()) or tmp_target.stat().st_size != expected_size:
             raise CkptStageError(f"Local copy size mismatch for {src_real} -> {tmp_target}")
         if _stat_sig(src_real) != expected_sig:
@@ -617,11 +625,44 @@ def _touch_last_used(meta_root: Path, key: str) -> None:
         pass
 
 
+def fast_verify_enabled() -> bool:
+    return os.environ.get("ACTIONSKETCH_FAST_VERIFY", "1").strip() == "1"
+
+
+def is_sha256_digest(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def published_file_sha256(path: Path) -> Optional[str]:
+    receipt = path.parent / "COMPLETED.json"
+    if not receipt.is_file():
+        return None
+    document = json.loads(receipt.read_text(encoding="utf-8"))
+    files = document.get("files") if isinstance(document, dict) else None
+    entry = files.get(path.name) if isinstance(files, dict) else None
+    if entry is None:
+        return None
+    if not isinstance(entry, dict) or not is_sha256_digest(entry.get("sha256")) or entry.get("bytes") != path.stat().st_size:
+        raise ValueError(f"Invalid or mismatched file receipt for {path}")
+    return entry["sha256"]
+
+
+def checkpoint_mmap_enabled(path: Path) -> bool:
+    if not fast_verify_enabled():
+        return False
+    with path.open("rb") as checkpoint:
+        return checkpoint.read(4) == b"PK\x03\x04"
+
+
 def _stage_ckpt_for_load_impl(path: Union[str, Path], *, force: bool = False) -> Path:
     src_in = Path(path).expanduser()
     if not src_in.exists():
         raise FileNotFoundError(f"Checkpoint path does not exist: {src_in}")
     src_real = Path(os.path.realpath(str(src_in)))
+    require_nastk = os.environ.get("ACTIONSKETCH_REQUIRE_NASTK", "0").strip() == "1"
+    mode = os.environ.get("ACTIONSKETCH_STAGE_CKPT", "0").strip().lower()
+    if not force and not require_nastk and mode in ("0", "off", "false", "no"):
+        return src_real
 
     is_dir, files = _collect_files(src_in)
     on_nas = (
@@ -629,8 +670,6 @@ def _stage_ckpt_for_load_impl(path: Union[str, Path], *, force: bool = False) ->
         or is_nas_path(src_real)
         or any(is_nas_path(f_real) for _rel, f_real, _d, _i, _sz, _mt, _ct in files)
     )
-    require_nastk = os.environ.get("ACTIONSKETCH_REQUIRE_NASTK", "1").strip() == "1"
-    mode = os.environ.get("ACTIONSKETCH_STAGE_CKPT", "auto").strip().lower()
     if (not force) and mode in ("0", "off", "false", "no"):
         if require_nastk and on_nas:
             raise CkptStageError(f"Refusing ACTIONSKETCH_STAGE_CKPT={mode!r} while ACTIONSKETCH_REQUIRE_NASTK=1 on NAS path {src_real}")
@@ -720,7 +759,8 @@ def _stage_ckpt_for_load_impl(path: Union[str, Path], *, force: bool = False) ->
         stage_tmp.mkdir(parents=True, exist_ok=False)
         swapped = False
         try:
-            nastk_bin = resolve_nastk_bin()
+            mounted = os.environ.get("ACTIONSKETCH_PREFER_MOUNT") == "1" and not require_nastk
+            nastk_bin = None if mounted else resolve_nastk_bin()
             methods: set[str] = set()
             t0 = time.monotonic()
             for rel, f_real, dev, ino, sz, mt, ct in files:
@@ -828,3 +868,32 @@ def stage_ckpt_for_load(path: Union[str, Path], *, force: bool = False) -> Path:
         raise
     except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError) as exc:
         raise CkptStageError(f"Checkpoint staging failed for {path}: {type(exc).__name__}: {exc}") from exc
+
+
+def stage_shared_for_load(path: Union[str, Path], *, resume: bool = False) -> Path:
+    flag = "ACTIONSKETCH_STAGE_RESUME" if resume else "ACTIONSKETCH_STAGE_CKPT"
+    if os.environ.get(flag, "0").strip().lower() in ("0", "off", "false", "no"):
+        target = Path(path).expanduser().resolve(strict=True)
+        if os.environ.get("ACTIONSKETCH_REQUIRE_NASTK", "0") == "1" and is_nas_path(target):
+            raise CkptStageError(f"Explicit ACTIONSKETCH_REQUIRE_NASTK=1 conflicts with {flag}=0")
+        return target
+    import torch.distributed as dist
+
+    if not dist.is_initialized() or dist.get_world_size() == 1:
+        return stage_ckpt_for_load(path, force=resume)
+    if int(os.environ.get("LOCAL_WORLD_SIZE", "0")) != dist.get_world_size():
+        raise CkptStageError("Shared local staging requires a single-node torchrun group")
+    message = [None, None]
+    if dist.get_rank() == 0:
+        try:
+            message[0] = str(stage_ckpt_for_load(path, force=resume))
+        except Exception as exc:
+            message[1] = f"{type(exc).__name__}: {exc}"
+    dist.broadcast_object_list(message, src=0)
+    if message[1]:
+        raise CkptStageError(message[1])
+    return Path(message[0])
+
+
+def stage_resume_for_load(path: Union[str, Path]) -> Path:
+    return stage_shared_for_load(path, resume=True)

@@ -508,7 +508,7 @@ def encode_state22_fp64_to_fp32(
         return out.to(dtype=torch.float32).contiguous()
 
 
-class OptionalWandbLogger:
+class _DirectTracker:
 
     def __init__(
         self,
@@ -681,6 +681,17 @@ class OptionalWandbLogger:
             pass
         self._run = None
         self._backend = None
+
+
+def OptionalWandbLogger(**options):
+    import os
+
+    if (options.get("enabled", True) and os.environ.get("SWANLAB_ASYNC") == "1"
+            and os.environ.get("SWANLAB_MODE", "").strip().lower() in ("online", "cloud")):
+        from baselines.scripts.async_tracking import AsyncTracker
+
+        return AsyncTracker(_DirectTracker, options)
+    return _DirectTracker(**options)
 
 
 OptionalSwanLabLogger = OptionalWandbLogger
