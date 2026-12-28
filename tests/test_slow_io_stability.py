@@ -365,9 +365,8 @@ def test_training_receipt_uses_cancel_fence_and_cleans_temp(slow, monkeypatch, t
 
 @pytest.mark.parametrize("source_ok, required", [(True, False), (False, False), (True, True)])
 def test_same_size_bad_stage_can_only_recover_from_verified_source(slow, tmp_path, monkeypatch, source_ok, required):
-    spec = importlib.util.spec_from_file_location("local_stage_test", SOURCE.with_name("ckpt_io.py"))
-    stage = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(stage)
+    from baselines.ref_baselines import ckpt_io as stage
+
     fake_nas = tmp_path / "source"
     source = fake_nas / ".resume-good"
     _export_slot(source)

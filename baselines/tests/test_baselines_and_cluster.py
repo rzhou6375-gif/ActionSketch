@@ -518,15 +518,15 @@ def test_stage_nas_link_and_single_copy(tmp_path, monkeypatch):
     monkeypatch.setattr(ckpt_io, "resolve_nastk_bin", lambda: "nastk")
     copies = []
 
-    def cp(args, **kwargs):
+    def cp(args, timeout_s, stop):
         assert args[:2] == ["nastk", "cp"]
         assert Path(args[2]) == payload.resolve() and Path(args[3]).is_absolute()
         copies.append(args)
         assert Path(args[3]).is_dir()
         shutil.copy(*args[2:])
-        return subprocess.CompletedProcess(args, 0)
+        return 0
 
-    monkeypatch.setattr(ckpt_io.subprocess, "run", cp)
+    monkeypatch.setattr(ckpt_io, "_run_nastk_copy", cp)
     assert ckpt_io.is_nas_path(src / "linked")
     assert not ckpt_io.is_nas_path(tmp_path / "nas2")
     with ThreadPoolExecutor(3) as pool:
@@ -558,7 +558,7 @@ def test_checkpoint_transport_failure_is_distinct(tmp_path, monkeypatch):
         ckpt_io.stage_ckpt_for_load(source)
     monkeypatch.setattr(ckpt_io, "resolve_nastk_bin", lambda: "nastk")
     monkeypatch.setattr(ckpt_io.time, "sleep", lambda seconds: None)
-    monkeypatch.setattr(ckpt_io.subprocess, "run", lambda *a, **kw: SimpleNamespace(returncode=1))
+    monkeypatch.setattr(ckpt_io, "_run_nastk_copy", lambda *a, **kw: 1)
     with pytest.raises(ckpt_io.CkptStageError, match="3 attempts"):
         ckpt_io.stage_ckpt_for_load(source)
     assert not list(tmp_path.rglob("*.ready.json"))

@@ -15,6 +15,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
 
+from baselines.ref_baselines.nastk import run_nastk_copy
+
 DEFAULT_NAS_PREFIXES: Tuple[str, ...] = ("/mnt/bn/",)
 DEFAULT_LOCAL_CKPT_DIR = "/tmp/actionsketch_ckpt_cache"
 DEFAULT_LOCAL_CKPT_MAX_GB = 250.0
@@ -516,19 +518,15 @@ def _copy_one_file(
                 if _stat_sig(src_real) != expected_sig:
                     raise CkptStageError(f"Source checkpoint file mutated before nastk cp: {src_real}")
                 try:
-                    proc = subprocess.run(
-                        [nastk_bin, "cp", str(src_real), str(tmp_dir) + os.sep],
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                        timeout=timeout_s,
+                    returncode = run_nastk_copy(
+                        [nastk_bin, "cp", str(src_real), str(tmp_dir) + os.sep], timeout_s
                     )
                 except (OSError, subprocess.TimeoutExpired) as exc:
                     last_err = f"{type(exc).__name__}: {exc}"
                     if attempt < 3:
                         time.sleep(float(attempt) * 1.5)
                     continue
-                if proc.returncode == 0:
+                if returncode == 0:
                     if tmp_target.is_file() and not tmp_target.is_symlink() and tmp_target.stat().st_size == expected_size:
                         if _stat_sig(src_real) != expected_sig:
                             raise CkptStageError(f"Source checkpoint file mutated during nastk cp: {src_real}")
@@ -539,10 +537,7 @@ def _copy_one_file(
                         f"expected={expected_size}, target={tmp_target}"
                     )
                 else:
-                    last_err = (
-                        f"rc={proc.returncode} stderr={(proc.stderr or '').strip()[:400]} "
-                        f"stdout={(proc.stdout or '').strip()[:200]}"
-                    )
+                    last_err = f"rc={returncode}"
                 if attempt < 3:
                     time.sleep(float(attempt) * 1.5)
             raise CkptStageError(

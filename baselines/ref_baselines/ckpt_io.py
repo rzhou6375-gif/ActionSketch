@@ -12,10 +12,12 @@ import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from typing import Any, Dict, Iterator, List, Optional, Tuple, Union
+
+from .nastk import run_nastk_copy as _run_nastk_copy
 
 DEFAULT_NAS_PREFIXES: Tuple[str, ...] = ("/mnt/bn/",)
 DEFAULT_LOCAL_CKPT_DIR = (
@@ -424,67 +426,6 @@ def _stat_sig(p: Path) -> Tuple[int, int, int, int, int]:
     return (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns), int(st.st_ctime_ns))
 
 
-def _report_nastk_stderr(stderr) -> None:
-    stderr.seek(0)
-    excerpt = stderr.read(200).lower()
-    if not excerpt.strip():
-        return
-    reasons = (
-        "absolute path", "relative path", "invalid path", "invalid argument", "permission denied",
-        "access denied", "not authorized", "unauthorized", "authentication failed", "forbidden",
-        "no such file or directory", "not found", "file exists", "no space left on device",
-        "operation not supported", "function not implemented", "input/output error",
-        "i/o error", "connection refused", "connection reset", "network unreachable",
-        "timed out", "timeout", "deadline exceeded", "service unavailable",
-    )
-    matched = [reason for reason in reasons if reason.encode("ascii") in excerpt]
-    detail = ", ".join(matched) if matched else "[redacted]"
-    print(f"[WARN] nastk cp stderr: {detail}", file=sys.stderr, flush=True)
-
-
-def _run_nastk_copy(args: List[str], timeout_s: float, stop) -> int:
-    with tempfile.TemporaryFile() as stderr:
-        try:
-            if stop is None:
-                returncode = subprocess.run(
-                    args, stdout=subprocess.DEVNULL, stderr=stderr, timeout=timeout_s,
-                ).returncode
-            else:
-                returncode = _wait_nastk_copy(args, timeout_s, stop, stderr)
-        except (OSError, subprocess.TimeoutExpired, CkptStageError):
-            _report_nastk_stderr(stderr)
-            raise
-        if returncode:
-            _report_nastk_stderr(stderr)
-        return returncode
-
-
-def _wait_nastk_copy(args: List[str], timeout_s: float, stop, stderr) -> int:
-    _check_stop(stop)
-    proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=stderr)
-    deadline = time.monotonic() + timeout_s
-    try:
-        while True:
-            _check_stop(stop)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise subprocess.TimeoutExpired(args, timeout_s)
-            try:
-                return proc.wait(timeout=min(0.25, remaining))
-            except subprocess.TimeoutExpired:
-                continue
-            except OSError as exc:
-                raise CkptStageError("Could not wait for the nastk copy process") from exc
-    finally:
-        if proc.returncode is None:
-            try:
-                proc.kill()
-                proc.wait(timeout=2.0)
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                _check_stop(stop)
-                raise CkptStageError("Could not stop the nastk copy process") from exc
-
-
 def _copy_one_file(
     src_real: Path,
     dst_file: Path,
@@ -802,6 +743,8 @@ def _stage(path: Union[str, Path], *, force: bool = False, prepare_resume: bool 
             if workers_value not in ("", "1", "2"):
                 raise CkptStageError("AS_BASELINE_RESUME_STAGE_COPY_WORKERS must be 1 or 2")
             workers = int(workers_value) if workers_value else (2 if total_bytes >= 32 << 30 else 1)
+        elif on_nas and not rebuild_rejected and sum(Path(f[0]).suffix == ".safetensors" for f in files) > 1:
+            workers = 2
         if rebuild_rejected and (
             target_dir.is_symlink()
             or (target_dir.exists() and (not target_dir.is_dir() or target_dir.resolve(strict=True) != target_dir))
@@ -821,17 +764,18 @@ def _stage(path: Union[str, Path], *, force: bool = False, prepare_resume: bool 
             target_dir.mkdir(parents=True, exist_ok=False)
             _evict_lru_if_needed(cache_root, total_bytes, active_key=key)
             nastk_bin = resolve_nastk_bin()
-            optional_nastk = stop is not None and not require_nastk and nastk_bin is not None
-            nastk_lock = Lock()
+            nastk_failed = Event()
+            # Preserve the single optional transport probe for prepared resume slots.
+            resume_probe = Lock() if prepare_resume and stop is not None and not require_nastk else None
             t0 = time.monotonic()
 
             def copy_file(item):
-                nonlocal nastk_bin
                 index, (rel, f_real, dev, ino, sz, mt, ct) = item
                 dst_f = target_dir / rel
                 nas = is_nas_path(f_real)
                 # Startup of the transfer tool costs more than reading model metadata.
-                use_nastk = nas and (require_nastk or dst_f.suffix not in {".json", ".txt", ".md", ".jinja"})
+                metadata = dst_f.suffix in {".json", ".txt", ".md", ".jinja"} or dst_f.name == ".gitattributes"
+                use_nastk = nas and (require_nastk or not metadata)
                 expected_sig = (dev, ino, sz, mt, ct)
                 tag = f"[CKPT_STAGE][PROGRESS] key={key} file={index}/{len(files)} bytes={sz}"
                 copy_start = time.monotonic()
@@ -840,18 +784,17 @@ def _stage(path: Union[str, Path], *, force: bool = False, prepare_resume: bool 
                 try:
                     options = {"stop": stop} if stop is not None else {}
                     method = None
-                    if optional_nastk and use_nastk:
-                        with nastk_lock:
-                            if nastk_bin is not None:
+                    if use_nastk and nastk_bin is not None:
+                        with resume_probe if resume_probe is not None else nullcontext():
+                            if not nastk_failed.is_set():
                                 try:
                                     method = _copy_one_file(f_real, dst_f, expected_sig, nastk_bin, **options)
                                 except _NastkTransferError:
                                     _check_stop(stop)
-                                    nastk_bin = None
+                                    nastk_failed.set()
                                     print(f"[WARN] {tag} nastk failed, continuing via mounted filesystem", flush=True)
                     if method is None:
-                        file_bin = nastk_bin if use_nastk and not optional_nastk else None
-                        method = _copy_one_file(f_real, dst_f, expected_sig, file_bin, **options)
+                        method = _copy_one_file(f_real, dst_f, expected_sig, None, **options)
                     _check_stop(stop)
                 except (CkptStageError, OSError, ValueError, subprocess.SubprocessError) as exc:
                     if report_copy:
