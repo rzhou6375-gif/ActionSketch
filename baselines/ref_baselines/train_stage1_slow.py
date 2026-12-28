@@ -1684,6 +1684,7 @@ def save_resume(accelerator, out_dir, meta, *, no_deepspeed: bool = False, verif
 
 
 def main() -> None:
+    launch_start = time.perf_counter()
     from scripts.cluster import job_fence
 
     enforce_strict_fp32_no_tf32()
@@ -1941,6 +1942,7 @@ def main() -> None:
     ckpt_dir = out_dir / "checkpoints"
     discovery_payload = [None, None, False]
     if accelerator.is_main_process:
+        print(f"[PERF] phase=discover_resume elapsed_s={time.perf_counter() - launch_start:.2f}", flush=True)
         try:
             if _retry_resume_read((out_dir / "TRAINING_COMPLETE.json").exists):
                 discovery_payload[2] = True
@@ -1968,6 +1970,8 @@ def main() -> None:
         raise RuntimeError(discovery_payload[1])
     if args.resume_from_state_dir is None and discovery_payload[0] is not None:
         args.resume_from_state_dir = str(discovery_payload[0])
+    if accelerator.is_main_process:
+        print(f"[PERF] phase=build_model resume={int(bool(args.resume_from_state_dir))} elapsed_s={time.perf_counter() - launch_start:.2f}", flush=True)
     qwen_groot = build_framework(cfg)
     enforce_strict_fp32_no_tf32()
     vlact_audit = None
@@ -2159,6 +2163,8 @@ def main() -> None:
         scheduler_specific_kwargs=sched_kw,
     )
     model, optimizer = accelerator.prepare(model, optimizer)
+    if accelerator.is_main_process:
+        print(f"[PERF] phase=model_ready elapsed_s={time.perf_counter() - launch_start:.2f}", flush=True)
     accelerator.register_for_checkpointing(lr_scheduler)
     enforce_strict_fp32_no_tf32()
     allow_tf32_cfg = False
@@ -2374,10 +2380,21 @@ def main() -> None:
     model.train()
     t_start = time.perf_counter()
     start_succ_steps = successful_steps
+    window_start = t_start
+    window_step = start_succ_steps
+    data_wait = 0.0
+    save_time = 0.0
+    last_log_s = 0.0
+    first_batch = True
+    if accelerator.is_main_process:
+        print(f"[PERF] phase=loader step={successful_steps} elapsed_s={t_start - launch_start:.2f}", flush=True)
     running_loss = 0.0
     n_loss = 0
     _jsonl_pending: List[str] = []
+    iter_start = time.perf_counter()
     data_iter = iter(loader)
+    if accelerator.is_main_process:
+        print(f"[PERF] phase=iterator_ready init_s={time.perf_counter() - iter_start:.2f}", flush=True)
     if post_resume_rng_snapshot is not None:
         _restore_rng_state(post_resume_rng_snapshot)
 
@@ -2392,7 +2409,12 @@ def main() -> None:
     consecutive_skips = 0
     try:
         while successful_steps < stop_at_step:
+            fetch_start = time.perf_counter()
             batch = _next_batch()
+            data_wait += time.perf_counter() - fetch_start
+            if first_batch and accelerator.is_main_process:
+                print(f"[PERF] phase=first_batch fetch_s={data_wait:.3f} elapsed_s={time.perf_counter() - launch_start:.2f}", flush=True)
+            first_batch = False
             with accelerator.accumulate(model):
                 out = model(batch)
                 loss = out["action_loss"]
@@ -2434,12 +2456,14 @@ def main() -> None:
                     res_gb = (
                         float(torch.cuda.max_memory_reserved()) / 1024.0**3 if torch.cuda.is_available() else 0.0
                     )
+                    max_fetch = data_wait
                     if dist.is_initialized() and torch.cuda.is_available():
-                        mem_t = torch.tensor([alloc_gb, res_gb], device=accelerator.device, dtype=torch.float32)
+                        mem_t = torch.tensor([alloc_gb, res_gb, data_wait], device=accelerator.device, dtype=torch.float32)
                         dist.all_reduce(mem_t, op=dist.ReduceOp.MAX)
-                        alloc_gb, res_gb = (float(mem_t[0].item()), float(mem_t[1].item()))
+                        alloc_gb, res_gb, max_fetch = mem_t.tolist()
                     if accelerator.is_main_process:
-                        elapsed = time.perf_counter() - t_start
+                        now = time.perf_counter()
+                        elapsed = now - t_start
                         s_per_step = elapsed / max(successful_steps - start_succ_steps, 1)
                         lrs = lr_scheduler.get_last_lr()
                         lr_by_name = {
@@ -2481,15 +2505,29 @@ def main() -> None:
                             "max_mem_alloc_gib": round(alloc_gb, 2),
                             "max_mem_res_gib": round(res_gb, 2),
                             "sec_per_step": round(s_per_step, 3),
+                            "window_sec_per_step": round((now - window_start) / (successful_steps - window_step), 4),
+                            "window_steps": successful_steps - window_step,
+                            "window_rank0_fetch_s": round(data_wait, 4),
+                            "window_max_rank_fetch_s": round(max_fetch, 4),
+                            "window_resume_save_s": round(save_time, 4),
+                            "previous_log_s": round(last_log_s, 4),
                         }
+                        window_start = now
+                        window_step = successful_steps
+                        log_start = time.perf_counter()
                         print(f"[Stage-1] {json.dumps(rec)}", flush=True)
                         _append_jsonl_resilient(out_dir / "train_log.jsonl", rec, _jsonl_pending)
                         wb.log(rec, step=successful_steps)
+                        last_log_s = time.perf_counter() - log_start
+                    data_wait = save_time = 0.0
                     running_loss = 0.0
                     n_loss = 0
                 if successful_steps < max_steps and (
                     successful_steps % args.resume_save_every_steps == 0 or successful_steps == stop_at_step
                 ):
+                    save_start = time.perf_counter()
+                    if accelerator.is_main_process:
+                        print(f"[PERF] phase=resume_save_start step={successful_steps}", flush=True)
                     save_resume(
                         accelerator,
                         out_dir,
@@ -2502,7 +2540,14 @@ def main() -> None:
                         no_deepspeed=bool(args.no_deepspeed),
                         verify_payloads=True,
                     )
+                    save_elapsed = time.perf_counter() - save_start
+                    save_time += save_elapsed
+                    if accelerator.is_main_process:
+                        print(f"[PERF] phase=resume_save_done step={successful_steps} save_s={save_elapsed:.2f}", flush=True)
                 if successful_steps == max_steps:
+                    final_start = time.perf_counter()
+                    if accelerator.is_main_process:
+                        print(f"[PERF] phase=final_save_start step={successful_steps}", flush=True)
                     accelerator.wait_for_everyone()
                     live_lrs = [float(g["lr"]) for g in optimizer.param_groups]
                     sched_lrs = [float(x) for x in lr_scheduler.get_last_lr()]
@@ -2561,6 +2606,7 @@ def main() -> None:
                         tmp_ckpt = ckpt_dir / f".{ckpt_path.name}.{run_attempt_uuid}.tmp"
                         torch.save({**base_meta, "model_state_dict": clean_sd}, tmp_ckpt)
                         durable_replace(tmp_ckpt, ckpt_path)
+                        print(f"[PERF] phase=final_saved save_s={time.perf_counter() - final_start:.2f}", flush=True)
                     accelerator.wait_for_everyone()
     finally:
         wb.finish()

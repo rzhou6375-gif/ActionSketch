@@ -2829,7 +2829,10 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
     if recipes_ready is not None:
         recipes_ready.set()
     if not args.eval_deferred:
+        head_start = time.monotonic()
+        print(f"[PERF] phase=heads jobs={len(heads)}", flush=True)
         queue.run("heads", heads, outputs=lambda key: [root / "init" / (key + ".pt")])
+        print(f"[PERF] phase=heads_ready duration_s={time.monotonic() - head_start:.2f}", flush=True)
     if args.smoke:
         queue.run("smoke", {t: partial(smoke_task, r, sync) for t, r in recipes.items()})
         write_json(root / "summary.json", dict(smoke_run=True, tasks=list(recipes), pool="smoke"))
@@ -2926,6 +2929,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
                 )
             if wave1_items:
                 wave1_items.sort(key=lambda tup: (tup[0], tup[1]))
+                print(f"[PERF] phase=slow_queue jobs={len(wave1_items)}", flush=True)
                 queue.run_mixed([tup[2] for tup in wave1_items])
         else:
             for width in (8, 4, 2):
@@ -3129,18 +3133,18 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
             need_m42_stage or (not _stage_jobs_verified_fast("kitchen_post_train", post_jobs, post_in_digests))
         )
 
-        stage2a_items = []
+        stage2_items = []
         if need_m42_stage or need_post_stage:
-            stage2a_items.append(
+            stage2_items.append(
                 MixedJob(stage="kitchen_caches", key="motion_42", action=_build_m42_cache_fast, width=1, refresh=True)
             )
         if need_cmd_stage:
-            stage2a_items.append(
+            stage2_items.append(
                 MixedJob(stage="kitchen_caches", key="cmd_42", action=_build_cmd_cache_fast, width=1, refresh=True)
             )
         if args.include_offline_calib_ablation:
             for robot, group in groups.items():
-                stage2a_items.append(
+                stage2_items.append(
                     MixedJob(
                         stage="spindle_offline",
                         key=robot,
@@ -3151,7 +3155,7 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
                     )
                 )
         for t_mg, r_mg in sorted(mg_recipes.items(), key=lambda kv: -kv[1].steps):
-            stage2a_items.append(
+            stage2_items.append(
                 MixedJob(
                     stage="benchmark_train",
                     key=t_mg,
@@ -3161,52 +3165,52 @@ def run_experiment(args, recipes, queue, sync, data, recipes_ready=None, verifie
                     inputs_digest=(lambda r_cur=r_mg: _mg12_train_inputs_digest(root, r_cur, portfolio)),
                 )
             )
-        if stage2a_items:
-            queue.run_mixed(stage2a_items)
-
-        if need_cmd_stage or need_m42_stage or need_post_stage:
-            stage2b_items = []
-            if need_cmd_stage:
-                for k_c in ("a2c2", "cmd_fresh", "cmd_stale_trained"):
-                    stage2b_items.append(
-                        MixedJob(
-                            stage="kitchen_train",
-                            key=k_c,
-                            action=cmd_train_jobs[k_c],
-                            width=1,
-                            inputs_digest=cmd_in_digests[k_c],
-                        )
+        if need_cmd_stage:
+            for k_c in ("a2c2", "cmd_fresh", "cmd_stale_trained"):
+                stage2_items.append(
+                    MixedJob(
+                        stage="kitchen_train",
+                        key=k_c,
+                        action=cmd_train_jobs[k_c],
+                        width=1,
+                        inputs_digest=cmd_in_digests[k_c],
+                        deps=(("kitchen_caches", "cmd_42"),),
                     )
+                )
+        motion_cache_deps = (("kitchen_caches", "motion_42"),)
+        if need_m42_stage:
+            for k_m, fn_m in m42_jobs.items():
+                stage2_items.append(
+                    MixedJob(
+                        stage="kitchen_train",
+                        key=k_m,
+                        action=fn_m,
+                        width=1,
+                        inputs_digest=m42_in_digests[k_m],
+                        deps=motion_cache_deps,
+                    )
+                )
+        if need_post_stage:
+            post_deps = motion_cache_deps
             if need_m42_stage:
-                for k_m, fn_m in m42_jobs.items():
-                    stage2b_items.append(
-                        MixedJob(
-                            stage="kitchen_train",
-                            key=k_m,
-                            action=fn_m,
-                            width=1,
-                            inputs_digest=m42_in_digests[k_m],
-                        )
+                post_deps += (("kitchen_train", f"cand_{primary_cand}"),)
+            for k_p, fn_p in post_jobs.items():
+                stage2_items.append(
+                    MixedJob(
+                        stage="kitchen_post_train",
+                        key=k_p,
+                        action=fn_p,
+                        width=1,
+                        inputs_digest=post_in_digests[k_p],
+                        deps=post_deps,
                     )
-            if need_post_stage:
-                post_deps = (("kitchen_train", f"cand_{primary_cand}"),) if need_m42_stage else ()
-                for k_p, fn_p in post_jobs.items():
-                    stage2b_items.append(
-                        MixedJob(
-                            stage="kitchen_post_train",
-                            key=k_p,
-                            action=fn_p,
-                            width=1,
-                            inputs_digest=post_in_digests[k_p],
-                            deps=post_deps,
-                        )
-                    )
-            if stage2b_items:
-                queue.run_mixed(stage2b_items)
-            if need_post_stage and sync.primary and hasattr(sync, "send_many"):
-                rc_diags = [p for p in (r_rc.out / "qfixed.json", r_rc.out / "diag_parity.json") if p.is_file()]
-                if rc_diags:
-                    sync.send_many(rc_diags)
+                )
+        if stage2_items:
+            queue.run_mixed(stage2_items)
+        if need_post_stage and sync.primary and hasattr(sync, "send_many"):
+            rc_diags = [p for p in (r_rc.out / "qfixed.json", r_rc.out / "diag_parity.json") if p.is_file()]
+            if rc_diags:
+                sync.send_many(rc_diags)
         if sync.primary:
             with queue.rank_lease.fence() if queue.rank_lease else contextlib.nullcontext():
                 cleanup_features(r_rc, "cmd", 42)
@@ -4783,6 +4787,12 @@ def main(argv=None):
     finished = threading.Event()
     lock = control / ("primary.claim" if primary else f"helper_{rank}.claim")
     cur_launch_mode = "train_only" if args.train_only else ("eval_deferred" if args.eval_deferred else "full")
+    startup_start = time.monotonic()
+
+    def startup_phase(phase):
+        print(f"[PERF] rank={rank} phase={phase} elapsed_s={time.monotonic() - startup_start:.2f}", flush=True)
+
+    startup_phase("rank_claim")
     if _wait_for_stale_rank_lock(
         control, lock, primary=primary, rank=rank, contract_sha=base_contract_sha, launch_mode=cur_launch_mode
     ) == "done":
@@ -4867,12 +4877,14 @@ def main(argv=None):
             prov_sha = ""
             total_nodes = args.gpus // len(queue.ids)
             if primary:
+                startup_phase("assets")
                 sync.preflight_verify()
                 if sync.enabled:
                     reporter = threading.Thread(target=heartbeat, args=(queue, sync, finished, prune), daemon=True)
                     reporter.start()
                 queue.run("assets", {"download": lambda run: run(download)}, refresh=True,
                           outputs=lambda _: [contract_path])
+                startup_phase("assets_ready")
                 if will_assemble_packs and not _all_packs_prematerialized(recipes, eval_deferred=False):
                     asm_args = [
                         "--archive-root",
@@ -4901,6 +4913,7 @@ def main(argv=None):
                     packs_prematerialized = _all_packs_prematerialized(recipes, eval_deferred=False)
                 raw = resolve_raw_dir(data)
                 allow_missing_rcpt = args.offline_assets and (os.environ.get("STRICT_MODEL_RECEIPT", "0").strip() != "1")
+                startup_phase("primary_provenance")
                 prov = build_assets_provenance(
                     data,
                     raw,
@@ -4927,6 +4940,7 @@ def main(argv=None):
                     prov = _merge_and_check_provenance(old_prov, prov)
                 write_json(prov_path, prov, lease=acquired)
                 prov_sha = _contract_provenance_sha(prov)
+            startup_phase("generation_barrier")
             barrier_launch = generation_barrier(
                 queue,
                 rank,
@@ -4939,6 +4953,7 @@ def main(argv=None):
                 eval_non_primary_pool=str(args.eval_non_primary_pool),
             )
             verified_launch = launch_doc if primary else barrier_launch
+            startup_phase("node_verification")
             if not packs_prematerialized and (args.train_only or args.eval_deferred):
                 packs_prematerialized = _all_packs_prematerialized(recipes, eval_deferred=args.eval_deferred)
             raw = resolve_raw_dir(data)
@@ -5152,6 +5167,7 @@ def main(argv=None):
                     lease=acquired,
                 )
             queue.contract_sha = hashlib.sha256(f"{base_contract_sha}:{prov_sha}".encode()).hexdigest()
+            startup_phase("cluster_verified")
             watcher = threading.Thread(
                 target=watch_cancellation,
                 args=(queue, finished),

@@ -191,19 +191,17 @@ def compute_module_state_sha256(module: nn.Module) -> str:
         h.update(k.encode("utf-8"))
         h.update(str(tuple(t.shape)).encode("utf-8"))
         h.update(str(t.dtype).encode("utf-8"))
-        raw_u8 = t.reshape(-1).view(torch.uint8) if t.numel() > 0 else torch.empty((0,), dtype=torch.uint8)
-        h.update(raw_u8.numpy().tobytes())
+        raw_u8 = t.as_strided((t.numel(),), (1,)).view(torch.uint8)
+        h.update(memoryview(raw_u8.numpy()))
     return h.hexdigest()
 
 
 def _compute_file_sha256(path: str, chunk_mb: int = 8) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
-        while True:
-            buf = f.read(chunk_mb * 1024 * 1024)
-            if not buf:
-                break
-            h.update(buf)
+        buf = memoryview(bytearray(chunk_mb * 1024 * 1024))
+        while n := f.readinto(buf):
+            h.update(buf[:n])
     return h.hexdigest()
 
 
@@ -679,8 +677,8 @@ class QwenGR00TSlowPolicy(nn.Module):
         device = last_hidden.device
         backbone_attn_mask = qwen_inputs.get("attention_mask", None)
         rep = int(self.base.config.framework.action_model.get("repeated_diffusion_steps", 8))
-        actions_t = torch.from_numpy(actions_np).to(device=device, dtype=torch.float32)
-        state_t = torch.from_numpy(state_np).to(device=device, dtype=torch.float32)
+        actions_t = torch.from_numpy(actions_np).to(device=device, dtype=torch.float32, non_blocking=True)
+        state_t = torch.from_numpy(state_np).to(device=device, dtype=torch.float32, non_blocking=True)
         actions_rep = actions_t.repeat(rep, 1, 1)
         state_rep = state_t.repeat(rep, 1, 1)
         hidden_rep = last_hidden.repeat(rep, 1, 1)
@@ -691,15 +689,15 @@ class QwenGR00TSlowPolicy(nn.Module):
         if "action_valid_mask" in examples[0]:
             vm_np = np.asarray([ex["action_valid_mask"] for ex in examples], dtype=np.float32)
             assert vm_np.shape == (B, self.expected_action_horizon)
-            valid_mask_rep = torch.from_numpy(vm_np).to(device=device).repeat(rep, 1)
+            valid_mask_rep = torch.from_numpy(vm_np).to(device=device, non_blocking=True).repeat(rep, 1)
         sample_w_rep = None
         if "csdw_weight_chunk" in examples[0]:
             sw_np = np.asarray([ex["csdw_weight_chunk"] for ex in examples], dtype=np.float32)
             assert sw_np.shape == (B, self.expected_action_horizon)
-            sample_w_rep = torch.from_numpy(sw_np).to(device=device).repeat(rep, 1)
+            sample_w_rep = torch.from_numpy(sw_np).to(device=device, non_blocking=True).repeat(rep, 1)
         elif "csdw_weight" in examples[0]:
             sw_np = np.asarray([ex["csdw_weight"] for ex in examples], dtype=np.float32)
-            sample_w_rep = torch.from_numpy(sw_np).to(device=device).repeat(rep)
+            sample_w_rep = torch.from_numpy(sw_np).to(device=device, non_blocking=True).repeat(rep)
         action_loss = compute_shared_fm_loss(
             action_model=self.base.action_model,
             vl_embs=hidden_rep,

@@ -23,20 +23,36 @@ _SHA256_LOCK = threading.Lock()
 _SHA256_MEMO_MIN_BYTES = 64 << 20
 
 
+def _asset_identity(st):
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
 def sha256_file(path):
     p = Path(path)
     st = p.stat()
     cache_key = None
-    if st.st_size >= _SHA256_MEMO_MIN_BYTES:
-        cache_key = (os.path.realpath(str(p)), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-        with _SHA256_LOCK:
-            cached = _SHA256_CACHE.get(cache_key)
-        if cached is not None:
-            return cached
+    cached = None
     digest = hashlib.sha256()
     with p.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(8 << 20), b""):
-            digest.update(chunk)
+        if st.st_size >= _SHA256_MEMO_MIN_BYTES:
+            opened = _asset_identity(os.fstat(stream.fileno()))
+            if opened[:4] != _asset_identity(st)[:4]:
+                raise OSError(f"Asset changed before verification: {p.name}")
+            cache_key = (os.path.realpath(str(p)), opened)
+            with _SHA256_LOCK:
+                cached = _SHA256_CACHE.get(cache_key)
+        if cached is None:
+            buf = memoryview(bytearray(min(8 << 20, max(4096, st.st_size))))
+            while n := stream.readinto(buf):
+                digest.update(buf[:n])
+        if cache_key is not None and (
+            _asset_identity(os.fstat(stream.fileno())) != cache_key[1]
+            or _asset_identity(p.stat()) != _asset_identity(st)
+            or os.path.realpath(str(p)) != cache_key[0]
+        ):
+            raise OSError(f"Asset changed during verification: {p.name}")
+        if cached is not None:
+            return cached
     hex_val = digest.hexdigest()
     if cache_key is not None:
         with _SHA256_LOCK:
@@ -671,20 +687,26 @@ def build_assets_provenance(data_dir, raw_dir, *, skip_rua=True, strict=True, sk
             raise FileNotFoundError(manifest_p)
         else:
             raw_manifest_sha = ""
-    vlact_p = data / VLACT
-    if vlact_p.is_file():
-        vlact_sha = sha256_file(vlact_p)
-    elif strict:
-        raise FileNotFoundError(vlact_p)
-    else:
-        vlact_sha = ""
-    resnet_p = data / RESNET
-    if resnet_p.is_file():
-        resnet_sha = sha256_file(resnet_p)
-    elif strict:
-        raise FileNotFoundError(resnet_p)
-    else:
-        resnet_sha = ""
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        weights = []
+        for path in (data / VLACT, data / RESNET):
+            if path.is_file():
+                weights.append(pool.submit(sha256_file, path))
+            elif strict:
+                raise FileNotFoundError(path)
+            else:
+                weights.append(None)
+        models_prov = _model_provenance(data, skip_rua, strict, allow_missing_receipt, pool)
+        vlact_sha, resnet_sha = (job.result() if job is not None else "" for job in weights)
+    return {
+        "raw_manifest_sha256": raw_manifest_sha,
+        "vlact_sha256": vlact_sha,
+        "resnet_sha256": resnet_sha,
+        "models": models_prov,
+    }
+
+
+def _model_provenance(data, skip_rua, strict, allow_missing_receipt, pool):
     models_spec = [("Qwen/" + QWEN, data / QWEN)]
     if not skip_rua:
         models_spec.append(("Haodong082399/" + RUA, data / RUA))
@@ -699,8 +721,7 @@ def build_assets_provenance(data_dir, raw_dir, *, skip_rua=True, strict=True, sk
                 if p.is_file() and p.suffix in {".json", ".txt", ".model", ".jinja"} and p != in_dir_receipt
             }
             sorted_names = sorted(names)
-            with ThreadPoolExecutor(max_workers=4) as ex:
-                files = dict(zip(sorted_names, ex.map(lambda n: sha256_file(folder / n), sorted_names)))
+            files = dict(zip(sorted_names, pool.map(sha256_file, (folder / n for n in sorted_names))))
             revision = ""
             if receipt is not None:
                 saved = json.loads(receipt.read_text(encoding="utf-8"))
@@ -728,12 +749,7 @@ def build_assets_provenance(data_dir, raw_dir, *, skip_rua=True, strict=True, sk
             raise FileNotFoundError(folder / "config.json")
         else:
             models_prov[repo] = {"repo": repo, "revision": "", "files_sha256": ""}
-    return {
-        "raw_manifest_sha256": raw_manifest_sha,
-        "vlact_sha256": vlact_sha,
-        "resnet_sha256": resnet_sha,
-        "models": models_prov,
-    }
+    return models_prov
 
 
 def _model_ready_local(folder, repo, revision):
