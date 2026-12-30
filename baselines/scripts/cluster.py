@@ -1665,11 +1665,16 @@ def _command_options(args):
             yield flag, token
 
 
-def _prepare_command_checkpoints(command, env, cancelled, stack):
+def _checkpoint_staging_enabled(env):
     require_nastk = env.get("AS_BASELINE_REQUIRE_NASTK", "0").strip() == "1"
     stage_mode = env.get("AS_BASELINE_STAGE_CKPT", "auto" if require_nastk else "0").strip().lower()
-    if stage_mode in ("0", "off", "false", "no"):
+    return stage_mode not in ("0", "off", "false", "no")
+
+
+def _prepare_command_checkpoints(command, env, cancelled, stack):
+    if not _checkpoint_staging_enabled(env):
         return env
+    require_nastk = env.get("AS_BASELINE_REQUIRE_NASTK", "0").strip() == "1"
     options = tuple(_command_options(command.args))
     if command.module.endswith(".spindle") and ("--offline_pack_only", "") in options:
         return env
@@ -1680,6 +1685,11 @@ def _prepare_command_checkpoints(command, env, cancelled, stack):
 
     from ref_baselines import ckpt_io
 
+    temporary = env.get("AS_BASELINE_LOCAL_FAST_TRAIN") == "1" and command.module in (
+        "ref_baselines.cache_builder", "ref_baselines.train_stage2_fast", "ref_baselines.a2c2_adapter",
+        "scripts.diag_parity", "scripts.fit_qfixed",
+    )
+    stack.enter_context(ckpt_io.temporary_checkpoint_inputs() if temporary else ckpt_io.launch_checkpoint_pin())
     fallback = []
     if (command.module == "ref_baselines.train_stage1_slow" and env.get("AS_BASELINE_RELOAD_VLACT")
             and not env.get("AS_BASELINE_VERIFIED_BACKBONE") and env.get("AS_BASELINE_SOURCE_VLACT")):
@@ -1692,11 +1702,6 @@ def _prepare_command_checkpoints(command, env, cancelled, stack):
         if ckpt_io.is_nas_path(local):
             fallback.append(str(local))
         env = dict(env, AS_BASELINE_VLACT_CKPT=str(local))
-    temporary = env.get("AS_BASELINE_LOCAL_FAST_TRAIN") == "1" and command.module in (
-        "ref_baselines.cache_builder", "ref_baselines.train_stage2_fast", "ref_baselines.a2c2_adapter",
-        "scripts.diag_parity", "scripts.fit_qfixed",
-    )
-    stack.enter_context(ckpt_io.temporary_checkpoint_inputs() if temporary else ckpt_io.launch_checkpoint_pin())
     if temporary and command.module == "ref_baselines.a2c2_adapter" and env.get("AS_BASELINE_RESNET18_CKPT"):
         options += (("--ckpt_path", env["AS_BASELINE_RESNET18_CKPT"]),)
     prepared = {}
