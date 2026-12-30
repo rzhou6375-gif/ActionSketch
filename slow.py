@@ -1,0 +1,289 @@
+#!/usr/bin/env python3
+"""Transfer all completed Slow finals for a single run. No training imports."""
+import argparse
+import getpass
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+import logging
+from pathlib import Path
+
+TAG = "h100_f8d9769377a6404e8dabfe747e2d59c5_w8p8_retry1"
+REPO = "zhourun/Actionsketch"
+KINDS = ("cmd", "motion", "csdw")
+TASKS = (
+    "HammerCleanup_D1", "ThreePieceAssembly_D2", "NutAssembly_D0", "StackThree_D1",
+    "Threading_D2", "Coffee_D2", "Square_D2", "Stack_D1", "MugCleanup_D1",
+    "CoffeePreparation_D1", "PickPlace_D0", "Kitchen_D1", "rc24",
+)
+RECEIPT = "TRAINING_COMPLETE.json"
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def key(task, kind):
+    return f"slow/{task}/{kind}_42"
+
+
+def parse(raw, task, kind):
+    require(len(raw) <= 4 << 20, "Oversized receipt")
+    r = json.loads(raw)
+    n = r["max_steps"]
+    require(type(n) is int and n == r["successful_steps"] and
+            (n == 75000 if task == "rc24" else 6000 <= n <= 16000),
+            "Wrong schedule or unfinished Slow")
+    require(r["seed"] == 42 and r["target_type"] == ("cmd" if kind == "csdw" else kind) and r["smoke_run"] is False
+            and r["use_csdw_weights"] is (kind == "csdw") and r["allow_tf32"] is False,
+            "Wrong type, seed or training protocol")
+    require(r.get("fold_tag", "full") == "full", "Wrong training split")
+    name = f"steps_{n}_pytorch_model.pt"
+    size = r["final_ckpt_size"]
+    digest = r["final_ckpt_sha256"]
+    require(r["final_ckpt_name"] == name and type(size) is int and size > 0 and
+            re.fullmatch("[a-f0-9]{64}", digest), "Invalid final checkpoint identity")
+    return f"{key(task, kind)}/checkpoints/{name}", size, digest
+
+
+def source_pair(root, task, kind):
+    rel = f"{key(task, kind)}/{RECEIPT}"
+    marker = root / rel
+    try:
+        stat = marker.stat()
+    except FileNotFoundError:
+        return None
+    require(marker.is_file() and not marker.is_symlink() and stat.st_size <= 4 << 20,
+            "Missing or invalid completion receipt")
+    raw = marker.read_bytes()
+    name, size, digest = parse(raw, task, kind)
+    path = root / name
+    require(path.is_file() and not path.is_symlink() and path.stat().st_size == size,
+            "Missing or incomplete final weight")
+    for p in (marker, path):
+        require(p.resolve() == root.resolve() / p.relative_to(root), "Unexpected source symlink")
+    return rel, raw, name, size, digest
+
+
+def source_root():
+    checkout = Path(os.environ.get("PWD") or os.getcwd())
+    if not checkout.samefile(Path.cwd()):
+        checkout = Path.cwd()
+    require(checkout.parts[-4:] == ("Code", "Research", "ModelArch", "ActionSketch"),
+            "Run from the ActionSketch project root or specify --run-dir")
+    account = checkout.parents[3].name
+    work = Path("/mnt/bn/pistis") / account / "DATASET" / "ZHOURU1"
+    return work / f"work_h100_{TAG}" / "baselines_work" / TAG
+
+
+def expected_jobs(root, task):
+    rc_csdw = True
+    if root is not None:
+        require((root / "slow").is_dir(), f"Missing slow/ in {root}")
+        contract = root / "contract.json"
+        if contract.is_file():
+            record = json.loads(contract.read_text(encoding="utf-8"))
+            require(str(record.get("smoke", "False")).lower() != "true", "Smoke run is not eligible")
+            rc_csdw = str(record.get("rc_include_csdw", "True")).strip().lower() not in ("false", "0")
+            if not rc_csdw and (root / key("rc24", "csdw") / RECEIPT).is_file():
+                rc_csdw = True
+    return [(t, k) for k in KINDS for t in TASKS if (not task or task == t)
+            and (t != "rc24" or k != "csdw" or rc_csdw)]
+
+
+def inventory(root, jobs):
+    found, invalid = [], []
+    counts = {k: 0 for k in KINDS}
+    print(f"SOURCE {root}")
+    for t, k in jobs:
+        try:
+            pair = source_pair(root, t, k)
+            if pair is None:
+                print("PENDING", key(t, k))
+                continue
+            found.append(pair)
+            counts[k] += 1
+            print(f"READY {pair[2]}  {pair[3] / 2**30:.3f} GiB")
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            invalid.append(key(t, k))
+            print(f"INVALID {key(t, k)} {type(e).__name__}")
+    detail = " ".join(f"{k}={counts[k]}/{sum(kind == k for _, kind in jobs)}" for k in KINDS)
+    print(f"READY {len(found)}/{len(jobs)} {detail} invalid={len(invalid)} "
+          f"size={sum(p[3] for p in found) / 2**30:.2f} GiB", flush=True)
+    return found, invalid
+
+
+def connect(write):
+    logging.disable(logging.CRITICAL)
+    from modelscope_hub import HubApi
+    token = ""
+    if write:
+        token = os.environ.get("MODELSCOPE_API_TOKEN", "").strip()
+        if not token and sys.stdin.isatty():
+            import warnings
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                token = getpass.getpass("ModelScope write token (hidden, not saved): ").strip()
+        require(token, "Run interactively or inject MODELSCOPE_API_TOKEN as a secret")
+    api = HubApi(endpoint="https://www.modelscope.cn", token=token)
+    md = api.get_model(REPO)
+    require(md.get("id") == REPO and md.get("private") is False and md.get("visibility") == "public",
+            "Expected the specified public model repository")
+    print(f"PUBLIC MODEL {REPO} master slow/", flush=True)
+    return api
+
+
+def metadata(api):
+    items = api.legacy.list_repo_files(REPO, "model", revision="master", recursive=True, root="slow")
+    table = {}
+    for item in items:
+        if (item.get("Type") or item.get("type")) == "tree":
+            continue
+        path = (item.get("Path") or item.get("path") or "").lstrip("/")
+        require(path.startswith("slow/"), "Unexpected remote file path")
+        size = int(item.get("Size") or item.get("size") or 0)
+        sha = item.get("Sha256") or item.get("sha256") or item.get("BlobId")
+        table[path] = (size, sha)
+    return table
+
+
+def send_one(api, source, path, length, digest):
+    from modelscope_hub._upload import UploadManager, _upload_mode
+
+    class CheckedUpload(UploadManager):
+        def _upload_blob(self, **kw):
+            require((kw["size"], kw["sha256"]) == (length, digest), "Source differs from completion record")
+            return super()._upload_blob(**kw)
+
+    if path.endswith(".pt"):
+        require(_upload_mode(path, length, "model") == "lfs", "Expected LFS weight")
+    manager = CheckedUpload(api.legacy, api._config, api.openapi, create_repo_fn=None)
+    manager.upload_file(REPO, "model", source, path, revision="master", commit_message=f"Slow final {path}")
+
+
+def upload(api, root, pairs):
+    remote = metadata(api)
+    failed = []
+    for i, (rel, raw, name, size, digest) in enumerate(pairs, 1):
+        print(f"[{i}/{len(pairs)}] {name}", flush=True)
+        files = ((name, size, digest, str(root / name)), (rel, len(raw), hashlib.sha256(raw).hexdigest(), raw))
+        if any(path in remote and remote[path] != (length, sha) for path, length, sha, _ in files):
+            print("CONFLICT refusing overwrite", rel, flush=True)
+            failed.append(rel)
+            continue
+        for path, length, sha, source in files:
+            if remote.get(path) == (length, sha):
+                continue
+            require((root / rel).read_bytes() == raw, f"Changed receipt: {rel}")
+            send_one(api, source, path, length, sha)
+            for delay in (0, 1, 3, 6):
+                if delay:
+                    time.sleep(delay)
+                remote = metadata(api)
+                if remote.get(path) == (length, sha):
+                    break
+            require(remote.get(path) == (length, sha), f"Remote verification failed: {path}")
+        print("  verified", flush=True)
+    return len(pairs) - len(failed)
+
+
+def sha_file(path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(16 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def download(api, root, jobs):
+    require(not root.is_symlink(), "Unexpected run directory link")
+    root = root.resolve()
+    incoming = root / ".slow_ms_partial"
+    incoming.mkdir(parents=True, exist_ok=True, mode=0o700)
+    require(not incoming.is_symlink(), "Unexpected staging link")
+    if os.name == "posix":
+        require(incoming.stat().st_uid == os.getuid() and not incoming.stat().st_mode & 0o077,
+                "Use a private staging directory")
+    require(not any(p.is_symlink() for p in incoming.rglob("*")), "Unexpected staging link")
+    def get(rel):
+        item = available[rel]
+        require(re.fullmatch("[a-f0-9]{64}", item[1] or ""), "Missing SHA-256 on ModelScope")
+        p = api.download_file(REPO, "model", rel, revision="master", local_dir=incoming,
+                              expected_sha256=item[1], file_size=item[0])
+        p = Path(p)
+        require(p.resolve() == incoming / rel and p.is_file(), "Unexpected download location")
+        return p
+    receipts = [f"{key(t,k)}/{RECEIPT}" for t,k in jobs]
+    available = metadata(api)
+    finished = 0
+    for (task, kind), rel in zip(jobs, receipts):
+        entry = available.get(rel)
+        if entry is None:
+            print(f"PENDING {key(task,kind)}")
+            continue
+        require(entry[0] <= 4 << 20, "Oversized receipt")
+        tmp = get(rel)
+        raw = tmp.read_bytes()
+        require(entry == (len(raw), hashlib.sha256(raw).hexdigest()), f"Receipt mismatch: {rel}")
+        name, size, digest = parse(raw, task, kind)
+        require(available.get(name) == (size, digest), f"Remote weight mismatch: {name}")
+        print(f"GET {name}", flush=True)
+        marker, path = root / rel, root / name
+        for p in (marker, path):
+            require(p.resolve() == p, "Unexpected destination symlink")
+        if marker.exists():
+            require(marker.read_bytes() == raw, f"Local conflict: {marker}")
+        candidate = path if path.exists() else get(name)
+        require(candidate.stat().st_size == size and sha_file(candidate) == digest,
+                f"Local file does not match receipt: {candidate}")
+        if candidate != path:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            os.link(candidate, path)
+            candidate.unlink()
+        if not marker.exists():
+            os.link(tmp, marker)
+            tmp.unlink()
+        finished += 1
+        print(f"  verified {finished}/{len(jobs)}", flush=True)
+    return finished
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("action", choices=("list", "upload", "download"))
+    p.add_argument("--task", choices=TASKS)
+    p.add_argument("--run-dir", type=Path)
+    args = p.parse_args()
+    if args.action == "download":
+        jobs = expected_jobs(None, args.task)
+        dest = args.run_dir or Path.cwd() / "baselines_work" / TAG
+        count = download(connect(False), dest, jobs)
+        print(f"DOWNLOADED {count}/{len(jobs)} planned from {REPO}/slow/")
+        return 0 if count else 2
+    root = args.run_dir or source_root()
+    jobs = expected_jobs(root, args.task)
+    pairs, invalid = inventory(root, jobs)
+    if not pairs:
+        return 2
+    if args.action == "list":
+        return 2 if invalid else 0
+    print(f"Publishing the ready finals to PUBLIC ModelScope model {REPO}/slow/ only.", flush=True)
+    count = upload(connect(True), root, pairs)
+    print(f"UPLOADED_OR_VERIFIED {count}/{len(pairs)} ready, {count}/{len(jobs)} planned, invalid={len(invalid)}")
+    return 0 if not invalid and count == len(pairs) else 2
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Exception as exc:
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        if type(exc) in (ValueError, FileNotFoundError, PermissionError, ModuleNotFoundError):
+            print(f"ERROR {type(exc).__name__}: {exc}", file=sys.stderr)
+        else:
+            print(f"ERROR {type(exc).__name__} HTTP {status}. Check network, repository access and quota.", file=sys.stderr)
+        sys.exit(1)
