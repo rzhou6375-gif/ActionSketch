@@ -20,7 +20,7 @@ case "$*" in
     train)
         cd "$repo"
         export SWANLAB_MODE=online SWANLAB_ON_ONLINE_ERROR=offline
-        export RUN_ACTIONSKETCH=0
+        export RUN_ACTIONSKETCH=0 AS_BASELINE_COSCHEDULE_CSDW=0
         exec bash scripts/train_all.sh global --resume-run "$tag"
         ;;
     *)
