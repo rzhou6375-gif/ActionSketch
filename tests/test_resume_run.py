@@ -16,7 +16,7 @@ def test_resume_run_requires_original_contract_and_preserves_paths(tmp_path):
     script = (ROOT / "scripts/run_pipeline.sh").read_text()
     prefix = script[:script.index('mkdir -p "${WORK_ROOT}/logs"')]
     (scripts / "run_pipeline.sh").write_text(
-        prefix + '\nprintf "%s|%s|%s|%s\\n" "$WORK_ROOT" "$RUN_TAG" "$_BASE_DATA_DIR" "$_FRESH_TAG"\n',
+        prefix + '\nprintf "%s|%s|%s|%s|%s|%s|%s\\n" "$WORK_ROOT" "$RUN_TAG" "$_BASE_DATA_DIR" "$_FRESH_TAG" "$RUN_BASELINES" "$RUN_ACTIONSKETCH" "$PIPELINE_ORDER"\n',
         encoding="utf-8",
     )
     bash = str(Path(shutil.which("git")).parents[1] / "bin/bash.exe") if os.name == "nt" else "bash"
@@ -50,10 +50,13 @@ def test_resume_run_requires_original_contract_and_preserves_paths(tmp_path):
             cwd=tmp_path, env=dict(env, ARNOLD_ID=rank), capture_output=True, text=True, timeout=30,
         )
 
+    env.update(RUN_ACTIONSKETCH="0")
     for rank in ("0", "1"):
         result = launch(tag, rank=rank)
         assert result.returncode == 0, result.stderr
-        assert result.stdout.splitlines()[-1].split("|") == [output.as_posix(), tag, data.as_posix(), ""]
+        assert result.stdout.splitlines()[-1].split("|") == [output.as_posix(), tag, data.as_posix(), "", "1", "0", "baselines_first"]
+    env.update(RUN_BASELINES="0", RUN_ACTIONSKETCH="1", PIPELINE_ORDER="actionsketch_first")
+    assert launch(tag).stdout.splitlines()[-1].endswith("|0|1|actionsketch_first")
     assert not (output / ".fresh-rank-1").exists()
     assert marker.is_dir() and contract.read_text() == original
     assert not (output / "baselines_data").exists()
