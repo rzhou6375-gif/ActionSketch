@@ -21,6 +21,7 @@ case "$*" in
         cd "$repo"
         export SWANLAB_MODE=online SWANLAB_ON_ONLINE_ERROR=offline
         export RUN_ACTIONSKETCH=0 AS_BASELINE_COSCHEDULE_CSDW=0
+        export AS_BASELINE_FAST_PER_GPU="${AS_BASELINE_FAST_PER_GPU:-2}"
         exec bash scripts/train_all.sh global --resume-run "$tag"
         ;;
     *)
