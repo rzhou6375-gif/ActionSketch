@@ -97,6 +97,12 @@ def test():
         assert len(list((dst / "packs").glob("*/*.json"))) == 26
         assert len(list((dst / "slow").glob("*/*/checkpoints/*.pt"))) == 26
         h.export(root, f.api, "all", 6)
+        sealed_stage2 = f.data[fast.PREFIX + h.STAGE2]
+        assert fast.PREFIX + h.SAWYER not in f.data
+        (root / h.SAWYER_WEIGHT).write_bytes(b"Sawyer independently calibrated")
+        h.export(root, f.api, "fast", 6)
+        assert f.data[fast.PREFIX + h.STAGE2] == sealed_stage2
+        assert fast.PREFIX + h.SAWYER in f.data
         for marker in root.glob("slow/*/csdw_42/*.pending"):
             marker.rename(marker.with_suffix(".json"))
         (root / "still-training").rename(root / "train_only_manifest.json")
@@ -105,10 +111,11 @@ def test():
         h.restore(f.api, dst, "all", 6)
         assert len(list((dst / "slow").glob("*/*/checkpoints/*.pt"))) == 39
         assert len(list((dst / "results").rglob("*.pt"))) == 469
+        assert (dst / h.SAWYER_WEIGHT).read_bytes() == (root / h.SAWYER_WEIGHT).read_bytes()
         assert (dst / "train_only_manifest.json").is_file() and (dst / "base_replay.json").is_file()
         for name, raw in f.data.items():
             rel = name.removeprefix(fast.PREFIX)
-            if rel not in (fast.INDEX, h.STAGE2, h.PACKS, h.REPLAY):
+            if rel not in (fast.INDEX, h.STAGE2, h.PACKS, h.REPLAY, h.SAWYER):
                 assert (dst / rel).read_bytes() == raw
         bad = root / "packs/rc24/manifest.json"
         bad.write_text("{}")
@@ -119,7 +126,7 @@ def test():
         else:
             raise AssertionError("wrong pack accepted")
         assert not network.called
-    print("PASS staged transfer 24->26->39, MG12+RC24, 469 Fast/A2C2 + 2 SPINDLE, repeat and restore")
+    print("PASS staged transfer 24->26->39, MG12+RC24, 469 Fast/A2C2 + 3 SPINDLE, repeat and restore")
 
 
 if __name__ == "__main__":

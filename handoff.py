@@ -12,6 +12,9 @@ TAG = fast.TAG
 STAGE2 = "STAGE2_INDEX.json"
 PACKS = "PACKS_INDEX.json"
 REPLAY = "REPLAY_INDEX.json"
+SAWYER = "SPINDLE_SAWYER_INDEX.json"
+SAWYER_WEIGHT = "spindle/mg/offline/Sawyer.pt"
+SAWYER_FILES = {"spindle_sawyer": [SAWYER_WEIGHT]}
 REPLAY_FILES = {"replay": ["base_replay.json"]}
 PACK_FILES = {"packs": [f"packs/{task}/{name}" for task in fast.TASKS
                          for name in ("manifest.json", "fit_stats_singletask.json")]}
@@ -123,6 +126,18 @@ def export(root, api, mode, workers):
         if (root / "train_only_manifest.json").is_file():
             require(len(jobs) == len(pairs), "Final run missing CSDW weights")
 
+    def sawyer():
+        weight = root / SAWYER_WEIGHT
+        if weight.is_file():
+            groups, files = fast.local_plan(root, SAWYER_FILES)
+            if api is not None:
+                fast.upload(api, root, groups, files, workers, index_name=SAWYER)
+        elif (root / "train_only_manifest.json").is_file() and json.loads(
+                (root / "train_only_manifest.json").read_bytes()).get("spindle_offline_trained") is True:
+            raise fast.TransferError("Missing offline SPINDLE for Sawyer: " + SAWYER_WEIGHT)
+        else:
+            print("PENDING optional", SAWYER_WEIGHT, flush=True)
+
     def send_fast():
         index, groups, files = fast_plan(root)
         if api is not None:
@@ -136,6 +151,7 @@ def export(root, api, mode, workers):
     if mode in ("all", "slow"):
         attempt("slow", send_slow)
     if mode in ("all", "fast"):
+        attempt("spindle_sawyer", sawyer)
         attempt("fast", send_fast)
     require(not errors, "Incomplete groups: " + ", ".join(errors))
     print(("HANDOFF OK " if api is not None else "LOCAL PLAN OK ") + mode, flush=True)
@@ -169,6 +185,8 @@ def restore(api, root, mode, workers, active_watcher=False):
                     continue
             pending.append((task, kind))
     if mode in ("all", "fast"):
+        if SAWYER in remote:
+            fast.download(api, root, workers, index_name=SAWYER, requested_groups=SAWYER_FILES)
         if fast.INDEX in remote:
             fast.download(api, root, workers)
         else:
@@ -229,7 +247,7 @@ def main():
                 for kind in slow.KINDS:
                     pending = [t for t in slow.TASKS if slow.key(t, kind) + "/" + slow.RECEIPT not in md]
                     print(kind, "without receipt", pending)
-                print("indices", [name for name in (PACKS, REPLAY, STAGE2, fast.INDEX) if name in remote])
+                print("indices", [name for name in (PACKS, REPLAY, SAWYER, STAGE2, fast.INDEX) if name in remote])
             else:
                 root = (a.run_dir or Path.cwd() / "baselines_work" / TAG).expanduser().resolve()
                 restore(api, root, a.only, a.workers, watcher(root))

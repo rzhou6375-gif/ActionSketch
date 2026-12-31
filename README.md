@@ -2,7 +2,7 @@
 
 这条工具分支只处理 `h100_f8d9769377a6404e8dabfe747e2d59c5_w8p8_retry1`。上传目标是魔搭公开**模型仓** [zhourun/Actionsketch](https://www.modelscope.cn/models/zhourun/Actionsketch/files)。原始权重和配套记录可能带有训练路径。请勿将密钥写进仓库、日志或命令历史。
 
-[逐文件清单](files.tsv) 对照训练目录与魔搭路径。表中最多 814 个源文件，含条件项，不含上传工具生成的索引。`{max_steps}` 取各个 Slow 完成记录里的实际步数。
+[逐文件清单](files.tsv) 对照训练目录与魔搭路径。表中最多 815 个源文件，含条件项，不含上传工具生成的索引。`{max_steps}` 取各个 Slow 完成记录里的实际步数。
 
 ## 给上传方
 
@@ -28,10 +28,10 @@ p=$(mktemp) && git fetch -q origin tools/eval-transfer && git show FETCH_HEAD:ev
 | Fast | `fast_final.pt`、Dynamic 的 `fast_peak_0..8.pt` 与 `fast_soup.pt`、`STAGE2_COMPLETE.json` | 209 个 final、117 个 peak、13 个 soup、209 个完成记录 |
 | A2C2 | `a2c2/final.pt` 及 `peak_0..8.pt` | 13 个 final 和 117 个 peak |
 | 诊断和运行记录 | 各任务的 `qfixed.json`、`diag_parity.json`，运行根目录的 `contract.json`、`assets_provenance.json` | 26 份诊断与 2 份运行记录 |
-| 条件产物 | SPINDLE 离线的 `Panda.pt`、`PandaOmron.pt`，已有完整 1200 回合的 `base_replay.json` | 仅交接已生成且符合原配置的文件 |
+| 条件产物 | SPINDLE 离线的 `Panda.pt`、`Sawyer.pt`、`PandaOmron.pt`，已有完整 1200 回合的 `base_replay.json` | 仅交接已生成且符合原配置的文件 |
 | 最终记录 | `train_only_manifest.json` | 全部训练收尾后再补 |
 
-Slow 保持 `slow/` 前缀。其余内容放在 `fast/<运行标签>/`，按组发布 `PACKS_INDEX.json`、可选的 `REPLAY_INDEX.json`、阶段性 `STAGE2_INDEX.json` 或最终 `FAST_INDEX.json`。每个索引仅在该组完成后发布。
+Slow 保持 `slow/` 前缀。其余内容放在 `fast/<运行标签>/`，按组发布 `PACKS_INDEX.json`、可选的 `REPLAY_INDEX.json`、独立的 `SPINDLE_SAWYER_INDEX.json`、阶段性 `STAGE2_INDEX.json` 或最终 `FAST_INDEX.json`。每个索引仅在该组完成后发布。
 
 **不用搬运** `features/`、`wrist.npy`、`anchor.h5`、`rgb.npy`、`fit_256.hdf5`、临时文件、优化器与中间断点、训练日志或队列。原训练盘上的断点、队列和完成记录仍要保留，魔搭这套文件用于评测，不能替代训练恢复目录。
 
@@ -55,3 +55,5 @@ account_dir="${PWD%/Code/Research/ModelArch/ActionSketch}" && WORK_ROOT="/mnt/bn
 ```
 
 这里的上传工具不负责启动或停止训练。续训通过原有完成记录跳过有效任务。被中断的任务只有在已有可用断点时才能从断点继续。
+
+Sawyer 的离线权重通过单独的索引补传，兼容已发布的两个旧索引。PickPlace_D0 和 NutAssembly_D0 使用 Sawyer。主评测的 SPINDLE 在线校准仍按原协议独立生成。

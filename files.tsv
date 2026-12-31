@@ -808,6 +808,7 @@ stage2	results/Stack_D1/a2c2/final.pt	fast/h100_f8d9769377a6404e8dabfe747e2d59c5
 stage2	results/Stack_D1/qfixed.json	fast/h100_f8d9769377a6404e8dabfe747e2d59c5_w8p8_retry1/results/Stack_D1/qfixed.json
 stage2	results/Stack_D1/diag_parity.json	fast/h100_f8d9769377a6404e8dabfe747e2d59c5_w8p8_retry1/results/Stack_D1/diag_parity.json
 offline-if-enabled	spindle/mg/offline/Panda.pt	fast/h100_f8d9769377a6404e8dabfe747e2d59c5_w8p8_retry1/spindle/mg/offline/Panda.pt
+offline-if-enabled	spindle/mg/offline/Sawyer.pt	fast/h100_f8d9769377a6404e8dabfe747e2d59c5_w8p8_retry1/spindle/mg/offline/Sawyer.pt
 offline-if-enabled	spindle/rc/offline/PandaOmron.pt	fast/h100_f8d9769377a6404e8dabfe747e2d59c5_w8p8_retry1/spindle/rc/offline/PandaOmron.pt
 run	contract.json	fast/h100_f8d9769377a6404e8dabfe747e2d59c5_w8p8_retry1/contract.json
 run	assets_provenance.json	fast/h100_f8d9769377a6404e8dabfe747e2d59c5_w8p8_retry1/assets_provenance.json
