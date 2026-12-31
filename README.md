@@ -14,6 +14,8 @@ python -u slow.pyz upload --run-dir /path/to/run
 python -u slow.pyz download --run-dir /path/to/local/run
 ```
 
+Upload uses six workers by default. Each worker streams one weight at a time using its own client. Only repository commits are serialized. If the shared source or network slows down, use `upload --workers 4` or another value from 1 through 6. The setting does not split a single file or change download behavior.
+
 From the original training checkout root on the login host, omit `--run-dir` to use the same account and workload layout as the H100 launcher. The download default is `./baselines_work/<TAG>`. Add `--task HammerCleanup_D1` to operate on a single task.
 
 The list action is offline. Upload asks for a ModelScope write token without terminal echo. In a noninteractive session, inject `MODELSCOPE_API_TOKEN` through a secret manager. Keep credentials out of the command line, repository and logs. Public downloads need no write credential.
@@ -40,4 +42,4 @@ python build.py /path/to/modelscope_hub-0.7.3-py3-none-any.whl
 python test_transfer.py
 ```
 
-The offline test uses synthetic checkpoints and simulates the network side of upload and download.
+The offline test uses synthetic checkpoints and simulates the network side of upload and download. It verifies six overlapping LFS transfers, serialized commits and recovery after a failed transfer or missing completion record.

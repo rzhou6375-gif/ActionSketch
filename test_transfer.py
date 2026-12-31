@@ -7,6 +7,8 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
+import time
 import types
 import zipfile
 from unittest.mock import patch
@@ -14,33 +16,54 @@ from unittest.mock import patch
 tool = Path(__file__).resolve().with_name("slow.pyz")
 sys.path.insert(0, str(tool))
 from modelscope_hub import HubApi
-from modelscope_hub._upload import UploadManager
+from modelscope_hub._legacy_api import LegacyClient
 
 m = types.ModuleType("slow")
 exec(compile(zipfile.ZipFile(tool).read("__main__.py"), "slow.py", "exec"), vars(m))
-data, blobs = {}, {}
+data, blobs, observed = {}, {}, set()
+state = threading.Lock()
 
 
-def put(manager, **kw):
-    assert kw["repo_type"] == "model" and kw["repo_id"] == m.REPO
-    blobs[kw["sha256"]] = Path(kw["data"]).read_bytes()
-    return {"is_uploaded": True}
+def validate(client, repo_id, repo_type, objects):
+    assert repo_type == "model" and repo_id == m.REPO
+    return {obj["oid"]: obj["oid"] for obj in objects}
 
 
-def commit(manager, **kw):
-    assert kw["repo_type"] == "model" and kw["repo_id"] == m.REPO and kw["revision"] == "master"
-    for op in kw["operations"]:
-        path = op["path"]
-        assert path.startswith("slow/") and path not in data
-        assert len(path.split("/")) in (4, 5)
-        data[path] = blobs[op["sha256"]] if op["type"] == "lfs" else base64.b64decode(op["content"])
+def put(client, upload_url, data, size):
+    blob = b"".join(iter(lambda: data.read(65536), b""))
+    assert len(blob) == size and hashlib.sha256(blob).hexdigest() == upload_url
+    with state:
+        blobs[upload_url] = blob
     return {}
 
 
-def files(repo, repo_type, revision, recursive, root):
+def commit(client, **kw):
+    assert kw["repo_type"] == "model" and kw["repo_id"] == m.REPO and kw["revision"] == "master"
+    for op in kw["operations"]:
+        path = op["path"]
+        assert path.startswith("slow/")
+        assert len(path.split("/")) in (4, 5)
+        with state:
+            assert path not in data
+            if op["type"] == "lfs":
+                data[path] = blobs[op["sha256"]]
+            else:
+                raw = base64.b64decode(op["content"])
+                info = json.loads(raw)
+                weight = path.rsplit("/", 1)[0] + "/checkpoints/" + info["final_ckpt_name"]
+                assert weight in observed
+                assert hashlib.sha256(data[weight]).hexdigest() == info["final_ckpt_sha256"]
+                data[path] = raw
+    return {}
+
+
+def files(client, repo, repo_type, revision, recursive, root):
     assert repo == m.REPO and repo_type == "model" and root == "slow" and revision == "master"
+    with state:
+        snapshot = data.copy()
+        observed.update(snapshot)
     return [{"Path": n, "Size": len(b), "Type": "blob", "Sha256": hashlib.sha256(b).hexdigest()}
-            for n, b in data.items()]
+            for n, b in snapshot.items()]
 
 
 def download(repo, repo_type, rel, revision, local_dir, expected_sha256, file_size):
@@ -69,9 +92,70 @@ def receipt(root, task, kind):
     return weight
 
 
-def test():
-    api = HubApi(endpoint="https://www.modelscope.cn")
-    api.legacy.list_repo_files = files
+def parallel_test(api, root, pairs):
+    barrier = threading.Barrier(6, timeout=10)
+    live = {"put": 0, "commit": 0}
+    peak = live.copy()
+    owners, attempts = {}, []
+
+    @contextlib.contextmanager
+    def track(stage, client):
+        with state:
+            assert owners.setdefault(client, threading.get_ident()) == threading.get_ident()
+            live[stage] += 1
+            peak[stage] = max(peak[stage], live[stage])
+        try:
+            yield
+        finally:
+            with state:
+                live[stage] -= 1
+
+    def concurrent_put(client, **kw):
+        with track("put", client):
+            with state:
+                attempts.append(kw["upload_url"])
+                first_wave = len(attempts) <= 6
+            if first_wave:
+                barrier.wait()
+            if kw["upload_url"] == pairs[0][4]:
+                raise OSError("mock transport failure")
+            return put(client, **kw)
+
+    def concurrent_commit(client, **kw):
+        with track("commit", client):
+            time.sleep(0.005)
+            return commit(client, **kw)
+
+    errors, progress = io.StringIO(), io.StringIO()
+    with patch.object(LegacyClient, "upload_blob", concurrent_put), patch.object(
+            LegacyClient, "create_commit", concurrent_commit), contextlib.redirect_stderr(errors), patch.object(
+            m, "connect", return_value=api), patch.object(m, "inventory", return_value=(pairs, [])), patch.object(
+            sys, "argv", ["slow.pyz", "upload", "--run-dir", str(root)]), contextlib.redirect_stdout(progress):
+        assert m.main() == 2
+    assert "UPLOAD workers=6 ready=9" in progress.getvalue()
+    assert "[8/9] VERIFIED" in progress.getvalue() and "[9/9] VERIFIED" not in progress.getvalue()
+    assert "UPLOADED_OR_VERIFIED 8/9 ready" in progress.getvalue()
+    assert "FAILED" in errors.getvalue() and "mock transport failure" not in errors.getvalue()
+    assert peak == {"put": 6, "commit": 1} and len(owners) == 6
+    assert pairs[0][0] not in data and pairs[0][2] not in data
+    assert len(data) == 2 * (len(pairs) - 1)
+    del data[pairs[1][0]]
+    retried = []
+
+    def retry_put(client, **kw):
+        retried.append(kw["upload_url"])
+        return put(client, **kw)
+
+    with patch.object(LegacyClient, "upload_blob", retry_put):
+        assert m.upload(api, root, pairs) == len(pairs)
+        assert retried == [pairs[0][4]]
+        assert m.upload(api, root, pairs) == len(pairs)
+        assert retried == [pairs[0][4]]
+
+
+@patch("socket.socket.connect", side_effect=AssertionError("network disabled"))
+def test(no_network):
+    api = HubApi(endpoint="https://www.modelscope.cn", token="")
     api.download_file = download
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp) / "run"
@@ -82,10 +166,13 @@ def test():
         assert len(jobs) == 39
         for task, kind in jobs[:26]:
             receipt(root, task, kind)
-        with patch.object(UploadManager, "_upload_blob", put), patch.object(UploadManager, "_commit_with_retry", commit):
+        with patch.object(LegacyClient, "validate_blobs", validate), patch.object(
+                LegacyClient, "upload_blob", put), patch.object(LegacyClient, "create_commit", commit), patch.object(
+                LegacyClient, "list_repo_files", files):
             with contextlib.redirect_stdout(io.StringIO()):
                 first, bad = m.inventory(root, jobs)
                 assert len(first) == 26 and not bad
+                parallel_test(api, root, first[:9])
                 assert m.upload(api, root, first) == 26 and len(data) == 52
                 assert m.download(api, dst, jobs) == 26
                 for task, kind in jobs[26:]:
@@ -94,12 +181,9 @@ def test():
                 assert len(full) == 39 and not bad
                 original = w.read_bytes()
                 w.write_bytes(b"X" * len(original))
-                try:
-                    m.upload(api, root, [full[-1]])
-                except ValueError as e:
-                    assert "Source differs" in str(e)
-                else:
-                    raise AssertionError("Same-size corruption was uploaded")
+                with contextlib.redirect_stderr(io.StringIO()) as errors:
+                    assert m.upload(api, root, [full[-1]]) == 0
+                assert "Source differs" in errors.getvalue()
                 assert len(data) == 52
                 w.write_bytes(original)
                 assert m.upload(api, root, full) == 39 and len(data) == 78
@@ -117,6 +201,8 @@ def test():
                 data[full[0][2]] = b"conflict"
                 assert m.upload(api, root, full) == 38
                 assert data[full[0][2]] == b"conflict"
+        assert not no_network.called
+        print("PASS 6 simultaneous LFS streams, 6 clients, 1 commit at a time, failure isolation, retry, receipt recovery")
         print("PASS 26 to 39, 78 exact objects, repeat, partial, wrong CSDW, same-size corruption, remote conflict")
 
 

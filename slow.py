@@ -7,10 +7,13 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
+UPLOAD_WORKERS = 6
 TAG = "h100_f8d9769377a6404e8dabfe747e2d59c5_w8p8_retry1"
 REPO = "zhourun/Actionsketch"
 KINDS = ("cmd", "motion", "csdw")
@@ -22,9 +25,13 @@ TASKS = (
 RECEIPT = "TRAINING_COMPLETE.json"
 
 
+class TransferError(ValueError):
+    pass
+
+
 def require(ok, message):
     if not ok:
-        raise ValueError(message)
+        raise TransferError(message)
 
 
 def key(task, kind):
@@ -151,44 +158,85 @@ def metadata(api):
     return table
 
 
-def send_one(api, source, path, length, digest):
+def upload_client(api):
+    from modelscope_hub import HubApi
+    return HubApi(endpoint=api._config.endpoint, token=api._config.token)
+
+
+def send_one(api, source, path, length, digest, commit_lock):
     from modelscope_hub._upload import UploadManager, _upload_mode
 
     class CheckedUpload(UploadManager):
         def _upload_blob(self, **kw):
             require((kw["size"], kw["sha256"]) == (length, digest), "Source differs from completion record")
+            print(f"TRANSFER {path}", flush=True)
             return super()._upload_blob(**kw)
+
+        def _commit_with_retry(self, **kw):
+            with commit_lock:
+                return super()._commit_with_retry(**kw)
 
     if path.endswith(".pt"):
         require(_upload_mode(path, length, "model") == "lfs", "Expected LFS weight")
     manager = CheckedUpload(api.legacy, api._config, api.openapi, create_repo_fn=None)
-    manager.upload_file(REPO, "model", source, path, revision="master", commit_message=f"Slow final {path}")
+    manager.upload_file(REPO, "model", source, path, revision="master", commit_message=f"Slow final {path}",
+                        disable_tqdm=not sys.stderr.isatty())
 
 
-def upload(api, root, pairs):
-    remote = metadata(api)
-    failed = []
-    for i, (rel, raw, name, size, digest) in enumerate(pairs, 1):
-        print(f"[{i}/{len(pairs)}] {name}", flush=True)
+def upload(api, root, pairs, workers=UPLOAD_WORKERS):
+    require(1 <= workers <= UPLOAD_WORKERS, "Invalid number of upload workers")
+    paths = [path for pair in pairs for path in (pair[0], pair[2])]
+    require(len(set(paths)) == len(paths), "Duplicate upload target")
+    initial = metadata(api)
+    clients = threading.local()
+    commit_lock = threading.Lock()
+    print(f"UPLOAD workers={workers} ready={len(pairs)}", flush=True)
+
+    def transfer(pair):
+        rel, raw, name, size, digest = pair
+        remote = initial
         files = ((name, size, digest, str(root / name)), (rel, len(raw), hashlib.sha256(raw).hexdigest(), raw))
         if any(path in remote and remote[path] != (length, sha) for path, length, sha, _ in files):
             print("CONFLICT refusing overwrite", rel, flush=True)
-            failed.append(rel)
-            continue
+            return False
         for path, length, sha, source in files:
             if remote.get(path) == (length, sha):
                 continue
+            if path in remote:
+                print("CONFLICT refusing overwrite", path, flush=True)
+                return False
             require((root / rel).read_bytes() == raw, f"Changed receipt: {rel}")
-            send_one(api, source, path, length, sha)
+            if not hasattr(clients, "api"):
+                clients.api = upload_client(api)
+            send_one(clients.api, source, path, length, sha, commit_lock)
             for delay in (0, 1, 3, 6):
                 if delay:
                     time.sleep(delay)
-                remote = metadata(api)
+                remote = metadata(clients.api)
                 if remote.get(path) == (length, sha):
                     break
             require(remote.get(path) == (length, sha), f"Remote verification failed: {path}")
-        print("  verified", flush=True)
-    return len(pairs) - len(failed)
+        return True
+
+    verified = 0
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending = {pool.submit(transfer, pair): pair[2] for pair in pairs}
+        for future in as_completed(pending):
+            name = pending[future]
+            try:
+                ok = future.result()
+            except TransferError as exc:
+                print(f"FAILED {name} {exc}", file=sys.stderr, flush=True)
+                continue
+            except Exception as exc:
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                detail = f" HTTP {status}" if status is not None else ""
+                print(f"FAILED {name} {type(exc).__name__}{detail}", file=sys.stderr, flush=True)
+                continue
+            if ok:
+                verified += 1
+                print(f"[{verified}/{len(pairs)}] VERIFIED {name}", flush=True)
+    return verified
 
 
 def sha_file(path):
@@ -257,6 +305,8 @@ def main():
     p.add_argument("action", choices=("list", "upload", "download"))
     p.add_argument("--task", choices=TASKS)
     p.add_argument("--run-dir", type=Path)
+    p.add_argument("--workers", type=int, choices=range(1, UPLOAD_WORKERS + 1), default=UPLOAD_WORKERS,
+                   help="Concurrent weight uploads (default: %(default)s)")
     args = p.parse_args()
     if args.action == "download":
         jobs = expected_jobs(None, args.task)
@@ -272,7 +322,7 @@ def main():
     if args.action == "list":
         return 2 if invalid else 0
     print(f"Publishing the ready finals to PUBLIC ModelScope model {REPO}/slow/ only.", flush=True)
-    count = upload(connect(True), root, pairs)
+    count = upload(connect(True), root, pairs, workers=args.workers)
     print(f"UPLOADED_OR_VERIFIED {count}/{len(pairs)} ready, {count}/{len(jobs)} planned, invalid={len(invalid)}")
     return 0 if not invalid and count == len(pairs) else 2
 
@@ -282,7 +332,7 @@ if __name__ == "__main__":
         sys.exit(main())
     except Exception as exc:
         status = getattr(getattr(exc, "response", None), "status_code", None)
-        if type(exc) in (ValueError, FileNotFoundError, PermissionError, ModuleNotFoundError):
+        if type(exc) in (TransferError, ValueError, FileNotFoundError, PermissionError, ModuleNotFoundError):
             print(f"ERROR {type(exc).__name__}: {exc}", file=sys.stderr)
         else:
             print(f"ERROR {type(exc).__name__} HTTP {status}. Check network, repository access and quota.", file=sys.stderr)
