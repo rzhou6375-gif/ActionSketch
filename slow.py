@@ -10,6 +10,7 @@ import sys
 import threading
 import time
 import logging
+import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -274,6 +275,24 @@ def sha_file(path):
     return h.hexdigest()
 
 
+def file_id(st):
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+
+
+def remember_download(path, identity, digest):
+    stamp = path.with_name(f".{path.name}.sha256")
+    temp = stamp.with_name(f"{stamp.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with temp.open("x", encoding="ascii") as stream:
+            json.dump([identity, digest], stream)
+        os.replace(temp, stamp)
+    except OSError:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def download(api, root, jobs):
     require(not root.is_symlink(), "Unexpected run directory link")
     root = root.resolve()
@@ -301,25 +320,39 @@ def download(api, root, jobs):
             print(f"PENDING {key(task,kind)}")
             continue
         require(entry[0] <= 4 << 20, "Oversized receipt")
-        tmp = get(rel)
+        marker = root / rel
+        tmp = marker if marker.is_file() else get(rel)
+        require(tmp.resolve() == tmp, "Unexpected destination symlink")
         raw = tmp.read_bytes()
         require(entry == (len(raw), hashlib.sha256(raw).hexdigest()), f"Receipt mismatch: {rel}")
         name, size, digest = parse(raw, task, kind)
         require(available.get(name) == (size, digest), f"Remote weight mismatch: {name}")
         print(f"GET {name}", flush=True)
-        marker, path = root / rel, root / name
+        path = root / name
         for p in (marker, path):
             require(p.resolve() == p, "Unexpected destination symlink")
-        if marker.exists():
-            require(marker.read_bytes() == raw, f"Local conflict: {marker}")
-        candidate = path if path.exists() else get(name)
-        require(candidate.stat().st_size == size and sha_file(candidate) == digest,
-                f"Local file does not match receipt: {candidate}")
-        if candidate != path:
+        recorded = json.loads(raw).get("final_ckpt_mtime_ns")
+        if path.exists():
+            st = path.stat()
+            require(st.st_size == size, f"Local size conflict: {path}")
+            try:
+                saved = json.loads(path.with_name(f".{path.name}.sha256").read_text(encoding="ascii"))
+            except (OSError, ValueError):
+                saved = None
+            if saved != [file_id(st), digest]:
+                require(sha_file(path) == digest and file_id(path.stat()) == file_id(st),
+                        f"Local file does not match receipt: {path}")
+                remember_download(path, file_id(st), digest)
+        else:
+            candidate = get(name)
+            require(candidate.stat().st_size == size, f"Download size mismatch: {candidate}")
+            if type(recorded) is int and recorded > 0:
+                os.utime(candidate, ns=(candidate.stat().st_atime_ns, recorded))
             path.parent.mkdir(parents=True, exist_ok=True)
             os.link(candidate, path)
             candidate.unlink()
-        if not marker.exists():
+            remember_download(path, file_id(path.stat()), digest)
+        if tmp != marker:
             os.link(tmp, marker)
             tmp.unlink()
         finished += 1

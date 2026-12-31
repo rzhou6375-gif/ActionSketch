@@ -69,6 +69,7 @@ def files(client, repo, repo_type, revision, recursive, root):
 
 def download(repo, repo_type, rel, revision, local_dir, expected_sha256, file_size):
     assert repo == m.REPO and repo_type == "model"
+    assert expected_sha256 == hashlib.sha256(data[rel]).hexdigest() and file_size == len(data[rel])
     p = local_dir / rel
     p.parent.mkdir(exist_ok=True, parents=True)
     p.write_bytes(data[rel])
@@ -229,7 +230,15 @@ def test(no_network):
                 parallel_test(api, root, first[:9])
                 single_pass_bytes = single_pass_test(api, root, first[9:12])
                 assert m.upload(api, root, first) == 26 and len(data) == 52
-                assert m.download(api, dst, jobs) == 26
+                with patch.object(m, "sha_file", side_effect=AssertionError("download readback")):
+                    assert m.download(api, dst, jobs) == 26
+                    with patch.object(api, "download_file", side_effect=AssertionError("download cache miss")):
+                        assert m.download(api, dst, jobs) == 26
+                first_weight = dst / first[0][2]
+                info = json.loads(first[0][1])
+                assert first_weight.stat().st_mtime_ns == info["final_ckpt_mtime_ns"]
+                signed = json.loads(first_weight.with_name(f".{first_weight.name}.sha256").read_text())
+                assert signed == [m.file_id(first_weight.stat()), info["final_ckpt_sha256"]]
                 for task, kind in jobs[26:]:
                     w = receipt(root, task, kind)
                 full, bad = m.inventory(root, jobs)
@@ -262,6 +271,7 @@ def test(no_network):
         assert not no_network.called
         print("PASS no weight prehash, single stream bytes", single_pass_bytes,
               "zero opens on reuse, missing response and truncated stream rejected")
+        print("PASS download no readback, original checkpoint timestamps, zero GET on complete pairs")
         print("PASS 6 simultaneous LFS streams, 6 clients, 1 commit at a time, failure isolation, retry, receipt recovery")
         print("PASS 26 to 39, 78 exact objects, repeat, partial, wrong CSDW, same-size corruption, remote conflict")
 

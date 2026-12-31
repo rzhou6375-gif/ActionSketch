@@ -31,7 +31,9 @@ slow/<task>/<kind>_42/TRAINING_COMPLETE.json
 
 Use the original, immutable training outputs. The uploader uses the training receipt's SHA-256 and file size directly for ModelScope LFS. There is no local weight hash pass or staging copy. A new weight is read once as the upload consumes it. Matching remote files and existing LFS objects require no weight reads. The tool checks file size and recorded modification time when available. These metadata checks cannot detect corruption that preserves both. Use the original source directory if a copy has different timestamps.
 
-After sending a weight the uploader checks the remote listing before publishing the small receipt. A different remote file blocks that pair. Rerun to skip completed pairs and resume missing ones. An interrupted individual file may need to restart. No Fast features, temporary checkpoints, optimizer states, data packs or logs are selected. Download checks are unchanged.
+After sending a weight the uploader checks the remote listing before publishing the small receipt. A different remote file blocks that pair. Rerun to skip completed pairs and resume missing ones. An interrupted individual file may need to restart. No Fast features, temporary checkpoints, optimizer states, data packs or logs are selected.
+
+New downloads use the SDK's existing integrity check during transfer or range assembly. After it succeeds, the tool keeps the training file timestamp and publishes without a second read. An adjacent digest receipt binds the downloaded file to its device, inode, byte count and timestamps. Unchanged downloads and evaluation workers reuse it without reading the weight again. A local file without a matching receipt is checked once before adoption.
 
 `READY` lists the available exports, `PENDING` means no completion record was found, and `INVALID` identifies a record or weight that did not pass the local checks. The upload summary reports both verified and planned counts. Completing all currently available exports does not mean all training has finished.
 
