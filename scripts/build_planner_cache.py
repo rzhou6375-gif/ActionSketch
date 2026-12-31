@@ -78,7 +78,7 @@ from actionsketch.schema import (
     decode_b1_from_action_logits_fp64,
 )
 from actionsketch.ckpt_io import fast_verify_enabled
-from actionsketch.planner_cache_io import PLANNER_CACHE_FILES, verify_planner_cache
+from actionsketch.planner_cache_io import PLANNER_CACHE_FILES, array_write_digest, verify_planner_cache
 from planner.calvin_common import load_calvin_abc_stats, sha256_file, verify_ft_export
 
 
@@ -401,6 +401,8 @@ def main() -> None:
             g_hard_mm = np.lib.format.open_memmap(str(out_dir / "g_D_hard.npy"), mode="w+", dtype=np.int8, shape=(n_rows, 10))
             p_open_mm = np.lib.format.open_memmap(str(out_dir / "p_open.npy"), mode="w+", dtype=np.float32, shape=(n_rows, 10))
             filled_mm[:] = False
+            outputs = (filled_mm, row_sig_mm, arg_bins_mm, g_hard_mm, p_open_mm)
+            digests = {Path(array.filename).name: array_write_digest(array) for array in outputs}
 
             for r in range(world_size):
                 rs = r * per_rank
@@ -419,6 +421,8 @@ def main() -> None:
                     g_hard_mm[rs + off : rs + off2] = s_gh[off:off2]
                     p_open_mm[rs + off : rs + off2] = s_po[off:off2]
                     filled_mm[rs + off : rs + off2] = True
+                    for array in outputs:
+                        digests[Path(array.filename).name].update(array[rs + off : rs + off2])
                 del s_sig, s_bins, s_gh, s_po
 
             if int(filled_mm.sum()) != n_rows:
@@ -466,13 +470,14 @@ def main() -> None:
                     max_diffs["p_open"] = max(max_diffs["p_open"], max(d_po, 1e-30))
 
             full_action_stats = _compute_full_action_stats_fp64(store, arg_bins_mm)
-            del filled_mm, row_sig_mm, arg_bins_mm, g_hard_mm, p_open_mm
+            del outputs, array, filled_mm, row_sig_mm, arg_bins_mm, g_hard_mm, p_open_mm
             shutil.rmtree(shard_dir, ignore_errors=True)
 
             if any(v != 0.0 for v in max_diffs.values()):
                 raise RuntimeError(f"Planner cache failed exact 0.0 live parity check: max_diffs={max_diffs}")
 
-            file_shas = {fn: sha256_file(out_dir / fn) for fn in PLANNER_CACHE_FILES}
+            file_shas = {fn: digest.hexdigest() for fn, digest in digests.items()}
+            file_shas[wte_dst.name] = sha256_file(wte_dst)
             final_manifest = {
                 "n_windows": n_rows,
                 "batch_size": bsz_cfg,

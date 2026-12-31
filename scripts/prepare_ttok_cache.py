@@ -250,7 +250,7 @@ def train_and_select_ttok(
         if (
             rep_k_ok
             and rep.get("ttok_train_contract") == ttok_contract
-            and rep.get("ttok_file_sha256") == hashlib.sha256(ttok_path.read_bytes()).hexdigest()
+            and rep.get("ttok_file_sha256") == _sha256_file_chunked(ttok_path)
         ):
             print(f"[Stage-1] Found existing verified T_tok at {ttok_path}, skipping training.", flush=True)
             skip_ttok[0] = True
@@ -559,7 +559,7 @@ def train_and_select_ttok(
             os.replace(tmp_ttok, ttok_path)
             for k_val in kernels_t:
                 save_frozen_ttok(str(out_dir / f"ttok_k{k_val}.pt"), models_k[k_val], metrics)
-            metrics["ttok_file_sha256"] = hashlib.sha256(ttok_path.read_bytes()).hexdigest()
+            metrics["ttok_file_sha256"] = _sha256_file_chunked(ttok_path)
             tmp_rep = out_dir / ".ttok_eval_report.json.tmp"
             tmp_rep.write_text(json.dumps(metrics, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             os.replace(tmp_rep, ttok_report_p)

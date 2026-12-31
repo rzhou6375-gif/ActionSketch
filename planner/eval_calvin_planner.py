@@ -56,6 +56,7 @@ from actionsketch.eval_utils import (
 )
 from actionsketch.calvin_dataset import DEFAULT_CALVIN_STATS_PATH
 
+from actionsketch.ckpt_io import fast_verify_enabled
 from planner.calvin_common import (
     ACTION_BINS,
     ACTION_OFFSET,
@@ -488,7 +489,7 @@ def run_coordinator(args):
         stats_info=stats_info,
         include_source_hz=include_source_hz,
         allow_diagnostic_ckpt=args.allow_diagnostic_ckpt,
-        verify_weights_sha=True,
+        verify_weights_sha=args.allow_diagnostic_ckpt or not fast_verify_enabled(),
     )
 
     args.output.mkdir(parents=True, exist_ok=True)

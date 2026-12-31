@@ -18,6 +18,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from as_shared_guard import shared_guard, sync_fd
+from actionsketch.planner_cache_io import array_write_digest
 from planner.calvin_common import (
     BODY_TOKENS,
     CACHE_KIND,
@@ -221,6 +222,8 @@ def main() -> None:
         txt_mm = np.lib.format.open_memmap(str(tmp_dir / "text_ids.npy"), mode="w+", dtype=np.int32, shape=(total_rows, TEXT_LEN))
         txt_ns_mm = np.lib.format.open_memmap(str(tmp_dir / "text_ids_nostate.npy"), mode="w+", dtype=np.int32, shape=(total_rows, TEXT_LEN))
 
+        outputs = {"cur": cur_mm, "goal": goal_mm, "act": act_mm, "txt": txt_mm, "txt_ns": txt_ns_mm}
+        digests = {Path(array.filename).name: array_write_digest(array) for array in outputs.values()}
         offsets = []
         cursor = 0
         for ref in shards:
@@ -250,11 +253,10 @@ def main() -> None:
                 s_idx = res["shard_idx"]
                 off = offsets[s_idx]
                 n = res["rows"]
-                cur_mm[off : off + n] = res["cur"]
-                goal_mm[off : off + n] = res["goal"]
-                act_mm[off : off + n] = res["act"]
-                txt_mm[off : off + n] = res["txt"]
-                txt_ns_mm[off : off + n] = res["txt_ns"]
+                for key, array in outputs.items():
+                    block = np.ascontiguousarray(res[key], dtype=array.dtype)
+                    array[off : off + n] = block
+                    digests[Path(array.filename).name].update(block)
                 if res["max_body"] > max_body_global:
                     max_body_global = res["max_body"]
                 if res["golden"] is not None:
@@ -272,14 +274,14 @@ def main() -> None:
         act_mm.flush()
         txt_mm.flush()
         txt_ns_mm.flush()
-        del cur_mm, goal_mm, act_mm, txt_mm, txt_ns_mm
+        del outputs, array, cur_mm, goal_mm, act_mm, txt_mm, txt_ns_mm
 
         files_meta = {}
         for fn in ("cur_rgb.npy", "goal_rgb.npy", "action.npy", "text_ids.npy", "text_ids_nostate.npy"):
             fp = tmp_dir / fn
             with fp.open("rb") as fh:
                 sync_fd(fh.fileno(), readonly=True)
-            files_meta[fn] = {"bytes": fp.stat().st_size, "sha256": sha256_file(fp)}
+            files_meta[fn] = {"bytes": fp.stat().st_size, "sha256": digests[fn].hexdigest()}
 
         receipt = {
             "kind": CACHE_KIND,

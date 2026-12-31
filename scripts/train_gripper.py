@@ -113,11 +113,26 @@ def _sha256_file_stream(path: Path, chunk_bytes: int = 16 * 1024 * 1024) -> str:
     return h.hexdigest()
 
 
-def _atomic_save_npy(path: Path, arr: np.ndarray) -> None:
+class _DigestWriter:
+    def __init__(self, output):
+        self.output = output
+        self.digest = hashlib.sha256()
+
+    def write(self, block):
+        size = self.output.write(block)
+        if size != len(block):
+            raise OSError("Incomplete cache write")
+        self.digest.update(block)
+        return size
+
+
+def _atomic_save_npy(path: Path, arr: np.ndarray, *, hash_output: bool = False) -> Optional[str]:
     tmp = path.with_name(path.name + ".tmp")
     with tmp.open("wb") as f:
-        np.save(f, arr)
+        target = _DigestWriter(f) if hash_output else f
+        np.save(target, arr)
     os.replace(str(tmp), str(path))
+    return target.digest.hexdigest() if hash_output else None
 
 
 def _format_dp_decode_key(dp_margin: float, tau_g: float) -> str:
@@ -656,9 +671,9 @@ def build_c1_fp64_cache_ddp(
                 raise RuntimeError(f"Missing windows on {role}: {int((~filled).sum())}")
             if not np.isfinite(full_arr).all():
                 raise FloatingPointError(f"Non-finite values in {role}_A_end64!")
-            _atomic_save_npy(final_p, full_arr)
+            digest = _atomic_save_npy(final_p, full_arr, hash_output=True)
             _atomic_save_npy(cache_dir / f"{role}_window_indices.npy", indices)
-            return _sha256_file_stream(final_p)
+            return digest
 
         file_sha = _run_rank0_synchronized(rank, device, _merge_on_rank0, f"c1_merge_{role}") or ""
         dist.barrier()
@@ -813,12 +828,20 @@ def validate_and_load_c1_cache(
     if ho_win_idx.dtype != np.int64 or ho_win_idx.ndim != 1 or (not np.array_equal(ho_win_idx, exp_ho)):
         raise ValueError("holdout_window_indices.npy does not match canonical holdout!")
 
+    from actionsketch.ckpt_io import is_sha256_digest
+
     tr_mm = np.load(str(tr_arr_p), mmap_mode="r")
     ho_mm = np.load(str(ho_arr_p), mmap_mode="r")
     if tr_mm.shape != (cached_epochs, len(exp_tr), 2, 5, 6) or tr_mm.dtype != np.float64:
         raise ValueError(f"Invalid train_A_end64 shape/dtype: {tr_mm.shape} {tr_mm.dtype}")
     if ho_mm.shape != (1, len(exp_ho), 2, 5, 6) or ho_mm.dtype != np.float64:
         raise ValueError(f"Invalid holdout_A_end64 shape/dtype: {ho_mm.shape} {ho_mm.dtype}")
+
+    for path, array, key in ((tr_arr_p, tr_mm, "train"), (ho_arr_p, ho_mm, "holdout")):
+        if path.stat().st_size != array.offset + array.nbytes:
+            raise ValueError(f"C1 payload size mismatch: {path}")
+        if not is_sha256_digest(c1_man.get(f"{key}_a_end64_sha256")):
+            raise ValueError(f"Invalid C1 digest: {path}")
 
     tr_st = c1_man.get("train_stats")
     ho_st = c1_man.get("holdout_stats")
@@ -1986,7 +2009,7 @@ def main() -> None:
                 observed_proprio: Optional[bool] = None
                 for st_n, cp in cand_paths:
                     staged_cp = stage_ckpt_for_load(cp)
-                    ck_g = torch.load(str(staged_cp), map_location="cpu", weights_only=False)
+                    ck_g = torch.load(str(staged_cp), map_location="cpu", weights_only=False, mmap=checkpoint_mmap_enabled(staged_cp))
                     if ck_g.get("schema_sha256") != SCHEMA_SHA256_V8:
                         raise ValueError(f"Existing gripper ckpt {cp.name} schema_sha256 mismatch!")
                     if ck_g.get("gripper_schema_version") != GRIPPER_SCHEMA_VERSION_V3 or (not bool(ck_g.get("u3_online", False))):
@@ -2153,7 +2176,8 @@ def main() -> None:
                 u_hi6_t = None
         else:
             man_p = c1_dir / "c1_manifest.json"
-            if not man_p.is_file():
+            building_cache = not man_p.is_file()
+            if building_cache:
                 build_c1_fp64_cache_ddp(
                     cache_dir=c1_dir, af_model=af_model, dino=dino, ttok=ttok, store=store, wte_gpu=wte_gpu,
                     device=device, rank=rank, world_size=world_size, split=args.split, epochs=args.epochs,
@@ -2172,7 +2196,7 @@ def main() -> None:
                 c1_loaded = validate_and_load_c1_cache(
                     cache_dir=c1_dir, store=store, split=args.split, requested_epochs=int(args.epochs), base_seed=int(args.seed),
                     af_weights_sha256=af_weights_sha256, af_cfg=af_ck.get("cfg"), af_ode_contract=af_ode_contract,
-                    frontend_manifest=actual_frontend_manifest, verify_payload_hashes=(rank == 0),
+                    frontend_manifest=actual_frontend_manifest, verify_payload_hashes=(rank == 0 and (not building_cache or not fast_verify_enabled())),
                 )
             except Exception as exc:
                 c1_err_msg = f"[rank {rank}] {type(exc).__name__}: {exc}"
@@ -2480,7 +2504,7 @@ def main() -> None:
             steps_map = {}
             for st_n, cp in saved_ckpts:
                 staged_cp = stage_ckpt_for_load(cp)
-                ck_g = torch.load(str(staged_cp), map_location="cpu", weights_only=False)
+                ck_g = torch.load(str(staged_cp), map_location="cpu", weights_only=False, mmap=checkpoint_mmap_enabled(staged_cp))
                 gm = AFv8GripperRefiner(AFv8GripperConfig(**ck_g["cfg"])).to(device=device, dtype=torch.float32)
                 _verify_ckpt_buffers(gm, ck_g.get("model"), f"Saved Gripper step={st_n}")
                 g_sh = ck_g["ema"]["shadow"]

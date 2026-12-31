@@ -84,6 +84,7 @@ from actionsketch.ttok import PosteriorCommutingLifterV8, load_frozen_ttok
 from actionsketch import eval_utils as eu
 from actionsketch import frontends as ff
 from actionsketch import calvin_dataset as c3
+from actionsketch.ckpt_io import fast_verify_enabled
 from planner import calvin_common as cfc
 
 DEFAULT_OFF1000_SEQ = eu.DEFAULT_SEQUENCES_JSON
@@ -1202,6 +1203,22 @@ def _enable_determinism(seed: int, strict: bool = True) -> None:
     torch.use_deterministic_algorithms(strict, warn_only=False)
 
 
+def _checkpoint_identity(path: Path) -> str:
+    stat = path.stat()
+    return json.dumps([str(path.resolve()), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns])
+
+
+def _worker_checkpoint_sha(path: Path) -> str:
+    from actionsketch.ckpt_io import is_sha256_digest
+
+    if fast_verify_enabled():
+        shared = json.loads(os.environ.get("AF_EVAL_FILE_DIGESTS", "{}"))
+        digest = shared.get(_checkpoint_identity(path))
+        if is_sha256_digest(digest):
+            return digest
+    return cfc.sha256_file(path)
+
+
 def _run_worker(args: argparse.Namespace) -> None:
     if args.ode_solver == "mid1_euler" and args.ode_grid != "k4_front":
         raise ValueError(
@@ -1233,11 +1250,7 @@ def _run_worker(args: argparse.Namespace) -> None:
     stats_info = c3.get_default_calvin_abc_stats(args.calvin_stats_path)
     q01_eff, q99_eff = stats_info["q01_eff"], stats_info["q99_eff"]
     holdout_path: Optional[Path] = Path(args.holdout_json_path) if str(args.holdout_json_path).strip() else None
-    actual_frontend_manifest = ff.compute_frozen_frontend_manifest(
-        args.planner_checkpoint, args.dino_dir, args.calvin_stats_path, holdout_path
-    )
-
-    from actionsketch.ckpt_io import stage_ckpt_for_load
+    from actionsketch.ckpt_io import checkpoint_mmap_enabled, stage_ckpt_for_load
 
     if bool(args.planner_only):
         if args.gripper_checkpoint or bool(args.gripper_dp_only):
@@ -1262,13 +1275,10 @@ def _run_worker(args: argparse.Namespace) -> None:
             q99_eff=q99_eff,
             device=device,
         )
-        _p_w_sha = ""
-        _p_ck_m = actual_frontend_manifest.get("planner_ckpt") if isinstance(actual_frontend_manifest, dict) else None
-        if isinstance(_p_ck_m, dict) and isinstance(_p_ck_m.get("weights"), list):
-            for _wf in _p_ck_m["weights"]:
-                if isinstance(_wf, dict) and _wf.get("name") == "model.safetensors" and _wf.get("sha256"):
-                    _p_w_sha = str(_wf["sha256"])
-                    break
+        planner_files = ff._frontend_dir_fingerprint(args.planner_checkpoint)
+        _p_w_sha = next(
+            (item["sha256"] for item in planner_files["weights"] if item["name"] == "model.safetensors"), ""
+        )
         worker_model_meta: Dict[str, Any] = {
             "eval_mode": "planner_only_p64_ge_0p5",
             "planner_checkpoint": str(args.planner_checkpoint.resolve()),
@@ -1297,9 +1307,13 @@ def _run_worker(args: argparse.Namespace) -> None:
         if args.checkpoint is None:
             raise ValueError("--checkpoint is required unless --planner-only is passed!")
         staged_af_ckpt = stage_ckpt_for_load(args.checkpoint.resolve(strict=True))
-        ck = torch.load(str(staged_af_ckpt), map_location="cpu", weights_only=False)
+        ck = torch.load(str(staged_af_ckpt), mmap=checkpoint_mmap_enabled(staged_af_ckpt), map_location="cpu", weights_only=False)
         if ck.get("schema_sha256") != SCHEMA_SHA256_V8:
             raise ValueError(f"schema_sha256 mismatch: {ck.get('schema_sha256')} != {SCHEMA_SHA256_V8}")
+        actual_frontend_manifest = ff.compute_frozen_frontend_manifest(
+            args.planner_checkpoint, args.dino_dir, args.calvin_stats_path, holdout_path,
+            expected=ck.get("frontend_manifest"),
+        )
         if ck.get("frontend_manifest") != actual_frontend_manifest:
             raise ValueError("Checkpoint frontend_manifest mismatch vs live Planner/DINO/stats!")
         cfg_dict = dict(ck["cfg"])
@@ -1366,7 +1380,7 @@ def _run_worker(args: argparse.Namespace) -> None:
             raise ValueError("--gripper-dp-only with p0_p5 does not support shift_late!")
         if args.gripper_checkpoint:
             staged_g_ckpt = stage_ckpt_for_load(Path(args.gripper_checkpoint).resolve(strict=True))
-            g_ck = torch.load(str(staged_g_ckpt), map_location="cpu", weights_only=False)
+            g_ck = torch.load(str(staged_g_ckpt), mmap=checkpoint_mmap_enabled(staged_g_ckpt), map_location="cpu", weights_only=False)
             g_schema = g_ck.get("gripper_schema_version")
             if g_schema not in (GRIPPER_SCHEMA_VERSION, GRIPPER_SCHEMA_VERSION_V2, GRIPPER_SCHEMA_VERSION_V3):
                 raise ValueError(f"unsupported gripper_schema_version={g_schema!r}")
@@ -1507,7 +1521,7 @@ def _run_worker(args: argparse.Namespace) -> None:
             gripper_model.eval().requires_grad_(False)
             gripper_meta = {
                 "checkpoint": str(Path(args.gripper_checkpoint).resolve()),
-                "gripper_file_sha256": cfc.sha256_file(staged_g_ckpt),
+                "gripper_file_sha256": _worker_checkpoint_sha(staged_g_ckpt),
                 "gripper_schema_version": effective_gripper_schema,
                 "gripper_phase_mode": effective_gripper_phase_mode,
                 "step": g_ck.get("step"),
@@ -1554,7 +1568,7 @@ def _run_worker(args: argparse.Namespace) -> None:
         worker_model_meta = {
             "eval_mode": "af_eval",
             "checkpoint": str(args.checkpoint.resolve()),
-            "checkpoint_file_sha256": cfc.sha256_file(staged_af_ckpt),
+            "checkpoint_file_sha256": _worker_checkpoint_sha(staged_af_ckpt),
             "af_weights_sha256": loaded_af_weights_sha256,
             "step": ck.get("step"),
             "cfg": ck.get("cfg"),
@@ -1874,7 +1888,7 @@ def _run_coordinator(args: argparse.Namespace) -> None:
         expected_q99_eff=stats_info["q99_eff"],
         expected_include_source_hz=True,
         allow_diagnostic_ckpt=False,
-        verify_weights_sha=True,
+        verify_weights_sha=not fast_verify_enabled(),
     )
 
     args.output.mkdir(parents=True, exist_ok=True)
@@ -1886,8 +1900,9 @@ def _run_coordinator(args: argparse.Namespace) -> None:
     eval_src_sha = compute_eval_source_files_sha256_v8(SCRIPT_DIR)
     _g_src_p = REPO_ROOT / "actionsketch" / "gripper.py"
     gripper_src_sha = hashlib.sha256(_g_src_p.read_bytes()).hexdigest() if _g_src_p.is_file() else ""
-    from actionsketch.ckpt_io import stage_ckpt_for_load
+    from actionsketch.ckpt_io import checkpoint_mmap_enabled, stage_ckpt_for_load
 
+    checkpoint_paths = []
     if bool(args.planner_only):
         if args.gripper_checkpoint or bool(args.gripper_dp_only):
             raise ValueError("--planner-only forbids --gripper-checkpoint and --gripper-dp-only!")
@@ -1900,7 +1915,8 @@ def _run_coordinator(args: argparse.Namespace) -> None:
         if args.checkpoint is None:
             raise ValueError("--checkpoint is required unless --planner-only is passed!")
         staged_af_hdr = stage_ckpt_for_load(args.checkpoint.resolve(strict=True))
-        ck_hdr = torch.load(str(staged_af_hdr), map_location="meta", weights_only=False)
+        checkpoint_paths.append(staged_af_hdr)
+        ck_hdr = torch.load(str(staged_af_hdr), mmap=checkpoint_mmap_enabled(staged_af_hdr), map_location="meta", weights_only=False)
         g_schema_hdr = "dp_only_dual_phase" if bool(args.gripper_dp_only) else ""
         g_phase_hdr = "p0_p5" if bool(args.gripper_dp_only) else "p5_only"
         g_cfg_hdr = {}
@@ -1911,7 +1927,8 @@ def _run_coordinator(args: argparse.Namespace) -> None:
             raise ValueError("--gripper-dp-only with p0_p5 does not support shift_late!")
         if args.gripper_checkpoint:
             staged_g_hdr = stage_ckpt_for_load(Path(args.gripper_checkpoint).resolve(strict=True))
-            g_hdr = torch.load(str(staged_g_hdr), map_location="meta", weights_only=False)
+            checkpoint_paths.append(staged_g_hdr)
+            g_hdr = torch.load(str(staged_g_hdr), mmap=checkpoint_mmap_enabled(staged_g_hdr), map_location="meta", weights_only=False)
             g_schema_hdr = str(g_hdr.get("gripper_schema_version", ""))
             if g_schema_hdr not in (GRIPPER_SCHEMA_VERSION, GRIPPER_SCHEMA_VERSION_V2, GRIPPER_SCHEMA_VERSION_V3):
                 raise ValueError(f"unsupported gripper_schema_version={g_schema_hdr!r}")
@@ -1957,6 +1974,13 @@ def _run_coordinator(args: argparse.Namespace) -> None:
         ).encode("utf-8")
     ).hexdigest()[:16]
 
+    digests = {}
+    if num_workers > 1 and fast_verify_enabled():
+        for path in checkpoint_paths:
+            identity = _checkpoint_identity(path)
+            digests[identity] = cfc.sha256_file(path)
+            if _checkpoint_identity(path) != identity:
+                raise RuntimeError(f"Checkpoint changed during evaluation setup: {path}")
     eu.install_sigterm_exit_handler()
     procs = []
     try:
@@ -1968,6 +1992,7 @@ def _run_coordinator(args: argparse.Namespace) -> None:
             env.pop("DISPLAY", None)
             env.pop("WAYLAND_DISPLAY", None)
             env.update(
+                AF_EVAL_FILE_DIGESTS=json.dumps(digests),
                 AF_EVAL_WORKER_ID=f"{cache_tag}_g{safe_gpu}_w{wid}",
                 TRITON_CACHE_DIR=f"/tmp/triton_v8_eval_{cache_tag}_g{safe_gpu}_w{wid}",
                 TORCHINDUCTOR_CACHE_DIR=f"/tmp/inductor_v8_eval_{cache_tag}_g{safe_gpu}_w{wid}",

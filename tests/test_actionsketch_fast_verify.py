@@ -164,3 +164,44 @@ def test_shared_direct_respects_explicit_transport_policy(tmp_path, monkeypatch)
     monkeypatch.setenv("ACTIONSKETCH_STAGE_RESUME", "0")
     with pytest.raises(ckpt_io.CkptStageError, match="REQUIRE_NASTK"):
         ckpt_io.stage_resume_for_load(tmp_path)
+
+
+def test_eval_workers_reuse_digest_only_for_the_same_file(tmp_path, monkeypatch):
+    from scripts import eval_calvin as evaluation
+
+    path = tmp_path / "af.pt"
+    path.write_bytes(b"first")
+    digest = hashlib.sha256(b"first").hexdigest()
+    shared = {evaluation._checkpoint_identity(path): digest}
+    monkeypatch.setenv("AF_EVAL_FILE_DIGESTS", json.dumps(shared))
+    monkeypatch.setenv("ACTIONSKETCH_FAST_VERIFY", "1")
+    with monkeypatch.context() as local:
+        local.setattr(evaluation.cfc, "sha256_file", lambda path: pytest.fail("duplicate read"))
+        assert evaluation._worker_checkpoint_sha(path) == digest
+    replacement = tmp_path / "new.pt"
+    replacement.write_bytes(b"other")
+    replacement.replace(path)
+    assert evaluation._worker_checkpoint_sha(path) == hashlib.sha256(b"other").hexdigest()
+    monkeypatch.setenv("ACTIONSKETCH_FAST_VERIFY", "0")
+    monkeypatch.setattr(evaluation.cfc, "sha256_file", lambda path: "strict")
+    assert evaluation._worker_checkpoint_sha(path) == "strict"
+
+
+def test_written_cache_digests_match_npy_bytes(tmp_path):
+    from actionsketch.planner_cache_io import array_write_digest
+    from scripts import train_gripper
+
+    path = tmp_path / "merged.npy"
+    data = np.arange(60, dtype=np.float64).reshape(10, 6)
+    digest = train_gripper._atomic_save_npy(path, data, hash_output=True)
+    assert digest == hashlib.sha256(path.read_bytes()).hexdigest()
+    np.testing.assert_array_equal(np.load(path), data)
+    for dtype in (np.int16, np.uint8, np.bool_, np.float32):
+        target = tmp_path / f"{dtype.__name__}.npy"
+        array = np.lib.format.open_memmap(target, mode="w+", dtype=dtype, shape=data.shape)
+        digest = array_write_digest(array)
+        for start in range(0, len(data), 3):
+            array[start:start + 3] = data[start:start + 3]
+            digest.update(array[start:start + 3])
+        array.flush()
+        assert digest.hexdigest() == hashlib.sha256(target.read_bytes()).hexdigest()

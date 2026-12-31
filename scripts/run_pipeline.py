@@ -482,6 +482,17 @@ def sha256_file(path: Path, chunk_bytes: int = 8 << 20) -> str:
     return digest
 
 
+def _copy_with_digest(source, destination, digest) -> None:
+    while True:
+        block = source.read(8 << 20)
+        if not block:
+            return
+        if destination.write(block) != len(block):
+            raise OSError("Incomplete file write")
+        if digest is not None:
+            digest.update(block)
+
+
 def _is_valid_sha256(val: Any) -> bool:
     return isinstance(val, str) and len(val) == 64 and all(c in "0123456789abcdefABCDEF" for c in val)
 
@@ -1234,10 +1245,16 @@ class ModelScopeSync:
             for local_path, remote_path in pairs:
                 sz = local_path.stat().st_size
                 if sz > 10 * 1024 * 1024:
-                    oid = sha256_file(local_path)
+                    digest = hashlib.sha256()
+                    with tempfile.NamedTemporaryFile(dir=tmp_repo, delete=False) as staged:
+                        with local_path.open("rb") as source:
+                            _copy_with_digest(source, staged, digest)
+                        if staged.tell() != sz:
+                            raise RuntimeError(f"File size changed during LFS upload: {local_path}")
+                    oid = digest.hexdigest()
                     lfs_dst = tmp_repo / ".git" / "lfs" / "objects" / oid[:2] / oid[2:4] / oid
                     lfs_dst.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(str(local_path), str(lfs_dst))
+                    os.replace(staged.name, lfs_dst)
                     ptr = f"version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {sz}\n".encode("ascii")
                     blob_sha = _git(tmp_repo, ["hash-object", "-w", "--stdin"], inp=ptr).decode("ascii").strip()
                     lfs_oids.append(oid)
@@ -1405,14 +1422,15 @@ class ModelScopeSync:
                 with urllib.request.urlopen(req, timeout=180) as resp:
                     status = getattr(resp, "status", 200)
                     mode = "ab" if (existing_sz > 0 and status == 206) else "wb"
+                    digest = hashlib.sha256() if expected_sha256 else None
+                    if mode == "ab":
+                        with tmp.open("rb") as partial:
+                            for block in iter(lambda: partial.read(8 << 20), b""):
+                                digest.update(block)
                     with tmp.open(mode) as out_f:
-                        while True:
-                            chunk = resp.read(8 << 20)
-                            if not chunk:
-                                break
-                            out_f.write(chunk)
+                        _copy_with_digest(resp, out_f, digest)
                 if expected_sha256:
-                    got = sha256_file(tmp)
+                    got = digest.hexdigest()
                     if got != expected_sha256:
                         tmp.unlink(missing_ok=True)
                         raise ValueError(f"SHA mismatch for {remote_rel_path}: {got} != {expected_sha256}")
@@ -2887,8 +2905,10 @@ def _copy_verified_atomically(source: Path, dest: Path, expected: str) -> None:
     with tempfile.NamedTemporaryFile(dir=dest.parent, prefix=".promote-", delete=False) as f:
         tmp = Path(f.name)
     try:
-        shutil.copyfile(source, tmp)
-        if not _is_valid_sha256(expected) or sha256_file(tmp) != expected:
+        digest = hashlib.sha256()
+        with source.open("rb") as src, tmp.open("wb") as dst:
+            _copy_with_digest(src, dst, digest)
+        if not _is_valid_sha256(expected) or digest.hexdigest() != expected:
             raise RuntimeError(f"Copy mismatch: {source.name}")
         os.replace(tmp, dest)
     finally:

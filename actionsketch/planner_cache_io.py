@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,17 @@ _PLANNER_ARRAYS = {
     "p_open.npy": (np.float32, (10,)),
 }
 PLANNER_CACHE_FILES = (*_PLANNER_ARRAYS, "wte_weight.pt")
+
+
+def array_write_digest(array: np.memmap):
+    digest = hashlib.sha256()
+    path = Path(array.filename)
+    with path.open("rb") as written:
+        header = written.read(array.offset)
+    if len(header) != array.offset:
+        raise OSError(f"Incomplete NPY header: {path}")
+    digest.update(header)
+    return digest
 
 
 def verify_planner_cache(

@@ -89,12 +89,12 @@ def test_g_copy_does_not_publish_partial_files(tmp_path, monkeypatch):
         p._copy_verified_atomically(src, dest, "b"*64)
     assert dest.read_bytes() == b"keep"
 
-    def fail_copy(src, tmp):
-        tmp.write_bytes(b"x")
+    def fail_copy(src, tmp, digest):
+        tmp.write(b"x")
         raise OSError("injected copy interruption")
 
     with monkeypatch.context() as m:
-        m.setattr(p.shutil, "copyfile", fail_copy)
+        m.setattr(p, "_copy_with_digest", fail_copy)
         with pytest.raises(OSError):
             p._copy_verified_atomically(src, dest, expected)
     assert dest.read_bytes() == b"keep" and not list(tmp_path.glob(".promote-*"))
@@ -766,5 +766,3 @@ def test_train_gripper_imports_and_stage5_child_recovery_world_size(tmp_path):
     pipe.run_stage5()
     assert pipe.state["stage5"]["train_world_size"] == 8
     assert len(delivered) == 1
-
-

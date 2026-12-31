@@ -467,15 +467,28 @@ if [ -n "${_RESUME_TAG}" ]; then
     "${_resume_python}" -I -B - "${_resume_baselines}/contract.json" "${_BASE_DATA_DIR}" <<'RESUME_CONTRACT_PY'
 import json
 from pathlib import Path
+import re
 import sys
+
+
+def matches_resume_data(saved, data, run):
+    if saved == str(data):
+        return True
+    target = re.fullmatch(r"/mnt/bn/bi-nas/([^/]+)/Data/Research/ZHOURU1/work_h100/baselines_data", str(data))
+    if not target or target[1] in (".", ".."):
+        return False
+    original = f"/mnt/bn/pistis/{target[1]}/DATASET/ZHOURU1/work_h100/baselines_data"
+    expected = data.parent.with_name(f"work_h100_{run.name}") / "baselines_work" / run.name
+    return saved == original and run == expected
+
 
 contract_path, data_dir = map(Path, sys.argv[1:])
 try:
     contract = json.loads(contract_path.read_text(encoding="utf-8"))
-    if not isinstance(contract, dict) or any(
+    data = data_dir.resolve(strict=True)
+    if not isinstance(contract, dict) or not matches_resume_data(contract.get("data_dir"), data, contract_path.parent) or any(
         contract.get(key) != value
         for key, value in {
-            "data_dir": str(data_dir.resolve(strict=True)),
             "local_only": "True",
             "smoke": "False",
             "rc_mode": "rc24",
