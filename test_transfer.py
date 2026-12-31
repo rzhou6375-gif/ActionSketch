@@ -16,6 +16,7 @@ from unittest.mock import patch
 tool = Path(__file__).resolve().with_name("slow.pyz")
 sys.path.insert(0, str(tool))
 from modelscope_hub import HubApi
+from modelscope_hub import _upload
 from modelscope_hub._legacy_api import LegacyClient
 
 m = types.ModuleType("slow")
@@ -86,10 +87,63 @@ def receipt(root, task, kind):
     (weight.parent / "steps_50_pytorch_model.pt").write_bytes(b"ignore")
     (folder / m.RECEIPT).write_text(json.dumps(dict(
         final_ckpt_name=name, final_ckpt_size=len(b), final_ckpt_sha256=hashlib.sha256(b).hexdigest(),
+        final_ckpt_mtime_ns=weight.stat().st_mtime_ns,
         max_steps=steps, successful_steps=steps, seed=42, smoke_run=False, allow_tf32=False,
         target_type="motion" if kind == "motion" else "cmd", use_csdw_weights=kind == "csdw", fold_tag="full",
     )))
     return weight
+
+
+def single_pass_test(api, root, pairs):
+    original_hash = _upload._compute_file_hash
+    original_open = open
+    reads, starts = {}, []
+
+    def forbid_prehash(obj, *args, **kw):
+        assert isinstance(obj, bytes) and len(obj) < 4096
+        return original_hash(obj, *args, **kw)
+
+    def observe_open(path, *args, **kw):
+        if str(path).endswith(".pt"):
+            assert str(path) not in starts
+            starts.append(str(path))
+        return original_open(path, *args, **kw)
+
+    def observe_put(client, upload_url, data, size):
+        assert starts[-1] == data._file.name
+        assert data._file.tell() == 0
+        assert not reads.get(upload_url)
+        result = put(client, upload_url, data, size)
+        reads[upload_url] = data.bytes_read
+        return result
+
+    def reuse(client, repo_id, repo_type, objects):
+        return {obj["oid"]: None for obj in objects}
+
+    p, q, r = pairs
+    remote_copy = (root / q[2]).read_bytes()
+    with patch.object(_upload, "_compute_file_hash", forbid_prehash), patch("builtins.open", observe_open), patch(
+            "io.open", observe_open), patch.object(LegacyClient, "upload_blob", observe_put):
+        assert m.upload(api, root, [p]) == 1
+        assert reads == {p[4]: p[3]} and starts == [str(root / p[2])]
+        assert m.upload(api, root, [p]) == 1
+        del data[p[0]]
+        assert m.upload(api, root, [p]) == 1
+        with patch.object(LegacyClient, "validate_blobs", return_value={}):
+            with contextlib.redirect_stderr(io.StringIO()):
+                assert m.upload(api, root, [q]) == 0
+            assert q[2] not in data and q[0] not in data
+        with patch.object(LegacyClient, "validate_blobs", reuse):
+            blobs[q[4]] = remote_copy
+            assert m.upload(api, root, [q]) == 1
+        assert reads == {p[4]: p[3]} and len(starts) == 1
+        def short_put(client, upload_url, data, size):
+            data.read(32)
+            return {}
+        with patch.object(LegacyClient, "upload_blob", short_put), contextlib.redirect_stderr(io.StringIO()):
+            assert m.upload(api, root, [r]) == 0
+            assert r[2] not in data and r[0] not in data
+    return sum(reads.values())
 
 
 def parallel_test(api, root, pairs):
@@ -173,6 +227,7 @@ def test(no_network):
                 first, bad = m.inventory(root, jobs)
                 assert len(first) == 26 and not bad
                 parallel_test(api, root, first[:9])
+                single_pass_bytes = single_pass_test(api, root, first[9:12])
                 assert m.upload(api, root, first) == 26 and len(data) == 52
                 assert m.download(api, dst, jobs) == 26
                 for task, kind in jobs[26:]:
@@ -180,12 +235,15 @@ def test(no_network):
                 full, bad = m.inventory(root, jobs)
                 assert len(full) == 39 and not bad
                 original = w.read_bytes()
+                prior = w.stat()
                 w.write_bytes(b"X" * len(original))
+                os.utime(w, ns=(prior.st_atime_ns, prior.st_mtime_ns + 2000000000))
                 with contextlib.redirect_stderr(io.StringIO()) as errors:
                     assert m.upload(api, root, [full[-1]]) == 0
                 assert "Source differs" in errors.getvalue()
                 assert len(data) == 52
                 w.write_bytes(original)
+                os.utime(w, ns=(prior.st_atime_ns, prior.st_mtime_ns))
                 assert m.upload(api, root, full) == 39 and len(data) == 78
                 assert m.upload(api, root, full) == 39 and len(data) == 78
                 assert m.download(api, dst, jobs) == 39
@@ -202,6 +260,8 @@ def test(no_network):
                 assert m.upload(api, root, full) == 38
                 assert data[full[0][2]] == b"conflict"
         assert not no_network.called
+        print("PASS no weight prehash, single stream bytes", single_pass_bytes,
+              "zero opens on reuse, missing response and truncated stream rejected")
         print("PASS 6 simultaneous LFS streams, 6 clients, 1 commit at a time, failure isolation, retry, receipt recovery")
         print("PASS 26 to 39, 78 exact objects, repeat, partial, wrong CSDW, same-size corruption, remote conflict")
 

@@ -14,7 +14,7 @@ python -u slow.pyz upload --run-dir /path/to/run
 python -u slow.pyz download --run-dir /path/to/local/run
 ```
 
-Upload uses six workers by default. Each worker streams one weight at a time using its own client. Only repository commits are serialized. If the shared source or network slows down, use `upload --workers 4` or another value from 1 through 6. The setting does not split a single file or change download behavior.
+Upload uses six workers by default. Each worker streams one weight at a time using its own client. Only repository commits are serialized. Look for `UPLOAD workers=6 ... prehash=off` at launch. Each `TRANSFER` marks the start of sending a file and `SENT` reports elapsed seconds through the upload. If the shared source or network slows down, use `upload --workers 4` or another value from 1 through 6. The setting does not split a single file or change download behavior.
 
 From the original training checkout root on the login host, omit `--run-dir` to use the same account and workload layout as the H100 launcher. The download default is `./baselines_work/<TAG>`. Add `--task HammerCleanup_D1` to operate on a single task.
 
@@ -29,7 +29,9 @@ slow/<task>/<kind>_42/checkpoints/steps_<max_steps>_pytorch_model.pt
 slow/<task>/<kind>_42/TRAINING_COMPLETE.json
 ```
 
-The upload checks the SDK-computed LFS size and SHA-256 against the training receipt before sending a weight. It verifies the corresponding remote metadata before sending its completion record. A matching file is reused. A differing file blocks that pair. No Fast features, temporary checkpoints, optimizer states, data packs or logs are selected. Rerun after another set of checkpoints completes or a transfer is interrupted. An interrupted individual file may need to restart.
+Use the original, immutable training outputs. The uploader uses the training receipt's SHA-256 and file size directly for ModelScope LFS. There is no local weight hash pass or staging copy. A new weight is read once as the upload consumes it. Matching remote files and existing LFS objects require no weight reads. The tool checks file size and recorded modification time when available. These metadata checks cannot detect corruption that preserves both. Use the original source directory if a copy has different timestamps.
+
+After sending a weight the uploader checks the remote listing before publishing the small receipt. A different remote file blocks that pair. Rerun to skip completed pairs and resume missing ones. An interrupted individual file may need to restart. No Fast features, temporary checkpoints, optimizer states, data packs or logs are selected. Download checks are unchanged.
 
 `READY` lists the available exports, `PENDING` means no completion record was found, and `INVALID` identifies a record or weight that did not pass the local checks. The upload summary reports both verified and planned counts. Completing all currently available exports does not mean all training has finished.
 
@@ -42,4 +44,4 @@ python build.py /path/to/modelscope_hub-0.7.3-py3-none-any.whl
 python test_transfer.py
 ```
 
-The offline test uses synthetic checkpoints and simulates the network side of upload and download. It verifies six overlapping LFS transfers, serialized commits and recovery after a failed transfer or missing completion record.
+The offline test uses synthetic checkpoints and simulates the network side of upload and download. It verifies zero weight prehashes, single-pass streaming, LFS reuse, six overlapping transfers, serialized commits and recovery after a failed transfer or missing completion record.

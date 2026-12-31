@@ -163,24 +163,48 @@ def upload_client(api):
     return HubApi(endpoint=api._config.endpoint, token=api._config.token)
 
 
-def send_one(api, source, path, length, digest, commit_lock):
+def send_one(api, source, path, length, digest, commit_lock, recorded_mtime=None):
     from modelscope_hub._upload import UploadManager, _upload_mode
 
-    class CheckedUpload(UploadManager):
-        def _upload_blob(self, **kw):
-            require((kw["size"], kw["sha256"]) == (length, digest), "Source differs from completion record")
-            print(f"TRANSFER {path}", flush=True)
-            return super()._upload_blob(**kw)
-
+    class Upload(UploadManager):
         def _commit_with_retry(self, **kw):
             with commit_lock:
                 return super()._commit_with_retry(**kw)
 
-    if path.endswith(".pt"):
-        require(_upload_mode(path, length, "model") == "lfs", "Expected LFS weight")
-    manager = CheckedUpload(api.legacy, api._config, api.openapi, create_repo_fn=None)
-    manager.upload_file(REPO, "model", source, path, revision="master", commit_message=f"Slow final {path}",
-                        disable_tqdm=not sys.stderr.isatty())
+    manager = Upload(api.legacy, api._config, api.openapi, create_repo_fn=None)
+    message = f"Slow final {path}"
+    if not path.endswith(".pt"):
+        return manager.upload_file(REPO, "model", source, path, revision="master", commit_message=message,
+                                   disable_tqdm=not sys.stderr.isatty())
+
+    require(_upload_mode(path, length, "model") == "lfs", "Expected LFS weight")
+    start = time.monotonic()
+    print(f"START {path} size={length} prehash=off", flush=True)
+    locations = api.legacy.validate_blobs(repo_id=REPO, repo_type="model",
+                                          objects=[{"oid": digest, "size": length}])
+    require(digest in locations, "Missing LFS upload response")
+    url = locations[digest]
+    if url is None:
+        print(f"REUSE LFS {path}", flush=True)
+    else:
+        require(isinstance(url, str) and url, "Invalid LFS upload response")
+        with open(source, "rb", buffering=8 << 20) as weight:
+            before = os.fstat(weight.fileno())
+            require(before.st_size == length and recorded_mtime in (None, before.st_mtime_ns),
+                    "Source differs from completion record")
+            print(f"TRANSFER {path}", flush=True)
+            manager._upload_blob(repo_id=REPO, repo_type="model", sha256=digest, size=length,
+                                 data=weight, pre_validated=url, disable_tqdm=not sys.stderr.isatty(),
+                                 tqdm_desc=path)
+            after = os.fstat(weight.fileno())
+            require((before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns),
+                    "Source changed during transfer")
+        print(f"SENT {path} elapsed_s={time.monotonic()-start:.1f}", flush=True)
+    operation = manager._build_operation(path_in_repo=path, path_or_fileobj=source,
+                                         hash_info={"file_size": length, "file_hash": digest},
+                                         upload_mode="lfs", is_uploaded=True)
+    return manager._commit_with_retry(repo_id=REPO, repo_type="model", operations=[operation],
+                                      commit_message=message, revision="master")
 
 
 def upload(api, root, pairs, workers=UPLOAD_WORKERS):
@@ -190,7 +214,7 @@ def upload(api, root, pairs, workers=UPLOAD_WORKERS):
     initial = metadata(api)
     clients = threading.local()
     commit_lock = threading.Lock()
-    print(f"UPLOAD workers={workers} ready={len(pairs)}", flush=True)
+    print(f"UPLOAD workers={workers} ready={len(pairs)} prehash=off", flush=True)
 
     def transfer(pair):
         rel, raw, name, size, digest = pair
@@ -201,6 +225,8 @@ def upload(api, root, pairs, workers=UPLOAD_WORKERS):
             return False
         for path, length, sha, source in files:
             if remote.get(path) == (length, sha):
+                if path == name:
+                    print(f"SKIP {name}", flush=True)
                 continue
             if path in remote:
                 print("CONFLICT refusing overwrite", path, flush=True)
@@ -208,7 +234,8 @@ def upload(api, root, pairs, workers=UPLOAD_WORKERS):
             require((root / rel).read_bytes() == raw, f"Changed receipt: {rel}")
             if not hasattr(clients, "api"):
                 clients.api = upload_client(api)
-            send_one(clients.api, source, path, length, sha, commit_lock)
+            send_one(clients.api, source, path, length, sha, commit_lock,
+                     json.loads(raw).get("final_ckpt_mtime_ns") if path == name else None)
             for delay in (0, 1, 3, 6):
                 if delay:
                     time.sleep(delay)
