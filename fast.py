@@ -112,12 +112,13 @@ def sig(st):
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
-def local_plan(root):
+def local_plan(root, groups=None):
     require(root.is_dir(), "Run directory not found")
-    manifest = checked_path(root, COMMON[-1])
-    require(manifest.is_file(), "Wait for the train-only run to finish: train_only_manifest.json is missing")
-    offline = document(manifest.read_bytes(), COMMON[-1])["spindle_offline_trained"]
-    groups = layout(offline)
+    if groups is None:
+        manifest = checked_path(root, COMMON[-1])
+        require(manifest.is_file(), "Wait for the train-only run to finish: train_only_manifest.json is missing")
+        offline = document(manifest.read_bytes(), COMMON[-1])["spindle_offline_trained"]
+        groups = layout(offline)
     files, missing = {}, []
     for task, names in groups.items():
         total = 0
@@ -257,7 +258,7 @@ def verify_remote(api, expected):
     raise TransferError(f"Remote listing does not match {len(missing)} files including {missing[0]}. Rerun upload.")
 
 
-def upload(api, root, groups, files, workers):
+def upload(api, root, groups, files, workers, *, index_name=INDEX):
     remote = metadata(api)
     get = client_pool(api)
     digests = known_digests(root, files)
@@ -281,7 +282,7 @@ def upload(api, root, groups, files, workers):
         require(name not in remote or remote[name] == identity, f"Remote conflict: {name}")
         if name in remote:
             return name, identity, None
-        require(INDEX not in remote, "Remote export already sealed with a different inventory")
+        require(index_name not in remote, "Remote export already sealed with a different inventory")
         op = retry(lambda: operation(get(), name, data if data is not None else path, digest, size))
         require(sig(path.stat()) == state, f"Source changed: {name}")
         return name, identity, op
@@ -307,18 +308,18 @@ def upload(api, root, groups, files, workers):
     verify_remote(api, uploaded)
     raw = index_bytes(uploaded)
     identity = len(raw), sha(raw)
-    if INDEX not in remote:
-        commit(api, [operation(api, INDEX, raw, identity[1], identity[0])], "complete")
+    if index_name not in remote:
+        commit(api, [operation(api, index_name, raw, identity[1], identity[0])], "complete")
     else:
-        require(remote[INDEX] == identity, "Different completion index")
-    verify_remote(api, {INDEX: identity})
-    print(f"UPLOAD COMPLETE {len(uploaded)} files + {INDEX}", flush=True)
+        require(remote[index_name] == identity, "Different completion index")
+    verify_remote(api, {index_name: identity})
+    print(f"UPLOAD COMPLETE {len(uploaded)} files + {index_name}", flush=True)
 
 
-def download(api, root, workers, task=None):
+def download(api, root, workers, task=None, *, index_name=INDEX, requested_groups=None):
     remote = metadata(api)
-    require(INDEX in remote, "Fast export not complete. Wait for 'UPLOAD COMPLETE' on the uploader.")
-    require(0 < remote[INDEX][0] <= MAX_JSON, "Invalid remote index length")
+    require(index_name in remote, f"Export not ready: {index_name}")
+    require(0 < remote[index_name][0] <= MAX_JSON, "Invalid remote index length")
     get = client_pool(api)
     root.mkdir(parents=True, exist_ok=True)
     tmp = checked_path(root, ".fast_ms_partial")
@@ -338,12 +339,14 @@ def download(api, root, workers, task=None):
                 f"Wrong download result: {name}")
         return path
 
-    raw = fetch(INDEX).read_bytes()
-    require(sha(raw) == remote[INDEX][1], "Invalid completion index")
+    raw = fetch(index_name).read_bytes()
+    require(sha(raw) == remote[index_name][1], "Invalid completion index")
     index = json.loads(raw)
     require(index.get("tag") == TAG, "Wrong run")
     records = index["files"]
-    groups = layout(SPINDLE[0] in records)
+    groups = requested_groups if requested_groups is not None else layout(SPINDLE[0] in records)
+    if callable(groups):
+        groups = groups(SPINDLE[0] in records)
     expected = {n for names in groups.values() for n in names}
     require(set(records) == expected, "Index does not match the full training recipe")
     for n in expected:
