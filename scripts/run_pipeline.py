@@ -56,6 +56,8 @@ def _retry_cluster_io(operation: Callable[[], _T]) -> _T:
 
 def _repo_git_sha(repo_dir: Path) -> str:
     try:
+        if (repo_dir / ".as-source-revision").is_file():
+            return (repo_dir / ".as-source-revision").read_text().strip()
         r = subprocess.run(["git", "-C", str(repo_dir), "rev-parse", "HEAD"], capture_output=True, text=True, timeout=15)
         return r.stdout.strip() if r.returncode == 0 else "unknown"
     except Exception:
@@ -6796,13 +6798,10 @@ class ActionSketchH100Pipeline:
             shutil.rmtree(extract_tmp, ignore_errors=True)
             raise FileNotFoundError(f"Could not locate training/ and validation/ under {extract_tmp}")
 
-        if self.raw_calvin_dir.exists():
-            _archive_path_safe(self.raw_calvin_dir, self.archive_dir, "stale_raw_calvin")
-        os.replace(str(extract_tmp), str(self.raw_calvin_dir))
-        tr_dir, va_dir = self._find_raw_calvin_dirs()
-        assert tr_dir is not None and va_dir is not None
+        tr_dir = self.raw_calvin_dir / tr_tmp.relative_to(extract_tmp)
+        va_dir = self.raw_calvin_dir / va_tmp.relative_to(extract_tmp)
         atomic_write_json(
-            extract_marker,
+            extract_tmp / extract_marker.name,
             {
                 "extracted_utc": _utc_now(),
                 "sha256_manifest_sha": manifest_sha,
@@ -6810,6 +6809,9 @@ class ActionSketchH100Pipeline:
                 "validation_dir": str(va_dir),
             },
         )
+        if self.raw_calvin_dir.exists():
+            _archive_path_safe(self.raw_calvin_dir, self.archive_dir, "stale_raw_calvin")
+        os.replace(str(extract_tmp), str(self.raw_calvin_dir))
         return tr_dir, va_dir
 
     def _verify_stage0_contracts(self) -> Dict[str, Any]:
@@ -7204,7 +7206,11 @@ class ActionSketchH100Pipeline:
         if getattr(self.args, "eval_deferred", False):
             raise RuntimeError("Deferred evaluation requires intact Stage 0 assets, frontends and validation")
 
-        self._stage_predownloaded_hf_assets()
+        input_kind = os.environ.get("ACTIONSKETCH_INPUT_KIND", "") if (
+            self._is_train_only_no_egl() and self.args.skip_hf_download
+        ) else ""
+        if not input_kind:
+            self._stage_predownloaded_hf_assets()
 
         if not bool(self.args.skip_hf_download):
             has_eval_env = (
@@ -7256,12 +7262,13 @@ class ActionSketchH100Pipeline:
                 elif (perm_val_dir / "ep_start_end_ids.npy").is_file():
                     _va_cand = perm_val_dir.resolve()
                     ensure_symlink_or_replace(_va_cand, val_link, allow_replace=True, archive_root=self.archive_dir)
-                if _va_cand is not None:
-                    self._run_parallel_egl_smoke_or_fallback("calvin_env", val_dir=val_link)
+                if _va_cand is not None or input_kind:
+                    if not self._is_train_only_no_egl():
+                        self._run_parallel_egl_smoke_or_fallback("calvin_env", val_dir=val_link)
                     self.state["stage0"] = {
                         "done": True,
                         "raw_training_dir": "pruned_after_stage0_verify",
-                        "raw_validation_dir": str(_va_cand),
+                        "raw_validation_dir": str(_va_cand or ""),
                         "calvin_env_dir": str(calvin_env_dir),
                         "calvin_models_dir": str(calvin_models_dir),
                         **_pre_ver,
@@ -7275,16 +7282,21 @@ class ActionSketchH100Pipeline:
                 recovered_stage0_cache = False
         if recovered_stage0_cache:
             return
+        if input_kind == "cache":
+            raise RuntimeError("Prepared Stage 0 cache unavailable. Run download and data.prepare on the shared mount.")
 
         if not bool(self.args.skip_hf_download):
             if (not self._has_extracted_calvin_ready()) and (not self._has_all_calvin_parts_present()):
                 self._hf_snapshot(self.downloads_dir, ["data/CALVIN_task_ABC_D/**"])
 
         parts_dir = self.downloads_dir / "data" / "CALVIN_task_ABC_D"
-        tr_dir, va_dir = self._verify_and_extract_calvin_dataset(parts_dir)
-        ensure_symlink_or_replace(va_dir, val_link, allow_replace=True, archive_root=self.archive_dir)
-
-        self._run_parallel_egl_smoke_or_fallback("calvin_env", val_dir=val_link)
+        if input_kind == "pack":
+            tr_dir = self.repo_dir / "data" / "calvin" / "cpu-pack"
+            va_dir = val_link.resolve() if val_link.is_dir() else None
+        else:
+            tr_dir, va_dir = self._verify_and_extract_calvin_dataset(parts_dir)
+            ensure_symlink_or_replace(va_dir, val_link, allow_replace=True, archive_root=self.archive_dir)
+            self._run_parallel_egl_smoke_or_fallback("calvin_env", val_dir=val_link)
 
         _prep_nproc = len(self.allowed_all_gpus)
         _prep_io_workers = min(12, max(4, 96 // max(1, _prep_nproc)))
@@ -7325,7 +7337,7 @@ class ActionSketchH100Pipeline:
         verified = self._verify_stage0_contracts()
 
         should_prune_raw = False
-        if bool(self.args.cleanup_raw_parts):
+        if bool(self.args.cleanup_raw_parts) and not input_kind:
             try:
                 va_resolved = va_dir.resolve()
                 raw_root_resolved = self.raw_calvin_dir.resolve()
@@ -7346,7 +7358,7 @@ class ActionSketchH100Pipeline:
         self.state["stage0"] = {
             "done": True,
             "raw_training_dir": ("pruned_after_stage0_verify" if should_prune_raw else str(tr_dir)),
-            "raw_validation_dir": str(va_dir),
+            "raw_validation_dir": str(va_dir or ""),
             "calvin_env_dir": str(calvin_env_dir),
             "calvin_models_dir": str(calvin_models_dir),
             **verified,
@@ -7366,7 +7378,7 @@ class ActionSketchH100Pipeline:
             f"fp={verified['stage0_fingerprint'][:12]}",
             extra_uploads=s0_uploads,
         )
-        if bool(self.args.cleanup_raw_parts):
+        if bool(self.args.cleanup_raw_parts) and not input_kind:
             if parts_dir.is_dir():
                 removed = 0
                 for pf in parts_dir.glob("CALVIN_task_ABC_D.tar.zst.part-*"):

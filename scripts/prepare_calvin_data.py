@@ -65,6 +65,34 @@ from as_shared_guard import sync_fd
 from planner.calvin_common import atomic_write_json, load_calvin_abc_stats, sha256_file
 
 
+class _DigestWriter(io.RawIOBase):
+    def __init__(self, path: Path):
+        super().__init__()
+        self.output = path.open("wb")
+        self.digest = hashlib.sha256()
+
+    def writable(self):
+        return True
+
+    def tell(self):
+        return self.output.tell()
+
+    def write(self, block):
+        size = self.output.write(block)
+        if size != len(block):
+            raise OSError("Incomplete CALVIN output write")
+        self.digest.update(block)
+        return size
+
+    def close(self):
+        if not self.closed:
+            try:
+                self.output.close()
+            finally:
+                super().close()
+
+
+
 def _fixed_list_arr(arr: np.ndarray, width: int, pa_type: pa.DataType) -> pa.Array:
     flat = np.ascontiguousarray(arr).reshape(-1)
     return pa.FixedSizeListArray.from_arrays(pa.array(flat, type=pa_type), int(width))
@@ -124,6 +152,20 @@ def _compute_hist5000_stats(
     }
 
 
+def _stats_from_windows(records, frame_slots, act_all):
+    total = sum(e - s - 8 for _, _, s, e, _ in records)
+    values = np.empty((total * 10, 7), dtype=np.float64)
+    offset = 0
+    for _, _, s, e, _ in records:
+        spans = np.lib.stride_tricks.sliding_window_view(frame_slots[s:e+1], 10)
+        end = offset + spans.size
+        values[offset:end] = act_all[spans.reshape(-1)]
+        offset = end
+    if offset != total * 10:
+        raise AssertionError("Action vector fill mismatch")
+    return _compute_hist5000_stats(values, n_windows=total)
+
+
 def _collect_valid_annotations(
     raw_dir: Path,
 ) -> Tuple[List[Tuple[int, int, int, int, str]], np.ndarray, Dict[str, int]]:
@@ -149,12 +191,25 @@ def _collect_valid_annotations(
     ep_starts_s = ep_starts[order_ep]
     ep_ends_s = ep_ends[order_ep]
 
+    frame_names = None
+    if os.environ.get("ACTIONSKETCH_FAST_VERIFY") == "1":
+        with os.scandir(raw_dir) as entries:
+            frame_names = {
+                name
+                for entry in entries
+                if (name := os.path.normcase(entry.name)).startswith("episode_")
+                and name.endswith(".npz")
+                and entry.is_file()
+            }
     existing_cache: Dict[int, bool] = {}
 
     def _frame_exists(fidx: int) -> bool:
+        name = f"episode_{fidx:07d}.npz"
+        if frame_names is not None:
+            return name in frame_names
         v = existing_cache.get(fidx)
         if v is None:
-            v = (raw_dir / f"episode_{fidx:07d}.npz").is_file()
+            v = (raw_dir / name).is_file()
             existing_cache[fidx] = v
         return v
 
@@ -192,9 +247,7 @@ def _collect_valid_annotations(
     return records, uniq_frames, counts
 
 
-def _load_single_npz_and_preprocess(
-    args_t: Tuple[str, int]
-) -> Tuple[int, bytes, np.ndarray, np.ndarray, torch.Tensor]:
+def _read_frame(args_t: Tuple[str, int]):
     raw_dir_s, fidx = args_t
     fp = os.path.join(raw_dir_s, f"episode_{fidx:07d}.npz")
     with np.load(fp, allow_pickle=False) as z:
@@ -210,8 +263,25 @@ def _load_single_npz_and_preprocess(
         raise FloatingPointError(f"Non-finite obs/act at episode_{fidx:07d}.npz")
     if rel7[6] not in (-1.0, 1.0):
         raise ValueError(f"Non-binary gripper action {rel7[6]} at episode_{fidx:07d}.npz")
-    merged = merge_multiview_rgb(third_rgb=rgb_s, gripper_rgb=rgb_w, rgb_size=256)
-    pix = image_transform(merged)
+    return rgb_s, rgb_w, obs15, rel7
+
+
+def _frame_pixels(rgb_s, rgb_w):
+    return image_transform(merge_multiview_rgb(third_rgb=rgb_s, gripper_rgb=rgb_w, rgb_size=256))
+
+
+def _packed_pixels(frame):
+    static = np.frombuffer(frame, np.uint8, count=STATIC_BYTES).reshape(STATIC_SHAPE)
+    wrist = np.frombuffer(frame, np.uint8, offset=STATIC_BYTES).reshape(WRIST_SHAPE)
+    return _frame_pixels(static, wrist)
+
+
+def _load_single_npz_and_preprocess(
+    args_t: Tuple[str, int]
+) -> Tuple[int, bytes, np.ndarray, np.ndarray, torch.Tensor]:
+    fidx = args_t[1]
+    rgb_s, rgb_w, obs15, rel7 = _read_frame(args_t)
+    pix = _frame_pixels(rgb_s, rgb_w)
     raw_pair = rgb_s.tobytes() + rgb_w.tobytes()
     return fidx, raw_pair, obs15, rel7, pix
 
@@ -313,9 +383,12 @@ def main() -> None:
                 dist.barrier()
             return
 
+        packed_frames = os.environ.get("ACTIONSKETCH_INPUT_KIND") == "pack"
+        if packed_frames:
+            from scripts.calvin_pack import metadata, batches, BIN
         meta_box: List[Any] = [None]
         if rank == 0:
-            records, uniq_frames, ann_counts = _collect_valid_annotations(raw_dir)
+            records, uniq_frames, ann_counts = metadata(raw_dir) if packed_frames else _collect_valid_annotations(raw_dir)
             if len(records) == 0 or len(uniq_frames) == 0:
                 raise RuntimeError(f"No valid CALVIN annotations found under {raw_dir}")
             out_dir.mkdir(parents=True, exist_ok=True)
@@ -327,8 +400,11 @@ def main() -> None:
 
             bin_tmp_path = stage3_dir / ".calvin_abc_lossless_u8.bin.tmp"
             total_bin_bytes = int(len(uniq_frames)) * FRAME_BYTES
-            with bin_tmp_path.open("wb") as bf:
-                bf.truncate(total_bin_bytes)
+            if packed_frames:
+                bin_tmp_path = out_dir / BIN
+            else:
+                with bin_tmp_path.open("wb") as bf:
+                    bf.truncate(total_bin_bytes)
             print(
                 f"[PrepareCALVIN] Valid annotations={len(records):,}, unique_frames={len(uniq_frames):,}, "
                 f"bin_size={total_bin_bytes / (1024**3):.2f} GiB",
@@ -354,37 +430,46 @@ def main() -> None:
         bsz = int(args.batch_size)
         raw_dir_s = str(raw_dir)
         has_pwrite = hasattr(os, "pwrite")
-        bin_fd = os.open(bin_tmp_path_s, os.O_RDWR) if has_pwrite else -1
-        bin_fh = None if has_pwrite else open(bin_tmp_path_s, "r+b")
+        bin_fd = os.open(bin_tmp_path_s, os.O_RDWR) if has_pwrite and not packed_frames else -1
+        bin_fh = None if has_pwrite or packed_frames else open(bin_tmp_path_s, "r+b")
+        if packed_frames:
+            state = np.load(raw_dir / "proprio.npy", mmap_mode="r", allow_pickle=False)[r_start:r_end]
+            obs_local[:] = state[:, :15]
+            act_local[:] = state[:, 15:]
         try:
             t_enc = time.perf_counter()
             with ThreadPoolExecutor(max_workers=int(args.io_workers)) as pool:
+                if packed_frames:
+                    ready = batches(Path(bin_tmp_path_s), r_start, r_cnt, bsz, _packed_pixels, pool)
                 for off in range(0, r_cnt, bsz):
-                    sub_f = my_frames[off : off + bsz]
-                    tasks = [(raw_dir_s, int(fi)) for fi in sub_f.tolist()]
-                    loaded = list(pool.map(_load_single_npz_and_preprocess, tasks))
-                    n_b = len(loaded)
-                    pix_list = []
-                    buf_chunks = []
-                    for j, (_, raw_pair, obs15, rel7, pix) in enumerate(loaded):
-                        obs_local[off + j] = obs15
-                        act_local[off + j] = rel7
-                        pix_list.append(pix)
-                        buf_chunks.append(raw_pair)
-                    byte_off = (r_start + off) * FRAME_BYTES
-                    raw_blob = b"".join(buf_chunks)
-                    if has_pwrite:
-                        written = 0
-                        mv = memoryview(raw_blob)
-                        while written < len(raw_blob):
-                            n_w = os.pwrite(bin_fd, mv[written:], byte_off + written)
-                            if n_w <= 0:
-                                raise IOError(f"Short pwrite at offset {byte_off + written}")
-                            written += n_w
+                    if packed_frames:
+                        pix_list = next(ready)
                     else:
-                        assert bin_fh is not None
-                        bin_fh.seek(byte_off)
-                        bin_fh.write(raw_blob)
+                        sub_f = my_frames[off : off + bsz]
+                        tasks = [(raw_dir_s, int(fi)) for fi in sub_f.tolist()]
+                        loaded = list(pool.map(_load_single_npz_and_preprocess, tasks))
+                        pix_list = []
+                        buf_chunks = []
+                        for j, (_, raw_pair, obs15, rel7, pix) in enumerate(loaded):
+                            obs_local[off + j] = obs15
+                            act_local[off + j] = rel7
+                            pix_list.append(pix)
+                            buf_chunks.append(raw_pair)
+                        byte_off = (r_start + off) * FRAME_BYTES
+                        raw_blob = b"".join(buf_chunks)
+                        if has_pwrite:
+                            written = 0
+                            mv = memoryview(raw_blob)
+                            while written < len(raw_blob):
+                                n_w = os.pwrite(bin_fd, mv[written:], byte_off + written)
+                                if n_w <= 0:
+                                    raise IOError(f"Short pwrite at offset {byte_off + written}")
+                                written += n_w
+                        else:
+                            assert bin_fh is not None
+                            bin_fh.seek(byte_off)
+                            bin_fh.write(raw_blob)
+                    n_b = len(pix_list)
                     pix_t = torch.stack(pix_list, dim=0).to(device=device, dtype=torch.float32, non_blocking=True)
                     with torch.no_grad(), torch.autocast(device.type, enabled=False):
                         codes = vq_model.get_code(pix_t)
@@ -401,7 +486,9 @@ def main() -> None:
                             f"rate={rate:.0f} fr/s elapsed={el:.1f}s",
                             flush=True,
                         )
-            if has_pwrite:
+            if packed_frames:
+                ready.close()
+            elif has_pwrite:
                 sync_fd(bin_fd)
             else:
                 assert bin_fh is not None
@@ -436,19 +523,10 @@ def main() -> None:
             frame_slots[uniq_frames] = np.arange(n_uniq, dtype=np.int32)
 
             total_planner_rows = sum((e - s - 8) for (_, _, s, e, _) in records)
-            all_act_vecs = np.empty((total_planner_rows * 10, 7), dtype=np.float64)
-            v_cur = 0
-            for _, _, s, e, _ in records:
-                n_w = e - s - 8
-                for a in range(s, e - 8):
-                    sl = frame_slots[a : a + 10]
-                    all_act_vecs[v_cur : v_cur + 10] = act_all[sl]
-                    v_cur += 10
-            if v_cur != total_planner_rows * 10:
-                raise AssertionError(f"Action vector fill mismatch: {v_cur} != {total_planner_rows * 10}")
-
-            stats_doc = _compute_hist5000_stats(all_act_vecs, n_windows=total_planner_rows)
-            del all_act_vecs
+            if packed_frames:
+                stats_doc = json.loads((raw_dir / "stats.json").read_bytes())
+            else:
+                stats_doc = _stats_from_windows(records, frame_slots, act_all)
             stats_path = out_dir / "CALVIN_ABC.json"
             atomic_write_json(stats_path, stats_doc)
             if not bool(args.skip_stats_ref_check):
@@ -507,9 +585,10 @@ def main() -> None:
                 )
                 sh_rel = f"shards/physical-{slot:04d}.parquet"
                 sh_p = out_dir / sh_rel
-                pq.write_table(tbl, str(sh_p), compression="zstd", compression_level=3, row_group_size=25000)
+                with _DigestWriter(sh_p) as shard_sink:
+                    pq.write_table(tbl, shard_sink, compression="zstd", compression_level=3, row_group_size=25000)
                 manifest_shards.append(
-                    {"path": sh_rel, "rows": n_sh, "bytes": int(sh_p.stat().st_size), "sha256": sha256_file(sh_p)}
+                    {"path": sh_rel, "rows": n_sh, "bytes": int(sh_p.stat().st_size), "sha256": shard_sink.digest.hexdigest()}
                 )
 
             if global_row != total_planner_rows:
@@ -544,7 +623,7 @@ def main() -> None:
             ofp_l: List[bool] = []
             parent_row = 0
             buf_rows: List[Dict[str, Any]] = []
-            with pa.OSFile(str(arrow_tmp), "wb") as sink, ipc.new_file(sink, arrow_schema) as writer:
+            with _DigestWriter(arrow_tmp) as arrow_sink, ipc.new_file(arrow_sink, arrow_schema) as writer:
                 for slot, aid, s, e, _ in records:
                     L = e - s + 1
                     if L < 11:
@@ -610,15 +689,17 @@ def main() -> None:
             )
             win_tmp = stage3_dir / ".calvin_stage3_windows.parquet.tmp"
             win_dst = stage3_dir / "calvin_stage3_windows.parquet"
-            pq.write_table(win_tbl, str(win_tmp), compression="zstd")
+            with _DigestWriter(win_tmp) as win_sink:
+                pq.write_table(win_tbl, win_sink, compression="zstd")
 
             slots_tmp = stage3_dir / ".calvin_abc_frame_slots.npy.tmp"
             slots_dst = stage3_dir / "calvin_abc_frame_slots.npy"
-            with slots_tmp.open("wb") as sf:
-                np.save(sf, frame_slots)
+            with _DigestWriter(slots_tmp) as slots_sink:
+                np.save(slots_sink, frame_slots)
 
             bin_dst = stage3_dir / "calvin_abc_lossless_u8.bin"
-            os.replace(bin_tmp_path_s, str(bin_dst))
+            if not packed_frames:
+                os.replace(bin_tmp_path_s, str(bin_dst))
             os.replace(str(arrow_tmp), str(arrow_dst))
             os.replace(str(win_tmp), str(win_dst))
             os.replace(str(slots_tmp), str(slots_dst))
@@ -636,9 +717,9 @@ def main() -> None:
                 "n_total_windows": int(n_s3_win),
                 "calvin_stats_sha256": stats_sha,
                 "manifest_sha256": sha256_file(man_path),
-                "frame_slots_sha256": sha256_file(slots_dst),
-                "windows_parquet_sha256": sha256_file(win_dst),
-                "parents_arrow_sha256": sha256_file(arrow_dst),
+                "frame_slots_sha256": slots_sink.digest.hexdigest(),
+                "windows_parquet_sha256": win_sink.digest.hexdigest(),
+                "parents_arrow_sha256": arrow_sink.digest.hexdigest(),
                 "elapsed_s": round(time.perf_counter() - t0, 2),
             }
             atomic_write_json(stage3_dir / "stage3_manifest.json", s3_manifest)

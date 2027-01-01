@@ -1,0 +1,64 @@
+{
+  "dataset": "ZHOURU1/ActionSketch",
+  "files": {
+    "checkpoints/MMaDA-8B-Base/config.json": {
+      "bytes": 1668
+    },
+    "checkpoints/MMaDA-8B-Base/generation_config.json": {
+      "bytes": 121
+    },
+    "checkpoints/MMaDA-8B-Base/special_tokens_map.json": {
+      "bytes": 747
+    },
+    "checkpoints/MMaDA-8B-Base/tokenizer.json": {
+      "bytes": 9747912
+    },
+    "checkpoints/MMaDA-8B-Base/tokenizer_config.json": {
+      "bytes": 51692
+    },
+    "checkpoints/magvitv2/config.json": {
+      "bytes": 66
+    },
+    "checkpoints/magvitv2/pytorch_model.safetensors": {
+      "bytes": 382013656,
+      "sha256": "79656bf974d99c215465a61df5e93b97e03282b0941f62f6294719527873b778"
+    },
+    "checkpoints/planner_init/chat_template.jinja": {
+      "bytes": 346
+    },
+    "checkpoints/planner_init/config.json": {
+      "bytes": 1667
+    },
+    "checkpoints/planner_init/model.safetensors": {
+      "bytes": 16165415072,
+      "sha256": "21bc83827c3bd5479498d8cc7538343f93fdeca3fe6190e0c412ac64e9ad1f1c"
+    },
+    "checkpoints/planner_init/special_tokens_map.json": {
+      "bytes": 747
+    },
+    "checkpoints/planner_init/tokenizer.json": {
+      "bytes": 9747912
+    },
+    "checkpoints/planner_init/tokenizer_config.json": {
+      "bytes": 51347
+    },
+    "data/CALVIN_task_ABC_D/CALVIN_task_ABC_D.tar.zst.sha256": {
+      "bytes": 26780,
+      "sha256": "16b33262b7873c2aa4195e697a4dfd0abdf7fb3497e8c83fef328718a2dfe920"
+    },
+    "eval/sequences_original1000.json": {
+      "bytes": 395692
+    },
+    "models/dinov3/config.json": {
+      "bytes": 744
+    },
+    "models/dinov3/model.safetensors": {
+      "bytes": 342662192,
+      "sha256": "9a21ac3df0c63839d62612dda6f454d816c25611cc7a52966ed5a5a94921dc8b"
+    },
+    "models/dinov3/preprocessor_config.json": {
+      "bytes": 585
+    }
+  },
+  "revision": "ab5e8d5e232e6c7991b1f8b9e9cd3b879511ca7e"
+}

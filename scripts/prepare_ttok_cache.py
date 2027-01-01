@@ -751,6 +751,7 @@ def extract_uD_cache_ddp(
         dist.all_gather_object(need_flags, need_extract)
         progress_rank = next((ri for ri, flg in enumerate(need_flags) if flg), 0)
 
+        planner = None
         if need_extract:
             planner = FrozenPlannerDV61(ckpt_dir=planner_ckpt, device=device, compile_blocks=compile_planner)
             planner.eval()
@@ -853,7 +854,9 @@ def extract_uD_cache_ddp(
                 encoding="utf-8",
             )
             os.replace(tmp_df, done_flag)
-            del llada, blocks, w_f, w_a, planner
+            del llada, blocks, w_f, w_a
+            if rank != 0:
+                del planner
             gc.collect()
             torch.cuda.empty_cache()
 
@@ -888,15 +891,12 @@ def extract_uD_cache_ddp(
             uD_mm = np.load(str(final_uD_path), mmap_mode="r")
             rng_p = np.random.default_rng(202606)
             p_idx = np.sort(rng_p.choice(n_rows, size=min(16, n_rows), replace=False))
-            p_planner = FrozenPlannerDV61(
-                ckpt_dir=planner_ckpt,
-                device=device,
-                compile_blocks=bool(compile_planner),
-            )
-            p_planner.eval()
-            p_llada = p_planner.model.model
+            if planner is None:
+                planner = FrozenPlannerDV61(ckpt_dir=planner_ckpt, device=device, compile_blocks=compile_planner)
+                planner.eval()
+            p_llada = planner.model.model
             p_blocks = p_llada.transformer.blocks
-            p_w_f = p_planner.w_f
+            p_w_f = planner.w_f
             uD_max_abs_diff = 0.0
             uD_b1_max_abs_diff = 0.0
             for wi in p_idx:
@@ -937,7 +937,7 @@ def extract_uD_cache_ddp(
                     uD_max_abs_diff = diff_i
                 if diff_b1_i > uD_b1_max_abs_diff:
                     uD_b1_max_abs_diff = diff_b1_i
-            del p_llada, p_blocks, p_w_f, p_planner
+            del p_llada, p_blocks, p_w_f, planner
             gc.collect()
             torch.cuda.empty_cache()
             if uD_max_abs_diff > 1e-5:

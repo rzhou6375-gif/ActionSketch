@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import time
 import uuid
 
 import numpy as np
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -36,6 +38,7 @@ from planner.calvin_common import (
 _WORKER_TOK = None
 _WORKER_BTOK = None
 _WORKER_INCLUDE_HZ = True
+_SHARD_COLUMNS = ["task_inst", "robot_states", "cur_rgb", "goal_rgb", "action"]
 
 
 def _init_worker(tok_dir: str, include_source_hz: bool) -> None:
@@ -52,15 +55,25 @@ def _init_worker(tok_dir: str, include_source_hz: bool) -> None:
     _WORKER_INCLUDE_HZ = bool(include_source_hz)
 
 
-def _process_one_shard(args: tuple) -> dict:
-    shard_idx, shard_path_str, expected_rows, expected_sha, verify_sha = args
-    p = Path(shard_path_str)
+def _read_shard_table(p: Path, expected_sha: str, verify_sha: bool) -> pa.Table:
+    if verify_sha and os.environ.get("ACTIONSKETCH_FAST_VERIFY") == "1":
+        with pa.memory_map(str(p), "r") as source:
+            actual_sha = hashlib.sha256(source.read_buffer(source.size())).hexdigest()
+            if actual_sha != expected_sha:
+                raise ValueError(f"Shard {p.name} SHA-256 mismatch: {actual_sha} != {expected_sha}")
+            source.seek(0)
+            return pq.read_table(source, columns=_SHARD_COLUMNS)
     if verify_sha:
         actual_sha = sha256_file(p)
         if actual_sha != expected_sha:
             raise ValueError(f"Shard {p.name} SHA-256 mismatch: {actual_sha} != {expected_sha}")
+    return pq.read_table(p, columns=_SHARD_COLUMNS)
 
-    tbl = pq.read_table(p, columns=["task_inst", "robot_states", "cur_rgb", "goal_rgb", "action"])
+
+def _process_one_shard(args: tuple) -> dict:
+    shard_idx, shard_path_str, expected_rows, expected_sha, verify_sha = args
+    p = Path(shard_path_str)
+    tbl = _read_shard_table(p, expected_sha, verify_sha)
     n = tbl.num_rows
     if n != expected_rows:
         raise ValueError(f"Shard {p.name} row count {n} != expected {expected_rows}")
@@ -174,7 +187,8 @@ def main() -> None:
     stats_info = load_calvin_abc_stats(stats_path)
     stats_sha = str(stats_info["sha256"])
     man_path = manifest_path.resolve(strict=True)
-    man_sha = sha256_file(man_path)
+    man_bytes = man_path.read_bytes()
+    man_sha = hashlib.sha256(man_bytes).hexdigest()
     common_sha = sha256_file(Path(__file__).resolve().parent / "calvin_common.py")
     prompt_budget_sha = sha256_file(Path(__file__).resolve().parent / "prompt_budget.py")
 
@@ -204,7 +218,7 @@ def main() -> None:
         return
 
     t0 = time.perf_counter()
-    man = json.loads(man_path.read_text(encoding="utf-8"))
+    man = json.loads(man_bytes.decode("utf-8"))
     if man.get("normalization_stats_sha256") != stats_sha:
         raise ValueError(f"Unexpected manifest stats SHA: {man.get('normalization_stats_sha256')} != {stats_sha}")
     total_rows = int(man["rows"])
@@ -291,7 +305,7 @@ def main() -> None:
             "manifest_sha256": man_sha,
             "normalization_stats_sha256": stats_sha,
             "calvin_ft_common_sha256": common_sha,
-            "prompt_budget_sha256": sha256_file(Path(__file__).resolve().parent / "prompt_budget.py"),
+            "prompt_budget_sha256": prompt_budget_sha,
             "all_shard_sha256_verified": not args.skip_shard_sha,
             "all_rows_canonical_str_float64_verified": True,
             "include_source_hz": bool(include_source_hz),
