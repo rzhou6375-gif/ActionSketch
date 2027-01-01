@@ -294,18 +294,8 @@ def refresh(work):
 
 
 def train(work):
-    from scripts.calvin_pack import packed
-    doc = read(work / "as-prepared.json")
-    if doc.get("revision") != SPEC["revision"] or doc.get("kind") not in ("pack", "cache"):
-        raise RuntimeError("Run data.prepare before allocating GPUs")
-    if doc["kind"] == "pack" and not packed(work / "calvin_data", full_abc=True):
-        raise RuntimeError("Prepared frames missing on this node. Check the shared work mount.")
-    check_local_inputs()
-    os.environ.update(HF_REPO_ID=SPEC["dataset"], HF_REVISION=SPEC["revision"],
-                      ACTIONSKETCH_INPUT_KIND=doc["kind"])
-    os.environ.pop("HF_PREDOWNLOAD_DIR", None)
-    os.execvp("bash", ["bash", "scripts/train_all.sh", "local", "--train-only-no-egl",
-                       "--work-dir", str(work), "--run-tag", TAG])
+    from scripts.as_launch import launch
+    launch(work)
 
 
 if __name__ == "__main__":

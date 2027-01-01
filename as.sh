@@ -71,7 +71,7 @@ fi
 mapfile -t cfg < "$settings"
 export WORK_ROOT="${cfg[0]}" VENV_DIR="${cfg[2]}" AS_SOURCE_REPO="$base"
 export PYTHON_BIN="$VENV_DIR/bin/python" CLUSTER_SETUP_ENV="$base/build/setup_env.sh"
-export CLUSTER_ROLE=primary AUTO_SETUP_UV=0 INSTALL_MODELSCOPE=0 ALLOW_UNVERIFIED_VENV=0
+export AUTO_SETUP_UV=0 INSTALL_MODELSCOPE=0 ALLOW_UNVERIFIED_VENV=0
 export ACTIONSKETCH_LOCAL_CKPT_DIR="/tmp/as-$(id -u)-${cfg[3]}"
 export RUN_BASELINES=0 RUN_ACTIONSKETCH=1 RUN_TAG=h100_actionsketch NUM_GPUS=8
 export ACTIONSKETCH_TRAIN_ONLY_NO_EGL=1 ACTIONSKETCH_EVAL_DEFERRED=0 BASELINE_EVAL_DEFERRED=0
@@ -88,6 +88,7 @@ else
 fi
 if [[ "$mode" == train ]]; then
     export SWANLAB_MODE="${SWANLAB_MODE:-online}" SWANLAB_ON_ONLINE_ERROR=offline
+    exec "$PYTHON_BIN" -B -u "$base/scripts/as_launch.py"
 else
     export CUDA_VISIBLE_DEVICES=""
 fi
