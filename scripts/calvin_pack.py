@@ -7,18 +7,21 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from scripts.as_inputs import SPEC, publish, read
+from scripts.calvin_layout import FULL_ABC, annotation_layout
 
 BIN = "stage3/calvin_abc_lossless_u8.bin"
-N_FRAMES = 674909
 FRAME_BYTES = (200 * 200 + 84 * 84) * 3
 
 
-def packed(cal):
+def packed(cal, *, full_abc=True):
     index = read(cal / "cpu-pack/ready.json")
-    if index.get("revision") != SPEC["revision"] or index.get("frames") != N_FRAMES:
+    frames = index.get("frames")
+    if index.get("revision") != SPEC["revision"] or type(frames) is not int or frames <= 0:
+        return False
+    if full_abc and (index.get("layout") != FULL_ABC._asdict() or frames != FULL_ABC.frames):
         return False
     try:
-        return ((cal / BIN).stat().st_size == N_FRAMES * FRAME_BYTES
+        return ((cal / BIN).stat().st_size == frames * FRAME_BYTES
                 and (cal / "cpu-pack/proprio.npy").stat().st_size == index["proprio_bytes"]
                 and (cal / "cpu-pack/frame_ids.npy").stat().st_size == index["ids_bytes"]
                 and (cal / "cpu-pack/stats.json").is_file()
@@ -27,10 +30,10 @@ def packed(cal):
         return False
 
 
-def pack(training: Path, cal: Path):
+def pack(training: Path, cal: Path, *, full_abc=True):
     import numpy as np
     from scripts.prepare_calvin_data import _collect_valid_annotations, _read_frame, _stats_from_windows
-    if packed(cal):
+    if packed(cal, full_abc=full_abc):
         return
     out = cal / "cpu-pack"
     binary = cal / BIN
@@ -40,8 +43,12 @@ def pack(training: Path, cal: Path):
     binary.parent.mkdir(parents=True, exist_ok=True)
     print("[data.prepare] indexing ABC", training, flush=True)
     records, frames, counts = _collect_valid_annotations(training)
-    if len(frames) != N_FRAMES:
-        raise ValueError(f"Expected {N_FRAMES} annotated ABC frames, found {len(frames)}")
+    layout = annotation_layout(records, frames)
+    print("[data.prepare]", layout, counts, flush=True)
+    if full_abc:
+        layout.require_full()
+    if not records or not len(frames):
+        raise ValueError("No usable ABC annotations")
     proprio = np.empty((len(frames), 22), dtype=np.float64)
     scratch = binary.with_suffix(".bin.partial")
     start = time.monotonic()
@@ -61,10 +68,16 @@ def pack(training: Path, cal: Path):
     slots = np.full(int(frames[-1])+1, -1, dtype=np.int32)
     slots[frames] = np.arange(len(frames), dtype=np.int32)
     publish(out / "stats.json", _stats_from_windows(records, slots, proprio[:, 15:]))
+    if full_abc:
+        from planner.calvin_common import load_calvin_abc_stats
+        stats = load_calvin_abc_stats(out / "stats.json")
+        if stats["windows"] != layout.planner_rows:
+            raise ValueError("Planner statistics disagree with ABC annotation windows")
     publish(out / "annotations.json", dict(records=records, counts=counts))
-    if scratch.stat().st_size != N_FRAMES * FRAME_BYTES:
+    if scratch.stat().st_size != len(frames) * FRAME_BYTES:
         raise IOError("Short RGB frame pack")
     publish(out / "ready.json", dict(revision=SPEC["revision"], frames=len(frames),
+                                     layout=layout._asdict(),
                                      ids_bytes=(out / "frame_ids.npy").stat().st_size,
                                      proprio_bytes=(out / "proprio.npy").stat().st_size))
     os.replace(scratch, binary)

@@ -6,11 +6,16 @@ base="$(pwd -P)"
 settings="$base/build/as-train-root"
 mode="${1:-}"
 case "$mode" in
-    env.config|download|data.prepare|train) ;;
-    *) echo 'usage: bash as.sh env.config /absolute/work_dir | download | data.prepare | train' >&2; exit 2 ;;
+    env.config|refresh|download|data.prepare|train) ;;
+    *) echo 'usage: bash as.sh env.config /absolute/work_dir | refresh | download | data.prepare | train' >&2; exit 2 ;;
 esac
-if [[ "$mode" == env.config ]]; then
+if [[ "$mode" == env.config || "$mode" == refresh ]]; then
     work="${2:-${AS_WORK_ROOT:-}}"
+    if [[ "$mode" == refresh ]]; then
+        mapfile -t prev < "$settings"
+        work="${prev[0]}"
+        [[ -d "$work" && -d "${prev[1]}" && -x "${prev[2]}/bin/python" ]] || exit 2
+    fi
     [[ "$work" == /* && "$work" != / ]] || { echo 'Pass an absolute ActionSketch-only work directory.' >&2; exit 2; }
     mkdir -p "$base/build" "$work"
     work="$(cd "$work" && pwd -P)"
@@ -25,7 +30,9 @@ if [[ "$mode" == env.config ]]; then
         mv -T "$tmp" "$code"
     fi
     [[ -f "$code/scripts/as_inputs.py" && -f "$code/scripts/calvin_pack.py" && -f "$code/configs/as_hf_inputs.json" ]] || exit 2
-    if [[ -f "$base/uv.lock" && ! -f "$code/uv.lock" ]]; then cp "$base/uv.lock" "$code/uv.lock"; fi
+    lock="$base/uv.lock"
+    if [[ "$mode" == refresh ]]; then lock="${prev[1]}/uv.lock"; fi
+    if [[ -f "$lock" && ! -f "$code/uv.lock" ]]; then cp "$lock" "$code/uv.lock"; fi
     if [[ -f "$base/.env.swanlab" ]]; then ln -sfn "$base/.env.swanlab" "$code/.env.swanlab"; fi
     venv="$base/.venv"
     ready() {
@@ -42,7 +49,11 @@ sys.exit(0 if sys.version_info[:2] == (3, 10) and meta.get("python") == "3.10"
          and meta.get("uv_lock_sha256") == sha(root / "uv.lock") else 1)
 PY
     }
-    if ! ready "$venv"; then
+    if [[ "$mode" == refresh ]]; then
+        venv="${prev[2]}"
+        [[ "$work_id" == "${prev[3]}" ]] && ready "$venv" || { echo 'Work directory or environment changed. Run env.config.' >&2; exit 2; }
+        (cd "$code" && CUDA_VISIBLE_DEVICES="" WORK_ROOT="$work" PYTHONPATH="$code" "$venv/bin/python" -B -m scripts.as_inputs refresh)
+    elif ! ready "$venv"; then
         venv="$code/.venv"
         if ! ready "$venv"; then
             export UV_CACHE_DIR="$base/build/as-uv-cache" UV_PYTHON_INSTALL_DIR="$base/.uv_python"

@@ -177,6 +177,12 @@ def layout(work):
     return cal
 
 
+def link_models(inputs):
+    for name in SPEC["files"]:
+        if name.startswith(("checkpoints/", "models/")):
+            link(inputs / name, CODE / name)
+
+
 def download(work, repo):
     from scripts.run_pipeline import ActionSketchH100Pipeline as Pipeline
     cal = layout(work)
@@ -189,7 +195,7 @@ def download(work, repo):
     roots += [p / "downloads" for p in previous if p != work]
     roots = list(dict.fromkeys(p.resolve() for p in roots if p.is_dir()))
     from scripts.calvin_pack import packed
-    prepacked = packed(cal)
+    prepacked = packed(cal, full_abc=True)
     cached = cache_ready(CODE / "data/calvin")
     old = repo / "data/calvin"
     members = ("CALVIN_ABC.json", "manifest.json", "shards", "stage3", "vq_cache", "validation")
@@ -212,9 +218,7 @@ def download(work, repo):
         fetch(bad, inputs, plan_files(True)[bad])
         repair.unlink()
     populate(inputs, roots, plan_files(need_parts))
-    for name in SPEC["files"]:
-        if name.startswith(("checkpoints/", "models/")):
-            link(inputs / name, CODE / name)
+    link_models(inputs)
     seq = cal / "sequences_original1000.json"
     if not seq.is_file():
         shutil.copyfile(inputs / "eval" / seq.name, seq)
@@ -263,15 +267,30 @@ def prepare(work):
     elif doc["prebuilt"]:
         raise RuntimeError("Previously selected cache no longer accessible")
     else:
-        if not packed(cal):
+        if not packed(cal, full_abc=True):
             raw = old_raw(work / "raw_calvin") or tuple(map(Path, doc["raw"])) or extract(work)
             train, val = raw
             if (val / "ep_start_end_ids.npy").is_file():
                 link(val, cal / "validation")
-            pack(train, cal)
+            pack(train, cal, full_abc=True)
         kind = "pack"
     publish(work / "as-prepared.json", dict(revision=SPEC["revision"], kind=kind))
     print("[data.prepare] READY", kind, work, flush=True)
+
+
+def check_local_inputs():
+    for name, size in plan_files(False).items():
+        path = CODE / name if not name.startswith("eval/") else CODE / "data/calvin" / Path(name).name
+        if not has_size(path, size):
+            raise RuntimeError(f"Missing prepared input {path}. Run download on the login host.")
+
+
+def refresh(work):
+    if read(work / "as-inputs.json").get("revision") != SPEC["revision"]:
+        raise RuntimeError("Missing or different input revision. Run env.config and download.")
+    layout(work)
+    link_models(work / "downloads")
+    check_local_inputs()
 
 
 def train(work):
@@ -279,12 +298,9 @@ def train(work):
     doc = read(work / "as-prepared.json")
     if doc.get("revision") != SPEC["revision"] or doc.get("kind") not in ("pack", "cache"):
         raise RuntimeError("Run data.prepare before allocating GPUs")
-    if doc["kind"] == "pack" and not packed(work / "calvin_data"):
+    if doc["kind"] == "pack" and not packed(work / "calvin_data", full_abc=True):
         raise RuntimeError("Prepared frames missing on this node. Check the shared work mount.")
-    for name, size in plan_files(False).items():
-        path = CODE / name if not name.startswith("eval/") else CODE / "data/calvin" / Path(name).name
-        if not has_size(path, size):
-            raise RuntimeError(f"Missing prepared input {path}. Run download on the login host.")
+    check_local_inputs()
     os.environ.update(HF_REPO_ID=SPEC["dataset"], HF_REVISION=SPEC["revision"],
                       ACTIONSKETCH_INPUT_KIND=doc["kind"])
     os.environ.pop("HF_PREDOWNLOAD_DIR", None)
@@ -297,6 +313,8 @@ if __name__ == "__main__":
     mode = sys.argv[1]
     if mode == "download":
         download(root, Path(os.environ["AS_SOURCE_REPO"]))
+    elif mode == "refresh":
+        refresh(root)
     elif mode == "data.prepare":
         prepare(root)
     elif mode == "train":

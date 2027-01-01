@@ -263,11 +263,6 @@ def _p0p5_cfg_matches_ode(a: Optional[Dict[str, Any]], b: Optional[Dict[str, Any
     except Exception:
         return False
 
-EXPECTED_UNIQUE_FRAMES: int = 674_909
-EXPECTED_ORIG_CACHE_ROWS: int = 910_913
-EXPECTED_FINE_PARENTS: int = 17_869
-EXPECTED_TOTAL_WINDOWS: int = 893_016
-EXPECTED_PARQUET_SHARDS: int = 147
 EXPECTED_FRAME_BYTES: int = 200 * 200 * 3 + 84 * 84 * 3
 
 FALLBACK_PLANNER_MS_ROOT = ""
@@ -4668,7 +4663,7 @@ class ActionSketchH100Pipeline:
                 "## Stage 2: 100%-FULL Calibrated Assets",
                 "",
                 f"- Fixed T_tok K: `{s['stage2'].get('selected_k')}` | dyn20 R2: `{s['stage2'].get('selected_r2')}` | mean R2: `{s['stage2'].get('selected_all_r2')}`",
-                f"- Full sigma_F (100% all {s['stage0'].get('n_total_windows', 893016)} windows): `{s['stage2'].get('sigma_f_full')}`",
+                f"- Full sigma_F (100% all {s['stage0'].get('n_total_windows', 'unknown')} windows): `{s['stage2'].get('sigma_f_full')}`",
                 f"- Full unclipped snr_ref: `{s['stage2'].get('snr_ref_unclipped_full')}`",
                 "",
             ]
@@ -6855,16 +6850,8 @@ class ActionSketchH100Pipeline:
                 f"Stage 3 frame bin missing or wrong size: {bin_p.stat().st_size if bin_p.is_file() else -1} != {n_uf * EXPECTED_FRAME_BYTES}"
             )
         if not bool(self.args.allow_non_8gpu):
-            if n_uf != EXPECTED_UNIQUE_FRAMES:
-                raise ValueError(f"Expected exactly {EXPECTED_UNIQUE_FRAMES} unique frames, got {n_uf}")
-            if n_rows != EXPECTED_ORIG_CACHE_ROWS:
-                raise ValueError(f"Expected exactly {EXPECTED_ORIG_CACHE_ROWS} planner cache rows, got {n_rows}")
-            if n_fp != EXPECTED_FINE_PARENTS:
-                raise ValueError(f"Expected exactly {EXPECTED_FINE_PARENTS} fine parents, got {n_fp}")
-            if n_win != EXPECTED_TOTAL_WINDOWS:
-                raise ValueError(f"Expected exactly {EXPECTED_TOTAL_WINDOWS} stage3 windows, got {n_win}")
-            if n_shards != EXPECTED_PARQUET_SHARDS:
-                raise ValueError(f"Expected exactly {EXPECTED_PARQUET_SHARDS} parquet shards, got {n_shards}")
+            from scripts.calvin_layout import ABCLayout
+            ABCLayout(n_uf, n_rows, n_fp, n_win, n_shards).require_full(existing=True)
 
         seq_sha = self._canonical_sequences_sha() or sha256_file(seq_p)
         fp_payload: Dict[str, Any] = {
