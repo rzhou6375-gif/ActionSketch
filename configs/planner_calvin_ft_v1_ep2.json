@@ -27,8 +27,8 @@
   },
   "training": {
     "world_size": 8,
-    "micro_batch": 10,
-    "gradient_accumulation": 4,
+    "micro_batch": 8,
+    "gradient_accumulation": 5,
     "global_batch": 320,
     "epochs": 2,
     "drop_last_per_epoch": true,
