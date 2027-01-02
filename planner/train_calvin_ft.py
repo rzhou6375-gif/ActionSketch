@@ -20,6 +20,7 @@ for _k, _v in {
     "CUBLAS_WORKSPACE_CONFIG": ":4096:8",
     "PYTHONHASHSEED": "0",
     "NVIDIA_TF32_OVERRIDE": "0",
+    "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
 }.items():
     os.environ.setdefault(_k, _v)
 
@@ -619,7 +620,14 @@ def _train(locks: ExitStack) -> None:
 
     torch.cuda.set_device(local_rank)
     device = torch.device(f"cuda:{local_rank}")
-    dist.init_process_group(backend="nccl", timeout=datetime.timedelta(minutes=120))
+    local_world = int(os.environ.get("LOCAL_WORLD_SIZE", str(world)))
+    if local_world == world:
+        os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
+    dist.init_process_group(
+        backend="cpu:gloo,cuda:nccl",
+        timeout=datetime.timedelta(minutes=120),
+        device_id=device,
+    )
 
     if int(args.log_every_steps) < 1:
         raise ValueError(f"--log-every-steps must be >= 1, got {args.log_every_steps}")
@@ -1151,6 +1159,8 @@ def _train(locks: ExitStack) -> None:
 
     def save_dcp_checkpoint(step_num: int, succ_updates: int, cum_skipped: int, last_loss: float, last_lf: float, last_la: float, elapsed_s: float) -> None:
         t_sv0 = time.perf_counter()
+        optimizer.zero_grad(set_to_none=True)
+        torch.cuda.empty_cache()
         step_name = f"step-{step_num:08d}"
         final_dir = ckpt_root / step_name
         tmp_name = [f".tmp-{step_name}-{uuid.uuid4().hex}"] if rank == 0 else [None]
@@ -1390,6 +1400,7 @@ def _train(locks: ExitStack) -> None:
                     fp32_update_checked = True
                     if rank == 0:
                         print(f"[CALVIN-FT-VERIFY] FP32 master/grad/AdamW + {reduce_dtype_str} reduce precision PASSED (ln_f_delta={ln_delta:.3e})", flush=True)
+                optimizer.zero_grad(set_to_none=True)
 
             dt_s = time.perf_counter() - t_s0
             all_step_times.append(dt_s)

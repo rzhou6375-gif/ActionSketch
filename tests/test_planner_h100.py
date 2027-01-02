@@ -65,3 +65,110 @@ def test_train_only_after_first_update_oom_archives_unfinished_run(tmp_path):
     archived, = runner.archive_dir.glob("*/RUN-CONTRACT.json")
     assert archived.read_text() == old and not run.exists()
     assert runner.state["stage0"]["done"]
+
+
+def test_pipeline_base_env_sets_expandable_segments_by_default(tmp_path, monkeypatch):
+    runner = object.__new__(pipeline.ActionSketchH100Pipeline)
+    runner.repo_dir = ROOT
+    runner.work_dir = tmp_path
+    runner._is_train_only_no_egl = lambda: True
+
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    monkeypatch.delenv("GLOO_SOCKET_IFNAME", raising=False)
+    env_default = runner._base_env()
+    assert env_default["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
+    assert env_default["GLOO_SOCKET_IFNAME"] == "lo"
+
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:128")
+    monkeypatch.setenv("GLOO_SOCKET_IFNAME", "eth0")
+    env_override = runner._base_env()
+    assert env_override["PYTORCH_CUDA_ALLOC_CONF"] == "max_split_size_mb:128"
+    assert env_override["GLOO_SOCKET_IFNAME"] == "eth0"
+
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "")
+    env_empty = runner._base_env()
+    assert env_empty["PYTORCH_CUDA_ALLOC_CONF"] == ""
+
+
+def test_planner_train_uses_cpu_gloo_for_object_collectives_and_frees_cuda_cache_before_dcp(tmp_path):
+    import ast
+    import os
+    import subprocess
+    import sys
+
+    src_path = ROOT / "planner/train_calvin_ft.py"
+    src = src_path.read_text(encoding="utf-8")
+    assert 'backend="cpu:gloo,cuda:nccl"' in src
+    assert "device_id=device" in src
+    assert '"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"' in src
+    assert 'os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")' in src
+
+    tree = ast.parse(src, filename=str(src_path))
+    save_fn = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "save_dcp_checkpoint":
+            save_fn = node
+            break
+    assert save_fn is not None
+
+    call_order = []
+    for node in ast.walk(save_fn):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr in ("zero_grad", "empty_cache", "save"):
+                call_order.append((node.lineno, node.func.attr))
+    call_order.sort()
+    names = [name for _, name in call_order]
+    assert "zero_grad" in names and "empty_cache" in names and "save" in names
+    assert names.index("zero_grad") < names.index("empty_cache") < names.index("save")
+
+    ckpt_dir = tmp_path / "dcp_roundtrip"
+    probe = tmp_path / "dcp_gloo_probe.py"
+    probe.write_text(
+        "import datetime, os, sys, torch, torch.distributed as dist, torch.distributed.checkpoint as dcp\n"
+        "from torch.distributed.checkpoint.state_dict import get_state_dict, set_state_dict\n"
+        "from torch.distributed.checkpoint.stateful import Stateful\n"
+        "class AppState(Stateful):\n"
+        "    def __init__(self, m, o):\n"
+        "        self.m, self.o = m, o\n"
+        "    def state_dict(self):\n"
+        "        msd, osd = get_state_dict(self.m, self.o)\n"
+        "        return {'model': msd, 'optimizer': osd}\n"
+        "    def load_state_dict(self, sd):\n"
+        "        set_state_dict(self.m, self.o, model_state_dict=sd['model'], optim_state_dict=sd['optimizer'])\n"
+        "os.environ.setdefault('GLOO_SOCKET_IFNAME', 'lo')\n"
+        "dist.init_process_group(backend='gloo', timeout=datetime.timedelta(seconds=30))\n"
+        "assert dist.distributed_c10d._get_object_coll_device() == 'cpu'\n"
+        "torch.manual_seed(7)\n"
+        "m = torch.nn.Linear(4, 2)\n"
+        "o = torch.optim.AdamW(m.parameters(), lr=1e-2)\n"
+        "x1 = torch.arange(8, dtype=torch.float32).reshape(2, 4)\n"
+        "x2 = x1 * 0.5 + 1.0\n"
+        "(m(x1).pow(2).sum()).backward()\n"
+        "o.step()\n"
+        "o.zero_grad(set_to_none=True)\n"
+        "dcp.save({'app': AppState(m, o)}, checkpoint_id=sys.argv[1])\n"
+        "(m(x2).pow(2).sum()).backward()\n"
+        "o.step()\n"
+        "w_expected = m.weight.detach().clone()\n"
+        "m2 = torch.nn.Linear(4, 2)\n"
+        "with torch.no_grad():\n"
+        "    m2.weight.zero_()\n"
+        "    m2.bias.zero_()\n"
+        "o2 = torch.optim.AdamW(m2.parameters(), lr=1e-2)\n"
+        "dcp.load({'app': AppState(m2, o2)}, checkpoint_id=sys.argv[1])\n"
+        "(m2(x2).pow(2).sum()).backward()\n"
+        "o2.step()\n"
+        "assert torch.allclose(m2.weight, w_expected, atol=0.0, rtol=0.0)\n"
+        "dist.destroy_process_group()\n",
+        encoding="utf-8",
+    )
+    probe_env = dict(os.environ, GLOO_SOCKET_IFNAME="lo")
+    res = subprocess.run(
+        [sys.executable, "-m", "torch.distributed.run", "--standalone", "--nnodes=1", "--nproc_per_node=2", str(probe), str(ckpt_dir)],
+        env=probe_env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+
