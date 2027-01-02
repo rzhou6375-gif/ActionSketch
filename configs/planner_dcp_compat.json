@@ -1,0 +1,8 @@
+{
+  "preset_sha256": "a4dd36dcc652166cccb5caf3d429e25adaa5da24e45aaf0db221fc9de259036e",
+  "target_trainer_sha256": "30a80ee54f1786c63c573ec157b3cc42ae9e728fe1caef0f95afc8b5ebd1225c",
+  "source_trainer_sha256": [
+    "789672eda8efdbf843c181a3c78bb468494da518cc7a832f228c2f241e7f0a1d",
+    "3021189aad8302b0d8bc6ca41f1b97c80daded3fc73e63d083ab911c66e8d0bf"
+  ]
+}

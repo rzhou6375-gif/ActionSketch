@@ -4785,6 +4785,7 @@ class ActionSketchH100Pipeline:
         gpu_slot: Optional[Sequence[str]] = None,
         slot_idx: Optional[int] = None,
         cache_tag_extra: str = "",
+        planner_train: bool = False,
     ) -> Dict[str, str]:
         env = {
             "ACTIONSKETCH_NCCL_COMPAT": os.environ.get("ACTIONSKETCH_NCCL_COMPAT", "0"),
@@ -4807,8 +4808,6 @@ class ActionSketchH100Pipeline:
             "CUBLAS_WORKSPACE_CONFIG": ":4096:8",
             "PYTHONHASHSEED": "0",
             "NVIDIA_TF32_OVERRIDE": "0",
-            "PYTORCH_CUDA_ALLOC_CONF": os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"),
-            "GLOO_SOCKET_IFNAME": os.environ.get("GLOO_SOCKET_IFNAME", "lo"),
             "TOKENIZERS_PARALLELISM": "false",
             "HF_HUB_OFFLINE": "1",
             "TRANSFORMERS_OFFLINE": "1",
@@ -4822,6 +4821,9 @@ class ActionSketchH100Pipeline:
             "PYTHONUNBUFFERED": "1",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
+        if planner_train:
+            env["PYTORCH_CUDA_ALLOC_CONF"] = os.environ.get("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+            env["GLOO_SOCKET_IFNAME"] = os.environ.get("GLOO_SOCKET_IFNAME", "lo")
         if not self._is_train_only_no_egl():
             _egl_vendor, _egl_backend = _resolve_egl_vendor_info()
             if _egl_vendor:
@@ -4916,7 +4918,10 @@ class ActionSketchH100Pipeline:
         env_extra = dict(job.get("env_extra") or {})
 
         slot_gpus = self.gpu_slots[slot_idx]
-        slot_env = self._base_env(gpu_slot=slot_gpus, slot_idx=slot_idx, cache_tag_extra=f"{job_id}_a{attempt_id}")
+        slot_env = self._base_env(
+            gpu_slot=slot_gpus, slot_idx=slot_idx, cache_tag_extra=f"{job_id}_a{attempt_id}",
+            planner_train=kind == "torchrun" and resolved_cmd[:2] == ["-m", "planner.train_calvin_ft"],
+        )
         for ek, ev in env_extra.items():
             slot_env[str(ek)] = str(ev)
 

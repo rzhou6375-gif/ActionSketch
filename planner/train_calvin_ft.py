@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import os
 
+if __name__ == "__main__":
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
 if os.environ.get("ACTIONSKETCH_NCCL_COMPAT", "0") == "1":
     for _k, _v in {
         "NCCL_SHM_DISABLE": "1",
@@ -20,7 +23,6 @@ for _k, _v in {
     "CUBLAS_WORKSPACE_CONFIG": ":4096:8",
     "PYTHONHASHSEED": "0",
     "NVIDIA_TF32_OVERRIDE": "0",
-    "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
 }.items():
     os.environ.setdefault(_k, _v)
 
@@ -76,6 +78,31 @@ from planner.calvin_common import (
     verify_ft_export,
     verify_init_checkpoint,
 )
+
+
+def _contract_digest(contract):
+    payload = {k: v for k, v in contract.items() if k != "contract_sha256"}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def _resume_contract(contract, marker, meta, latest):
+    saved = marker.get("contract_sha256")
+    if not saved or saved != meta.get("contract_sha256") or int(marker["step"]) != int(meta["step"]):
+        raise ValueError("Planner DCP marker and metadata disagree")
+    if latest and int(latest.get("step", -1)) == int(marker["step"]) and latest.get("contract_sha256") != saved:
+        raise ValueError("LATEST.json contract_sha256 mismatch")
+    if saved == contract["contract_sha256"]:
+        return contract
+    allowed = json.loads((REPO_ROOT / "configs/planner_dcp_compat.json").read_text(encoding="utf-8"))
+    code = contract["code_sha256"]
+    if (contract["preset_sha256"] != allowed["preset_sha256"]
+            or code["train_calvin_ft.py"] != allowed["target_trainer_sha256"]):
+        raise ValueError("Incompatible Planner DCP preset or trainer; no files modified")
+    for trainer in allowed["source_trainer_sha256"]:
+        previous = dict(contract, code_sha256={**code, "train_calvin_ft.py": trainer}, contract_sha256=saved)
+        if _contract_digest(previous) == saved:
+            return previous
+    raise ValueError("Incompatible Planner DCP contract; no files modified")
 
 
 def parse_args() -> argparse.Namespace:
@@ -620,8 +647,7 @@ def _train(locks: ExitStack) -> None:
 
     torch.cuda.set_device(local_rank)
     device = torch.device(f"cuda:{local_rank}")
-    local_world = int(os.environ.get("LOCAL_WORLD_SIZE", str(world)))
-    if local_world == world:
+    if os.environ.get("LOCAL_WORLD_SIZE") == str(world):
         os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")
     dist.init_process_group(
         backend="cpu:gloo,cuda:nccl",
@@ -896,9 +922,7 @@ def _train(locks: ExitStack) -> None:
             "prompt.py": sha256_file(REPO_ROOT / "mmadavla/utils/prompt.py"),
         },
     }
-    contract_sha = hashlib.sha256(
-        json.dumps(contract, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
-    ).hexdigest()
+    contract_sha = _contract_digest(contract)
     contract["contract_sha256"] = contract_sha
 
     if rank == 0:
@@ -930,7 +954,7 @@ def _train(locks: ExitStack) -> None:
             flush=True,
         )
 
-    def _make_export_meta(step_num: int, succ_updates: int, cum_skipped: int) -> dict:
+    def _make_export_meta(step_num: int, succ_updates: int, cum_skipped: int, *, source_sha=contract_sha) -> dict:
         ep_num = step_num // steps_per_epoch if step_num % steps_per_epoch == 0 else None
         is_exact_clean = (cum_skipped == 0 and succ_updates == step_num)
         is_primary = bool(ep_num == primary_export_epoch and is_exact_clean)
@@ -947,7 +971,7 @@ def _train(locks: ExitStack) -> None:
             "cumulative_skipped_steps": cum_skipped,
             "exact_zero_skip": is_exact_clean,
             "total_steps": total_steps,
-            "contract_sha256": contract_sha,
+            "contract_sha256": source_sha,
         }
 
     resume_info = [None]
@@ -978,13 +1002,12 @@ def _train(locks: ExitStack) -> None:
                 raise FileNotFoundError(f"--resume-latest requested but no completed checkpoint found under {ckpt_root}")
 
             meta = json.loads((resume_dir / "meta.json").read_text(encoding="utf-8"))
+            latest = json.loads(latest_json.read_text(encoding="utf-8")) if latest_json.is_file() else None
+            saved_contract = _resume_contract(contract, cdoc, meta, latest)
             dcp_dir = resume_dir / "dcp"
             missing_rngs = [r for r in range(world) if not (resume_dir / f"rng_rank{r}.pt").is_file()]
             if (
-                cdoc.get("contract_sha256") != contract_sha
-                or meta.get("contract_sha256") != contract_sha
-                or int(cdoc["step"]) != int(meta["step"])
-                or int(meta["step"]) <= 0
+                int(meta["step"]) <= 0
                 or int(meta["step"]) > total_steps
                 or int(meta["successful_updates"]) + int(meta["cumulative_skipped_steps"]) != int(meta["step"])
                 or not dcp_dir.is_dir()
@@ -993,14 +1016,14 @@ def _train(locks: ExitStack) -> None:
             ):
                 raise ValueError(
                     f"Resume candidate {resume_dir} failed read-only validation (no files modified!): "
-                    f"contract_match={meta.get('contract_sha256') == contract_sha}, missing_rngs={missing_rngs}"
+                    f"missing_rngs={missing_rngs}"
                 )
-            if latest_json.is_file():
-                lat_doc = json.loads(latest_json.read_text(encoding="utf-8"))
-                if int(lat_doc.get("step", -1)) == top_step and lat_doc.get("contract_sha256") != contract_sha:
-                    raise ValueError(f"LATEST.json contract_sha256 mismatch: {lat_doc.get('contract_sha256')} != {contract_sha}")
+            if saved_contract != contract:
+                recorded = json.loads((args.output / "RUN-CONTRACT.json").read_text(encoding="utf-8"))
+                if recorded not in (saved_contract, contract):
+                    raise ValueError("Planner RUN-CONTRACT.json disagrees with DCP migration")
             resume_info[0] = {"dir": str(resume_dir), "meta": meta}
-            post_resume_reconcile[0] = {"step": top_step, "step_dir": resume_dir.name, "contract_sha256": contract_sha}
+            post_resume_reconcile[0] = {"step": top_step, "step_dir": resume_dir.name, "contract_sha256": meta["contract_sha256"]}
         else:
             existing_artifacts = [
                 p for p in (
@@ -1032,6 +1055,7 @@ def _train(locks: ExitStack) -> None:
 
         resume_dir = Path(resume_info[0]["dir"])
         meta = resume_info[0]["meta"]
+        resume_sha = meta["contract_sha256"]
         staged_dcp_dir = stage_resume_for_load(resume_dir / "dcp")
         dcp.load({"app": AppState(model, optimizer)}, checkpoint_id=str(staged_dcp_dir))
         rng_file = resume_dir / f"rng_rank{rank}.pt"
@@ -1050,6 +1074,11 @@ def _train(locks: ExitStack) -> None:
 
         if rank == 0 and post_resume_reconcile[0] is not None:
             rec_info = post_resume_reconcile[0]
+            if resume_sha != contract_sha:
+                print(f"[CALVIN-FT-RESUME] Compatible DCP trainer update: {resume_sha} -> {contract_sha}", flush=True)
+                if start_step < total_steps and (args.max_steps is None or start_step < args.max_steps):
+                    atomic_write_json(args.output / f"RUN-CONTRACT.{resume_sha}.json", saved_contract)
+                    atomic_write_json(args.output / "RUN-CONTRACT.json", contract)
             for item in sorted(ckpt_root.iterdir()):
                 if item.name.startswith(".tmp-step-"):
                     item.rename(ckpt_root / f"quarantine-{item.name.lstrip('.')}")
@@ -1077,7 +1106,7 @@ def _train(locks: ExitStack) -> None:
                         expected_q99_eff=stats_info["q99_eff"],
                         expected_include_source_hz=include_source_hz,
                         expected_step=start_step,
-                        expected_contract_sha=contract_sha,
+                        expected_contract_sha=resume_sha,
                         allow_diagnostic_ckpt=(prior_skipped_steps > 0),
                         verify_weights_sha=not fast_verify_enabled(),
                     )
@@ -1088,7 +1117,7 @@ def _train(locks: ExitStack) -> None:
             if not exp_valid[0]:
                 _export_hf_291(
                     model, model.config, tokenizer, exp_target_dir,
-                    meta=_make_export_meta(start_step, prior_successful_updates, prior_skipped_steps),
+                    meta=_make_export_meta(start_step, prior_successful_updates, prior_skipped_steps, source_sha=resume_sha),
                     namespace_contract=namespace_contract,
                     rank=rank, torch=torch, dist=dist, init_dir=init_dir, tok_dir=staged_tok_dir,
                 )
@@ -1101,7 +1130,7 @@ def _train(locks: ExitStack) -> None:
                 expected_q99_eff=stats_info["q99_eff"],
                 expected_include_source_hz=include_source_hz,
                 expected_step=primary_export_epoch * steps_per_epoch,
-                expected_contract_sha=contract_sha,
+                expected_contract_sha=resume_sha,
                 allow_diagnostic_ckpt=False,
                 verify_weights_sha=not fast_verify_enabled(),
             )
@@ -1123,7 +1152,7 @@ def _train(locks: ExitStack) -> None:
                         "last_loss_f": round(last_lf_val, 5),
                         "last_loss_a": round(last_la_val, 5),
                         "primary_export": str(primary_exp_dir),
-                        "contract_sha256": contract_sha,
+                        "contract_sha256": resume_sha,
                         "backfilled_on_resume": True,
                     },
                 )

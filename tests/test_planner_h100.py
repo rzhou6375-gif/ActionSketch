@@ -75,18 +75,20 @@ def test_pipeline_base_env_sets_expandable_segments_by_default(tmp_path, monkeyp
 
     monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
     monkeypatch.delenv("GLOO_SOCKET_IFNAME", raising=False)
-    env_default = runner._base_env()
+    assert "PYTORCH_CUDA_ALLOC_CONF" not in runner._base_env()
+    assert "GLOO_SOCKET_IFNAME" not in runner._base_env()
+    env_default = runner._base_env(planner_train=True)
     assert env_default["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
     assert env_default["GLOO_SOCKET_IFNAME"] == "lo"
 
     monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:128")
     monkeypatch.setenv("GLOO_SOCKET_IFNAME", "eth0")
-    env_override = runner._base_env()
+    env_override = runner._base_env(planner_train=True)
     assert env_override["PYTORCH_CUDA_ALLOC_CONF"] == "max_split_size_mb:128"
     assert env_override["GLOO_SOCKET_IFNAME"] == "eth0"
 
     monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "")
-    env_empty = runner._base_env()
+    env_empty = runner._base_env(planner_train=True)
     assert env_empty["PYTORCH_CUDA_ALLOC_CONF"] == ""
 
 
@@ -100,7 +102,7 @@ def test_planner_train_uses_cpu_gloo_for_object_collectives_and_frees_cuda_cache
     src = src_path.read_text(encoding="utf-8")
     assert 'backend="cpu:gloo,cuda:nccl"' in src
     assert "device_id=device" in src
-    assert '"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"' in src
+    assert 'os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")' in src
     assert 'os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo")' in src
 
     tree = ast.parse(src, filename=str(src_path))
@@ -137,7 +139,9 @@ def test_planner_train_uses_cpu_gloo_for_object_collectives_and_frees_cuda_cache
         "        set_state_dict(self.m, self.o, model_state_dict=sd['model'], optim_state_dict=sd['optimizer'])\n"
         "os.environ.setdefault('GLOO_SOCKET_IFNAME', 'lo')\n"
         "dist.init_process_group(backend='gloo', timeout=datetime.timedelta(seconds=30))\n"
-        "assert dist.distributed_c10d._get_object_coll_device() == 'cpu'\n"
+        "seen = [None, None]\n"
+        "dist.all_gather_object(seen, dist.get_rank())\n"
+        "assert seen == [0, 1]\n"
         "torch.manual_seed(7)\n"
         "m = torch.nn.Linear(4, 2)\n"
         "o = torch.optim.AdamW(m.parameters(), lr=1e-2)\n"
@@ -149,7 +153,7 @@ def test_planner_train_uses_cpu_gloo_for_object_collectives_and_frees_cuda_cache
         "dcp.save({'app': AppState(m, o)}, checkpoint_id=sys.argv[1])\n"
         "(m(x2).pow(2).sum()).backward()\n"
         "o.step()\n"
-        "w_expected = m.weight.detach().clone()\n"
+        "expected = m.state_dict()\n"
         "m2 = torch.nn.Linear(4, 2)\n"
         "with torch.no_grad():\n"
         "    m2.weight.zero_()\n"
@@ -158,7 +162,9 @@ def test_planner_train_uses_cpu_gloo_for_object_collectives_and_frees_cuda_cache
         "dcp.load({'app': AppState(m2, o2)}, checkpoint_id=sys.argv[1])\n"
         "(m2(x2).pow(2).sum()).backward()\n"
         "o2.step()\n"
-        "assert torch.allclose(m2.weight, w_expected, atol=0.0, rtol=0.0)\n"
+        "assert all(torch.equal(v, expected[k]) for k, v in m2.state_dict().items())\n"
+        "for p1, p2 in zip(m.parameters(), m2.parameters()):\n"
+        "    assert all(torch.equal(v, o2.state[p2][k]) for k, v in o.state[p1].items())\n"
         "dist.destroy_process_group()\n",
         encoding="utf-8",
     )
@@ -172,3 +178,44 @@ def test_planner_train_uses_cpu_gloo_for_object_collectives_and_frees_cuda_cache
     )
     assert res.returncode == 0, res.stdout + res.stderr
 
+
+@pytest.mark.parametrize("trainer", [
+    "789672eda8efdbf843c181a3c78bb468494da518cc7a832f228c2f241e7f0a1d",
+    "3021189aad8302b0d8bc6ca41f1b97c80daded3fc73e63d083ab911c66e8d0bf",
+])
+def test_planner_resume_only_accepts_reviewed_trainer_change(trainer):
+    import hashlib
+    from planner.train_calvin_ft import _resume_contract
+
+    def make_contract(source, **updates):
+        doc = {"code_sha256": {"train_calvin_ft.py": source, "llada.py": "b" * 64},
+               "preset_sha256": pipeline.sha256_file(PRESET), "train_seed": 509,
+               "micro_batch": 8, "gas": 5, "global_batch": 320, **updates}
+        payload = json.dumps(doc, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        doc["contract_sha256"] = hashlib.sha256(payload).hexdigest()
+        return doc
+
+    active = pipeline.sha256_file(ROOT / "planner/train_calvin_ft.py")
+    current = make_contract(active)
+    old = make_contract(trainer)
+    marker = {"step": 1000, "contract_sha256": old["contract_sha256"]}
+    new = {"step": 2000, "contract_sha256": current["contract_sha256"]}
+    for latest in (None, marker, dict(new, step=900)):
+        assert _resume_contract(current, marker, marker, latest) == old
+    assert _resume_contract(current, new, new, new) == current
+    for bad in (make_contract(active, train_seed=508), make_contract(active, micro_batch=10, gas=4),
+                make_contract(active, preset_sha256="d" * 64), make_contract("c" * 64)):
+        with pytest.raises(ValueError, match="Incompatible"):
+            _resume_contract(bad, marker, marker, marker)
+    with pytest.raises(ValueError, match="LATEST"):
+        _resume_contract(current, marker, marker, dict(new, step=1000))
+    with pytest.raises(ValueError, match="disagree"):
+        _resume_contract(current, marker, dict(new, step=1000), None)
+    with pytest.raises(ValueError, match="disagree"):
+        _resume_contract(current, marker, dict(marker, step=999), None)
+    custom_old = make_contract(trainer, preset_sha256="a" * 64)
+    custom_new = make_contract(active, preset_sha256="a" * 64)
+    custom_marker = dict(marker, contract_sha256=custom_old["contract_sha256"])
+    with pytest.raises(ValueError, match="Incompatible"):
+        _resume_contract(custom_new, custom_marker, custom_marker, None)
+    assert _resume_contract(custom_old, custom_marker, custom_marker, None) == custom_old
